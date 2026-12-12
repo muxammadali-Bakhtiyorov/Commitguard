@@ -1,0 +1,203 @@
+import express from 'express';
+import { runCommitGuardPipeline } from './guardrailPipeline.ts';
+import { runDeterministicSlopGate } from './slopGate.ts';
+import {
+  auditLedgerStore,
+  goldenScenarios,
+  goldVoiceSamples,
+  pendingDraftStore,
+  pmTasksStore,
+  policiesStore,
+} from './store.ts';
+import type { ChannelId, PolicyDocument, ToneProfile } from '../shared/types.ts';
+
+export const app = express();
+app.use(express.json({ limit: '1mb' }));
+
+// Health check
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok', service: 'commitguard' });
+});
+
+// Bootstrap workspace data
+app.get('/api/bootstrap', (_req, res) => {
+  res.json({
+    policies: policiesStore,
+    tasks: pmTasksStore,
+    goldVoiceSamples,
+    goldenScenarios,
+    auditLogs: auditLedgerStore,
+  });
+});
+
+// Stage 1-4 Guardrail Draft Endpoint
+app.post('/api/v1/draft', async (req, res) => {
+  try {
+    const body = req.body as {
+      channel?: ChannelId;
+      mode?: 'balanced' | 'strict';
+      tone?: ToneProfile;
+      threadContext?: string;
+      userIntent?: string;
+      userId?: string;
+    };
+
+    const userIntent = (body.userIntent ?? '').trim();
+    if (!userIntent) {
+      return res.status(400).json({ error: 'Type what you want to reply first.' });
+    }
+
+    const channel: ChannelId = body.channel === 'message' ? 'message' : 'email';
+    const mode: 'balanced' | 'strict' = body.mode === 'strict' ? 'strict' : 'balanced';
+    const tone: ToneProfile = body.tone === 'direct' ? 'direct' : 'warm-firm';
+
+    const payload = await runCommitGuardPipeline({
+      channel,
+      mode,
+      tone,
+      threadContext: body.threadContext ?? '',
+      userIntent,
+      userId: body.userId,
+    });
+
+    return res.json(payload);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to generate safe reply.';
+    console.error('[CommitGuard /api/v1/draft]', err);
+    return res.status(500).json({ error: message });
+  }
+});
+
+// Deterministic Slop Gate Preview
+app.post('/api/v1/slop-check', (req, res) => {
+  const { text } = req.body as { text?: string };
+  if (typeof text !== 'string') {
+    return res.status(400).json({ error: 'text field is required.' });
+  }
+  const result = runDeterministicSlopGate(text);
+  return res.json(result);
+});
+
+// Human / Manager Sign-Off Endpoint
+app.post('/api/v1/approve', (req, res) => {
+  const {
+    draft_id,
+    approved_by,
+    manager_signer,
+    edited_reply,
+    override_contradiction,
+  } = req.body as {
+    draft_id?: string;
+    approved_by?: string;
+    manager_signer?: string;
+    edited_reply?: string;
+    override_contradiction?: boolean;
+  };
+
+  if (!draft_id) {
+    return res.status(400).json({ error: 'draft_id is required.' });
+  }
+
+  const entry = auditLedgerStore.find((item) => item.draft_id === draft_id);
+  if (!entry) {
+    return res.status(404).json({ error: 'Draft record not found.' });
+  }
+
+  if (entry.judge_verdict === 'CONTRADICTION' && !override_contradiction) {
+    return res.status(409).json({
+      error: 'Fix the rule conflict before approving this reply.',
+    });
+  }
+
+  const pending = pendingDraftStore.get(draft_id);
+  const needsManager = Boolean(pending?.requires_manager_signoff);
+  if (needsManager && (!manager_signer || !manager_signer.trim())) {
+    return res.status(409).json({
+      error: 'Manager approval name is required for this commitment.',
+    });
+  }
+
+  if (typeof edited_reply === 'string' && edited_reply.trim()) {
+    const recheck = runDeterministicSlopGate(edited_reply);
+    entry.final_reply = recheck.cleanedText;
+    entry.word_count = recheck.metrics.wordCount;
+  }
+
+  entry.approval_status = manager_signer?.trim() ? 'MANAGER_SIGNED' : 'APPROVED';
+  entry.approved_by = approved_by?.trim() || 'operator@studio.internal';
+  entry.manager_signer = manager_signer?.trim() || null;
+  entry.approved_at = new Date().toISOString();
+
+  if (pending) {
+    pending.assembled_reply = entry.final_reply;
+  }
+
+  return res.json({
+    ok: true,
+    auditEntry: entry,
+  });
+});
+
+// Rules CRUD
+app.post('/api/v1/policies', (req, res) => {
+  const body = req.body as Partial<PolicyDocument>;
+  if (!body.policy_id || !body.title || !body.content) {
+    return res.status(400).json({ error: 'Short code, title, and rule text are required.' });
+  }
+  const existingIdx = policiesStore.findIndex((p) => p.policy_id === body.policy_id);
+  const nextDoc: PolicyDocument = {
+    policy_id: body.policy_id.trim().toUpperCase(),
+    title: body.title.trim(),
+    section_title: body.section_title?.trim() || 'Rule Terms',
+    version: body.version?.trim() || 'v1',
+    owner: body.owner?.trim() || 'Elena Vance',
+    effective_date: body.effective_date || new Date().toISOString().slice(0, 10),
+    category: body.category ?? 'scope',
+    content: body.content.trim(),
+  };
+
+  if (existingIdx >= 0) {
+    policiesStore[existingIdx] = nextDoc;
+  } else {
+    policiesStore.unshift(nextDoc);
+  }
+  return res.json({ policy: nextDoc, policies: policiesStore });
+});
+
+app.delete('/api/v1/policies/:id', (req, res) => {
+  const id = req.params.id.trim().toUpperCase();
+  const idx = policiesStore.findIndex((p) => p.policy_id === id);
+  if (idx >= 0) {
+    policiesStore.splice(idx, 1);
+  }
+  return res.json({ policies: policiesStore });
+});
+
+// Project due date update
+app.post('/api/v1/webhooks/pm', (req, res) => {
+  const { task_id, approved_due_date, status } = req.body as {
+    task_id?: string;
+    approved_due_date?: string;
+    status?: 'In Progress' | 'Scheduled' | 'Blocked' | 'Review';
+  };
+
+  const task = pmTasksStore.find((t) => t.task_id === task_id);
+  if (!task) {
+    return res.status(404).json({ error: 'Project task not found.' });
+  }
+
+  if (approved_due_date) {
+    task.approved_due_date = approved_due_date;
+  }
+  if (status) {
+    task.status = status;
+  }
+  task.last_synced_at = new Date().toISOString();
+  task.stale = false;
+
+  return res.json({
+    ok: true,
+    task,
+    tasks: pmTasksStore,
+  });
+});
