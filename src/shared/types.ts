@@ -85,11 +85,20 @@ export interface ContradictionCheck {
   latencyMs: number;
 }
 
+export interface UserNotice {
+  kind: 'info' | 'warning';
+  title: string;
+  summary: string;
+  details: string;
+}
+
 export interface DraftResponsePayload {
   draft_id: string;
   request_id: string;
   channel: ChannelId;
   mode: 'balanced' | 'strict';
+  reply_needed: boolean;
+  user_notice: UserNotice | null;
   bottom_line: string;
   body_paragraphs: string[];
   assembled_reply: string;

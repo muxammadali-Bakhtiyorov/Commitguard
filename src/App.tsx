@@ -2,11 +2,13 @@ import { useCallback, useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { MotionConfig } from 'motion/react';
 import { LandingPage } from './components/LandingPage.tsx';
+import { LegalPage } from './components/LegalPages.tsx';
 import { PoliciesView } from './components/PoliciesView.tsx';
 import { TopBar, type ActiveTab } from './components/TopBar.tsx';
 import { WorkbenchView } from './components/WorkbenchView.tsx';
 import {
   clearAccessToken,
+  connectGmail,
   googleSignIn,
   initAuth,
   logout,
@@ -25,7 +27,7 @@ export default function App() {
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('reply');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('email');
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
@@ -33,6 +35,15 @@ export default function App() {
   const [tasks, setTasks] = useState<PmTask[]>([]);
   const [scenarios, setScenarios] = useState<GoldenScenario[]>([]);
   const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(null);
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   useEffect(() => {
     const unsubscribe = initAuth(({ user: nextUser, accessToken }) => {
@@ -94,13 +105,26 @@ export default function App() {
       const result = await googleSignIn();
       setUser(result.user);
       setGmailAccessToken(result.accessToken);
-      setActiveTab('reply');
+      setActiveTab('email');
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.';
       setAuthError(message);
     } finally {
       setSigningIn(false);
+    }
+  }, []);
+
+  const handleConnectGmail = useCallback(async () => {
+    setAuthError(null);
+    try {
+      const result = await connectGmail();
+      setUser(result.user);
+      setGmailAccessToken(result.accessToken);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not connect Gmail permissions.';
+      setAuthError(message);
     }
   }, []);
 
@@ -118,7 +142,23 @@ export default function App() {
 
   function handleSelectScenario(scenario: GoldenScenario) {
     setSelectedScenarioId(scenario.id);
-    setActiveTab('reply');
+    setActiveTab(scenario.channel);
+  }
+
+  function navigateHome() {
+    window.history.pushState({}, '', '/');
+    setPathname('/');
+  }
+
+  if (pathname === '/privacy' || pathname === '/terms') {
+    return (
+      <MotionConfig reducedMotion="user">
+        <LegalPage
+          page={pathname === '/privacy' ? 'privacy' : 'terms'}
+          onBack={navigateHome}
+        />
+      </MotionConfig>
+    );
   }
 
   return (
@@ -175,11 +215,20 @@ export default function App() {
           </main>
         ) : (
           <main>
-            {activeTab === 'reply' ? (
+            {activeTab === 'rules' ? (
+              <PoliciesView
+                user={user}
+                policies={policies}
+                tasks={tasks}
+                onPoliciesUpdated={setPolicies}
+                onTasksUpdated={setTasks}
+              />
+            ) : (
               <WorkbenchView
+                workspaceMode={activeTab}
                 user={user}
                 gmailAccessToken={gmailAccessToken}
-                onConnectGmail={handleSignIn}
+                onConnectGmail={handleConnectGmail}
                 onTokenExpired={handleTokenExpired}
                 policies={policies}
                 tasks={tasks}
@@ -187,14 +236,6 @@ export default function App() {
                 selectedScenarioId={selectedScenarioId}
                 onSelectScenario={handleSelectScenario}
                 onClearScenario={() => setSelectedScenarioId(null)}
-              />
-            ) : (
-              <PoliciesView
-                user={user}
-                policies={policies}
-                tasks={tasks}
-                onPoliciesUpdated={setPolicies}
-                onTasksUpdated={setTasks}
               />
             )}
           </main>

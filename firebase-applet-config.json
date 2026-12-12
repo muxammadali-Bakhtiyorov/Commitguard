@@ -1,12 +1,12 @@
 {
-  "projectId": "noble-realm-q4cnq",
-  "appId": "1:149128915292:web:0d902d8c82ef35bca23999",
-  "apiKey": "AIzaSyB0nWDNIlWV12Ujsb3dP2NIbPw-TYreCms",
-  "authDomain": "noble-realm-q4cnq.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-commitguard-0b5ff8bd-1195-490b-903a-9ce5d2b26eb1",
-  "storageBucket": "noble-realm-q4cnq.firebasestorage.app",
-  "messagingSenderId": "149128915292",
+  "projectId": "seraphic-return-sq7xb",
+  "appId": "1:689417680379:web:efc7c47d49cebb12b2075e",
+  "apiKey": "AIzaSyD8l2ajLiNXk1oLY9ZfrgbZrsMX5Owzu3c",
+  "authDomain": "seraphic-return-sq7xb.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "seraphic-return-sq7xb.firebasestorage.app",
+  "messagingSenderId": "689417680379",
   "measurementId": "",
-  "oAuthClientId": "149128915292-pdab29bch1ekut7qqac7jb554n5u63o8.apps.googleusercontent.com",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }

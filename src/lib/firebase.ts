@@ -10,7 +10,7 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId || '(default)');
 export const auth = getAuth(app);
 
 export const GMAIL_SCOPES = [
@@ -18,12 +18,17 @@ export const GMAIL_SCOPES = [
   'https://www.googleapis.com/auth/gmail.compose',
 ] as const;
 
-const provider = new GoogleAuthProvider();
-for (const scope of GMAIL_SCOPES) {
-  provider.addScope(scope);
-}
-provider.setCustomParameters({
+const basicProvider = new GoogleAuthProvider();
+basicProvider.setCustomParameters({
   prompt: 'select_account',
+});
+
+const gmailProvider = new GoogleAuthProvider();
+for (const scope of GMAIL_SCOPES) {
+  gmailProvider.addScope(scope);
+}
+gmailProvider.setCustomParameters({
+  prompt: 'consent select_account',
 });
 
 let isSigningIn = false;
@@ -107,10 +112,25 @@ export function initAuth(
   });
 }
 
-export async function googleSignIn(): Promise<{ user: User; accessToken: string }> {
+export async function googleSignIn(): Promise<{ user: User; accessToken: string | null }> {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(auth, basicProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      // Basic sign-in token does not include Gmail scopes unless previously granted
+      cachedAccessToken = null;
+    }
+    return { user: result.user, accessToken: cachedAccessToken };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export async function connectGmail(): Promise<{ user: User; accessToken: string }> {
+  try {
+    isSigningIn = true;
+    const result = await signInWithPopup(auth, gmailProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Google sign-in completed, but Gmail permission token was not returned.');

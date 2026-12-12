@@ -572,8 +572,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 bg-white">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-6 text-xs text-slate-500">
-          <span className="font-semibold text-slate-900">CommitGuard</span>
-          <span>Safe client replies backed by your rules and Gmail</span>
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="font-semibold text-slate-900">CommitGuard</span>
+            <span>Safe client replies backed by your rules and Gmail</span>
+          </div>
+          <div className="flex items-center gap-4">
+            <a href="/privacy" className="hover:text-slate-950 hover:underline underline-offset-4">
+              Privacy Policy
+            </a>
+            <a href="/terms" className="hover:text-slate-950 hover:underline underline-offset-4">
+              Terms of Service
+            </a>
+          </div>
         </div>
       </footer>
     </div>

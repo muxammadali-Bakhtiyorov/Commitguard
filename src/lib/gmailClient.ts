@@ -5,6 +5,8 @@ export class GmailAuthError extends Error {
   }
 }
 
+export type EmailPriorityLevel = 'high' | 'normal' | 'low';
+
 export interface GmailMessageItem {
   id: string;
   threadId: string;
@@ -12,10 +14,16 @@ export interface GmailMessageItem {
   replyToEmail: string;
   subject: string;
   date: string;
+  internalDateMs: number;
   messageIdHeader: string;
   snippet: string;
   bodyText: string;
   unread: boolean;
+  important: boolean;
+  starred: boolean;
+  priority: EmailPriorityLevel;
+  priorityScore: number;
+  priorityReason: string | null;
 }
 
 interface GmailHeader {
@@ -32,6 +40,7 @@ interface GmailPart {
 interface GmailMessageResponse {
   id: string;
   threadId: string;
+  internalDate?: string;
   labelIds?: string[];
   snippet?: string;
   payload?: {
@@ -39,6 +48,93 @@ interface GmailMessageResponse {
     headers?: GmailHeader[];
     body?: { data?: string };
     parts?: GmailPart[];
+  };
+}
+
+const HIGH_SIGNAL_TERMS = [
+  'urgent',
+  'asap',
+  'deadline',
+  'rush',
+  'refund',
+  'invoice',
+  'payment',
+  'quote',
+  'pricing',
+  'budget',
+  'contract',
+  'proposal',
+  'scope',
+  'deliver',
+  'approve',
+  'sla',
+  'friday',
+  'today',
+  'tomorrow',
+];
+
+function scoreMessageImportance(params: {
+  labelIds: string[];
+  from: string;
+  subject: string;
+  snippet: string;
+}): { priority: EmailPriorityLevel; score: number; reason: string | null } {
+  const labels = params.labelIds;
+  const unread = labels.includes('UNREAD');
+  const important = labels.includes('IMPORTANT');
+  const starred = labels.includes('STARRED');
+  const isPromoOrSocial =
+    labels.includes('CATEGORY_PROMOTIONS') ||
+    labels.includes('CATEGORY_SOCIAL') ||
+    labels.includes('CATEGORY_FORUMS');
+
+  const combinedText = `${params.subject} ${params.snippet}`.toLowerCase();
+  const isAutomated =
+    /no-?reply|noreply|notifications@|newsletter|digest|mailer-daemon/i.test(params.from);
+
+  let score = 0;
+  const reasons: string[] = [];
+
+  if (starred) {
+    score += 45;
+    reasons.push('Starred');
+  }
+  if (important) {
+    score += 30;
+    reasons.push('Marked important');
+  }
+  if (unread) {
+    score += 20;
+    if (!isPromoOrSocial && !isAutomated) {
+      reasons.push('Unread');
+    }
+  }
+
+  let keywordHits = 0;
+  for (const term of HIGH_SIGNAL_TERMS) {
+    if (combinedText.includes(term)) {
+      keywordHits += 1;
+    }
+  }
+  if (keywordHits > 0) {
+    score += Math.min(35, keywordHits * 15);
+    reasons.push('Needs decision or terms');
+  }
+
+  if (isPromoOrSocial) {
+    score -= 40;
+  }
+  if (isAutomated) {
+    score -= 25;
+  }
+
+  const priority: EmailPriorityLevel =
+    score >= 40 ? 'high' : score >= 10 ? 'normal' : 'low';
+
+  return {
+    priority,
+    score,
+    reason: reasons.length > 0 && priority === 'high' ? reasons[0] : null,
   };
 }
 
@@ -197,7 +293,7 @@ async function gmailFetch<T>(url: string, accessToken: string, init?: RequestIni
 export async function listInboxMessages(
   accessToken: string,
   searchQuery = '',
-  maxResults = 12
+  maxResults = 18
 ): Promise<GmailMessageItem[]> {
   const params = new URLSearchParams({
     labelIds: 'INBOX',
@@ -226,12 +322,21 @@ export async function listInboxMessages(
 
   return detailed.map((msg) => {
     const headers = msg.payload?.headers;
+    const labels = msg.labelIds ?? [];
     const from = getHeader(headers, 'From') || 'Unknown sender';
     const replyToHeader = getHeader(headers, 'Reply-To');
     const subject = getHeader(headers, 'Subject') || '(No subject)';
     const date = formatShortDate(getHeader(headers, 'Date'));
     const messageIdHeader = getHeader(headers, 'Message-ID');
     const bodyText = extractBodyFromPayload(msg.payload) || msg.snippet || '';
+    const snippet = msg.snippet ?? '';
+
+    const scored = scoreMessageImportance({
+      labelIds: labels,
+      from,
+      subject,
+      snippet,
+    });
 
     return {
       id: msg.id,
@@ -240,10 +345,16 @@ export async function listInboxMessages(
       replyToEmail: extractEmailAddress(replyToHeader || from),
       subject,
       date,
+      internalDateMs: Number(msg.internalDate || 0),
       messageIdHeader,
-      snippet: msg.snippet ?? '',
+      snippet,
       bodyText: bodyText.slice(0, 4000),
-      unread: Boolean(msg.labelIds?.includes('UNREAD')),
+      unread: labels.includes('UNREAD'),
+      important: labels.includes('IMPORTANT'),
+      starred: labels.includes('STARRED'),
+      priority: scored.priority,
+      priorityScore: scored.score,
+      priorityReason: scored.reason,
     };
   });
 }

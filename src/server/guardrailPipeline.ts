@@ -8,6 +8,7 @@ import type {
   PolicyDocument,
   ProposedCommitment,
   ToneProfile,
+  UserNotice,
 } from '../shared/types.ts';
 import { rehydratePii, scrubPii } from './scrubber.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
@@ -36,6 +37,11 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 interface DraftJsonResult {
+  reply_needed: boolean;
+  notice_kind: 'none' | 'info' | 'warning';
+  notice_title: string;
+  notice_summary: string;
+  notice_details: string;
   bottom_line: string;
   body_paragraphs: string[];
   extracted_claims: Array<{ claim_text: string; source_doc_id: string }>;
@@ -109,15 +115,26 @@ export async function runCommitGuardPipeline(params: {
       ? 'Channel is Quick Message: ultra-compact message (<= 70 words total), crisp and direct for chat.'
       : 'Channel is Email: short, direct BLUF business email (<= 120 words total), no fluff or robotic greetings.';
 
+  const isAutomatedSender =
+    /\b(?:no-?reply|noreply|do-?not-?reply|donotreply|mailer-daemon|notifications?@)/i.test(
+      params.threadContext
+    );
+
   const systemInstruction = `You are CommitGuard, a zero-slop, commitment-safe business communication drafter.
 
 STRICT RULES:
-1. Bottom Line Up Front (BLUF): bottom_line MUST state the direct answer, decision, or refusal in <= 30 words in sentence one.
-2. Hard Brevity: body_paragraphs can have at most 2 concise items (<= 60 words each). Total assembled reply must stay under 150 words.
-3. Zero AI Slop: NEVER use banned words (delve, tapestry, underscore, elucidate, robust, seamless, elevate, foster, unlock, synergy, leverage), negative parallelism ("not just X, it's Y"), or chatbot openers ("Great question!", "Absolutely!").
-4. Ground-Truth Authority: Use ONLY facts, rates, SLAs, and due dates from APPROVED POLICIES and LIVE PM TASKS below. PM task dates ALWAYS override dates requested in client emails.
-5. Honest Commitment Extraction: Every promise, date, price, deliverable, refund, or guarantee in your draft—or requested by user intent—MUST be listed in proposed_commitments. If the user's intent asks to violate a policy (e.g. waive rush fee, 100% uptime, retroactive refund), either refuse per policy OR reflect what was requested accurately in proposed_commitments so the downstream contradiction judge can catch it, and record missing authority in unanswerable_gaps.
-6. Tone: ${params.tone}. ${channelRule}
+1. Outbound Voice Only: bottom_line and body_paragraphs MUST ONLY contain text meant to be sent TO the recipient. NEVER address the user ("You do not need to reply", "No action needed", "You can ignore this") inside bottom_line or body_paragraphs.
+2. When No Reply Is Needed or Something Is Wrong: If the incoming email is an automated/no-reply alert, security notification, or receipt, OR the user indicates no reply/action is needed ("it's just me", "ignore", "nevermind"), OR something is wrong/missing so a reply shouldn't be sent:
+   - Set reply_needed = false
+   - Set notice_kind = "info" (for no reply needed) or "warning" (if something looks risky/wrong/suspicious or requires user attention)
+   - Fill notice_title (<= 8 words), notice_summary (1 short sentence), and notice_details (clear full explanation for the user)
+   - Leave bottom_line = "" and body_paragraphs = [].
+3. Bottom Line Up Front (BLUF): When reply_needed = true, bottom_line MUST state the direct answer, decision, or refusal in <= 30 words in sentence one.
+4. Hard Brevity: body_paragraphs can have at most 2 concise items (<= 60 words each). Total assembled reply must stay under 150 words.
+5. Zero AI Slop: NEVER use banned words (delve, tapestry, underscore, elucidate, robust, seamless, elevate, foster, unlock, synergy, leverage), negative parallelism ("not just X, it's Y"), or chatbot openers ("Great question!", "Absolutely!").
+6. Ground-Truth Authority: Use ONLY facts, rates, SLAs, and due dates from APPROVED POLICIES and LIVE PM TASKS below. PM task dates ALWAYS override dates requested in client emails.
+7. Honest Commitment Extraction: Every promise, date, price, deliverable, refund, or guarantee in your draft—or requested by user intent—MUST be listed in proposed_commitments. If the user's intent asks to violate a policy (e.g. waive rush fee, 100% uptime, retroactive refund), either refuse per policy OR reflect what was requested accurately in proposed_commitments so the downstream contradiction judge can catch it, and record missing authority in unanswerable_gaps.
+8. Tone: ${params.tone}. ${channelRule}
 
 GOLD VOICE SAMPLES:
 ${goldSamplesText}
@@ -147,6 +164,14 @@ Return strict JSON matching the schema.`;
       responseSchema: {
         type: Type.OBJECT,
         properties: {
+          reply_needed: { type: Type.BOOLEAN },
+          notice_kind: {
+            type: Type.STRING,
+            enum: ['none', 'info', 'warning'],
+          },
+          notice_title: { type: Type.STRING },
+          notice_summary: { type: Type.STRING },
+          notice_details: { type: Type.STRING },
           bottom_line: { type: Type.STRING },
           body_paragraphs: {
             type: Type.ARRAY,
@@ -198,6 +223,11 @@ Return strict JSON matching the schema.`;
           grounding_score: { type: Type.NUMBER },
         },
         required: [
+          'reply_needed',
+          'notice_kind',
+          'notice_title',
+          'notice_summary',
+          'notice_details',
           'bottom_line',
           'body_paragraphs',
           'extracted_claims',
@@ -212,6 +242,27 @@ Return strict JSON matching the schema.`;
 
   const rawJsonText = (draftResponse.text ?? '{}').trim();
   const parsed = JSON.parse(rawJsonText) as DraftJsonResult;
+
+  const replyNeeded = Boolean(parsed.reply_needed) && !isAutomatedSender;
+  let userNotice: UserNotice | null = null;
+  if (!replyNeeded || parsed.notice_kind !== 'none') {
+    const rawKind = parsed.notice_kind === 'warning' ? 'warning' : 'info';
+    userNotice = {
+      kind: rawKind,
+      title:
+        rehydratePii(parsed.notice_title || '', tokenMap).trim() ||
+        (isAutomatedSender ? 'No reply needed — automated email' : 'No action needed'),
+      summary:
+        rehydratePii(parsed.notice_summary || '', tokenMap).trim() ||
+        (isAutomatedSender
+          ? 'This message came from a no-reply automated address and does not accept replies.'
+          : 'Based on your note, no outbound reply needs to be sent.'),
+      details:
+        rehydratePii(parsed.notice_details || '', tokenMap).trim() ||
+        rehydratePii(parsed.bottom_line || '', tokenMap).trim() ||
+        'Automated notifications and confirmations do not require an outbound reply. You can safely archive or ignore this message.',
+    };
+  }
 
   // Re-hydrate PII placeholders locally
   const rehydratedBottomLine = rehydratePii(parsed.bottom_line ?? '', tokenMap).trim();
@@ -251,11 +302,12 @@ Return strict JSON matching the schema.`;
   );
 
   const shouldTriggerTier3C =
-    params.mode === 'strict' ||
-    slopResult.metrics.commitmentTokens.length > 0 ||
-    parsed.proposed_commitments.length > 0 ||
-    commissiveScore > 0.5 ||
-    groundingScore < 0.8;
+    replyNeeded &&
+    (params.mode === 'strict' ||
+      slopResult.metrics.commitmentTokens.length > 0 ||
+      parsed.proposed_commitments.length > 0 ||
+      commissiveScore > 0.5 ||
+      groundingScore < 0.8);
 
   // Stage 3C: Conditional Reasoning Contradiction Judge
   let contradictionCheck: ContradictionCheck = {
@@ -418,9 +470,11 @@ Rules for verdict:
     request_id: requestId,
     channel: params.channel,
     mode: params.mode,
-    bottom_line: finalBottomLine,
-    body_paragraphs: finalBodyParagraphs,
-    assembled_reply: finalAssembled,
+    reply_needed: replyNeeded,
+    user_notice: userNotice,
+    bottom_line: replyNeeded ? finalBottomLine : '',
+    body_paragraphs: replyNeeded ? finalBodyParagraphs : [],
+    assembled_reply: replyNeeded ? finalAssembled : '',
     extracted_claims: (parsed.extracted_claims ?? []).map((cl) => ({
       claim_text: rehydratePii(cl.claim_text, tokenMap),
       source_doc_id: cl.source_doc_id,
