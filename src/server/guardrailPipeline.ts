@@ -4,6 +4,8 @@ import type {
   ChannelId,
   ContradictionCheck,
   DraftResponsePayload,
+  PmTask,
+  PolicyDocument,
   ProposedCommitment,
   ToneProfile,
 } from '../shared/types.ts';
@@ -67,6 +69,8 @@ export async function runCommitGuardPipeline(params: {
   threadContext: string;
   userIntent: string;
   userId?: string;
+  policies?: PolicyDocument[];
+  tasks?: PmTask[];
 }): Promise<DraftResponsePayload> {
   const ai = getGeminiClient();
 
@@ -77,7 +81,9 @@ export async function runCommitGuardPipeline(params: {
   const tokenMap = { ...scrubbedThread.tokenMap, ...scrubbedIntent.tokenMap };
 
   const { policies, tasks } = retrieveRelevantGroundTruth(
-    `${params.threadContext} ${params.userIntent}`
+    `${params.threadContext} ${params.userIntent}`,
+    params.policies,
+    params.tasks
   );
 
   const policyContext = policies

@@ -3,8 +3,9 @@ import { motion, AnimatePresence } from 'motion/react';
 import { ArrowRight, Check, Lock, ShieldAlert, Unlock } from 'lucide-react';
 
 interface LandingPageProps {
-  onStartDrafting: () => void;
-  onOpenRules: () => void;
+  onSignIn: () => void;
+  signingIn?: boolean;
+  authError?: string | null;
 }
 
 interface HeroDemoCase {
@@ -55,8 +56,9 @@ const SLOP_AFTER =
 const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1];
 
 export const LandingPage: React.FC<LandingPageProps> = ({
-  onStartDrafting,
-  onOpenRules,
+  onSignIn,
+  signingIn = false,
+  authError = null,
 }) => {
   const [activeCaseId, setActiveCaseId] = useState<'rush' | 'refund'>('rush');
   const [stage, setStage] = useState<'scanning' | 'caught' | 'fixed'>('caught');
@@ -66,7 +68,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
   const activeCase = HERO_CASES.find((c) => c.id === activeCaseId) ?? HERO_CASES[0];
 
-  // Auto-cycle hero scan animation when switching cases
   useEffect(() => {
     setStage('scanning');
     setPromiseLocked(true);
@@ -79,23 +80,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   }, [activeCaseId]);
 
   return (
-    <div className="bg-slate-50 text-slate-900">
+    <div id="top" className="bg-slate-50 text-slate-900">
       {/* Hero Section */}
       <section className="relative overflow-hidden border-b border-slate-200 bg-white">
-        {/* Subtle architectural dot grid */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 opacity-[0.35]"
           style={{
-            backgroundImage:
-              'radial-gradient(#cbd5e1 1px, transparent 1px)',
+            backgroundImage: 'radial-gradient(#cbd5e1 1px, transparent 1px)',
             backgroundSize: '24px 24px',
           }}
         />
 
         <div className="relative mx-auto max-w-6xl px-6 pb-20 pt-16 lg:pb-28 lg:pt-24">
           <div className="grid grid-cols-1 items-center gap-12 lg:grid-cols-12">
-            {/* Left Copy */}
             <div className="lg:col-span-6">
               <motion.p
                 initial={{ opacity: 0, y: 12 }}
@@ -121,7 +119,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 transition={{ duration: 0.6, delay: 0.14, ease: EASE_OUT_EXPO }}
                 className="mt-5 max-w-xl text-base leading-relaxed text-slate-600 sm:text-lg"
               >
-                CommitGuard writes direct emails and client messages grounded in your real rates, deadlines, and refund rules—and locks accidental promises before you hit send.
+                Sign in with Google to connect your Gmail inbox, save your pricing and deadline rules in your account, and draft rule-checked replies in seconds.
               </motion.p>
 
               <motion.div
@@ -132,10 +130,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               >
                 <button
                   type="button"
-                  onClick={onStartDrafting}
-                  className="group inline-flex items-center gap-2 rounded-lg bg-slate-950 px-6 py-3 text-sm font-semibold text-white transition-all hover:bg-blue-700 whitespace-nowrap shrink-0"
+                  onClick={onSignIn}
+                  disabled={signingIn}
+                  className="group inline-flex items-center gap-2 rounded-lg bg-slate-950 px-6 py-3 text-sm font-semibold text-white transition-all hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
-                  <span>Start Writing Safe Replies</span>
+                  <span>{signingIn ? 'Opening Workspace...' : 'Start Writing Safe Replies'}</span>
                   <ArrowRight
                     className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
                     aria-hidden="true"
@@ -150,21 +149,29 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </a>
               </motion.div>
 
+              {authError && (
+                <div
+                  role="alert"
+                  className="mt-4 max-w-md rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
+                >
+                  {authError}
+                </div>
+              )}
+
               <motion.div
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 transition={{ duration: 0.6, delay: 0.34 }}
                 className="mt-10 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-slate-200 pt-6 text-xs text-slate-500"
               >
-                <span>Under 1 ms filler check</span>
+                <span>Direct Gmail inbox replies</span>
                 <span aria-hidden="true">·</span>
-                <span>Private details hidden automatically</span>
+                <span>Rules saved to your account</span>
                 <span aria-hidden="true">·</span>
                 <span>Zero unapproved discounts</span>
               </motion.div>
             </div>
 
-            {/* Right Interactive Kinetic Guardrail Stage */}
             <motion.div
               initial={{ opacity: 0, y: 24, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -172,7 +179,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               className="lg:col-span-6"
             >
               <div className="rounded-2xl border border-slate-800 bg-slate-950 p-5 text-slate-100 shadow-2xl shadow-slate-950/15 sm:p-6">
-                {/* Interactive Scenario Tabs with layoutId */}
                 <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
                   <div className="flex items-center gap-1 rounded-lg bg-slate-900 p-1">
                     {HERO_CASES.map((item) => {
@@ -204,7 +210,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   </span>
                 </div>
 
-                {/* Client Message */}
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3.5">
                   <div className="text-[11px] font-medium text-slate-400">
                     Client asked
@@ -214,7 +219,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   </p>
                 </div>
 
-                {/* Animated Scan / Catch / Fix Transition */}
                 <div className="relative my-4 overflow-hidden rounded-xl border border-slate-800 bg-slate-900 p-4">
                   {stage === 'scanning' && (
                     <motion.div
@@ -294,7 +298,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   </AnimatePresence>
                 </div>
 
-                {/* Interactive Promise Lock Micro-Interaction */}
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-3">
                   <button
                     type="button"
@@ -321,7 +324,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       if (promiseLocked) {
                         setPromiseLocked(false);
                       } else {
-                        onStartDrafting();
+                        onSignIn();
                       }
                     }}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
@@ -367,7 +370,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         </motion.div>
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-          {/* Card 1: Span 2 */}
           <motion.article
             initial={{ opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -384,7 +386,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               </span>
             </div>
             <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
-              Every date, hourly rate, refund term, and uptime number is checked against the rules you save in My Rules. Anything unapproved locks the Copy button until a human confirms it.
+              Every date, hourly rate, refund term, and uptime number is checked against your saved rules. Anything unapproved locks sending until you confirm it.
             </p>
 
             <div className="mt-6 grid grid-cols-1 gap-3 border-t border-slate-100 pt-5 sm:grid-cols-3">
@@ -409,7 +411,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
           </motion.article>
 
-          {/* Card 2: Span 1 Interactive Slop Stripper */}
           <motion.article
             initial={{ opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -454,7 +455,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
           </motion.article>
 
-          {/* Card 3: Span 1 Interactive Privacy Mask */}
           <motion.article
             initial={{ opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -476,7 +476,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </button>
               </div>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                Client emails, phone numbers, and invoice codes are masked on your server before any AI call.
+                Client emails, phone numbers, and invoice codes are masked before AI drafting runs.
               </p>
             </div>
 
@@ -487,7 +487,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </div>
           </motion.article>
 
-          {/* Card 4: Span 2 Email & Telegram */}
           <motion.article
             initial={{ opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -497,31 +496,31 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           >
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="text-xl font-bold text-slate-950">
-                04. Built for Email &amp; Quick Messages
+                04. Connected to your Gmail inbox
               </h3>
               <button
                 type="button"
-                onClick={onOpenRules}
+                onClick={onSignIn}
                 className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0"
               >
-                Edit your rules
+                Connect Google account
               </button>
             </div>
             <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
-              Switch between structured client emails and crisp chat replies using one shared set of business rules and project dates.
+              Read incoming client emails directly in your workspace, draft a rule-verified reply, and review everything before saving or sending through Gmail.
             </p>
 
             <div className="mt-6 grid grid-cols-1 gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2">
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                <div className="text-xs font-semibold text-slate-900">Email Replies</div>
+                <div className="text-xs font-semibold text-slate-900">Direct Inbox Picker</div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Bottom-line answer in sentence one, exact policy terms, under 120 words.
+                  Pick any email in your inbox to load the thread, subject, and sender automatically.
                 </p>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                <div className="text-xs font-semibold text-slate-900">Quick Messages</div>
+                <div className="text-xs font-semibold text-slate-900">Persistent Account Rules</div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  Short, natural chat replies under 70 words with one-tap promise confirmation.
+                  Your prices, SLAs, and project deadlines stay saved under your Google login.
                 </p>
               </div>
             </div>
@@ -543,7 +542,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               Keep your promises tight. Reply in seconds.
             </h2>
             <p className="mt-3 text-sm leading-relaxed text-slate-300 sm:text-base">
-              Try a real client message right now or customize your rates and deadlines in My Rules.
+              Sign in with Google to open your workspace directly—your rules and Gmail inbox stay synced to your account.
             </p>
           </motion.div>
 
@@ -556,10 +555,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           >
             <button
               type="button"
-              onClick={onStartDrafting}
-              className="group inline-flex items-center gap-2 rounded-lg bg-white px-6 py-3.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-slate-200 whitespace-nowrap shrink-0"
+              onClick={onSignIn}
+              disabled={signingIn}
+              className="group inline-flex items-center gap-2 rounded-lg bg-white px-6 py-3.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-slate-200 disabled:opacity-60 whitespace-nowrap shrink-0"
             >
-              <span>Open Reply Drafter</span>
+              <span>{signingIn ? 'Opening Workspace...' : 'Open Reply Drafter'}</span>
               <ArrowRight
                 className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
                 aria-hidden="true"
@@ -573,23 +573,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       <footer className="border-t border-slate-200 bg-white">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-6 text-xs text-slate-500">
           <span className="font-semibold text-slate-900">CommitGuard</span>
-          <div className="flex items-center gap-6">
-            <button
-              type="button"
-              onClick={onStartDrafting}
-              className="hover:text-slate-900"
-            >
-              Write Reply
-            </button>
-            <button
-              type="button"
-              onClick={onOpenRules}
-              className="hover:text-slate-900"
-            >
-              My Rules
-            </button>
-            <span>Email &amp; Messages</span>
-          </div>
+          <span>Safe client replies backed by your rules and Gmail</span>
         </div>
       </footer>
     </div>

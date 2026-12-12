@@ -156,14 +156,21 @@ export const pendingDraftStore = new Map<
   }
 >();
 
-export function retrieveRelevantGroundTruth(query: string) {
+export function retrieveRelevantGroundTruth(
+  query: string,
+  customPolicies?: PolicyDocument[],
+  customTasks?: PmTask[]
+) {
+  const activePolicies = customPolicies && customPolicies.length > 0 ? customPolicies : policiesStore;
+  const activeTasks = customTasks && customTasks.length > 0 ? customTasks : pmTasksStore;
+
   const tokens = query
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
     .filter((t) => t.length > 2);
 
-  const scoredPolicies = policiesStore.map((policy) => {
+  const scoredPolicies = activePolicies.map((policy) => {
     const haystack = `${policy.policy_id} ${policy.title} ${policy.section_title} ${policy.content}`.toLowerCase();
     let hits = 0;
     for (const token of tokens) {
@@ -173,10 +180,10 @@ export function retrieveRelevantGroundTruth(query: string) {
   });
 
   scoredPolicies.sort((a, b) => b.score - a.score);
-  const topPolicies = scoredPolicies.filter((p) => p.score > 0).slice(0, 3).map((p) => p.policy);
-  const selectedPolicies = topPolicies.length > 0 ? topPolicies : policiesStore;
+  const topPolicies = scoredPolicies.filter((p) => p.score > 0).slice(0, 4).map((p) => p.policy);
+  const selectedPolicies = topPolicies.length > 0 ? topPolicies : activePolicies.slice(0, 6);
 
-  const scoredTasks = pmTasksStore.map((task) => {
+  const scoredTasks = activeTasks.map((task) => {
     const haystack = `${task.task_id} ${task.title} ${task.provider} ${task.status}`.toLowerCase();
     let hits = 0;
     for (const token of tokens) {
@@ -186,8 +193,8 @@ export function retrieveRelevantGroundTruth(query: string) {
   });
 
   scoredTasks.sort((a, b) => b.score - a.score);
-  const topTasks = scoredTasks.filter((t) => t.score > 0).slice(0, 2).map((t) => t.task);
-  const selectedTasks = topTasks.length > 0 ? topTasks : pmTasksStore;
+  const topTasks = scoredTasks.filter((t) => t.score > 0).slice(0, 3).map((t) => t.task);
+  const selectedTasks = topTasks.length > 0 ? topTasks : activeTasks.slice(0, 4);
 
   return {
     policies: selectedPolicies,

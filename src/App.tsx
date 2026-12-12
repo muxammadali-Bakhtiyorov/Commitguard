@@ -1,21 +1,33 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { MotionConfig } from 'motion/react';
 import { LandingPage } from './components/LandingPage.tsx';
 import { PoliciesView } from './components/PoliciesView.tsx';
 import { TopBar, type ActiveTab } from './components/TopBar.tsx';
 import { WorkbenchView } from './components/WorkbenchView.tsx';
+import {
+  clearAccessToken,
+  googleSignIn,
+  initAuth,
+  logout,
+} from './lib/firebase.ts';
+import { ensureUserWorkspace } from './lib/firestoreStore.ts';
 import type { GoldenScenario, PmTask, PolicyDocument } from './shared/types.ts';
 
 interface BootstrapPayload {
-  policies: PolicyDocument[];
-  tasks: PmTask[];
   goldenScenarios: GoldenScenario[];
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [gmailAccessToken, setGmailAccessToken] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('reply');
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
   const [policies, setPolicies] = useState<PolicyDocument[]>([]);
   const [tasks, setTasks] = useState<PmTask[]>([]);
@@ -23,33 +35,85 @@ export default function App() {
   const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(null);
 
   useEffect(() => {
+    const unsubscribe = initAuth(({ user: nextUser, accessToken }) => {
+      setUser(nextUser);
+      setGmailAccessToken(accessToken);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !user) {
+      setPolicies([]);
+      setTasks([]);
+      return;
+    }
+
     let active = true;
-    async function load() {
+    setWorkspaceLoading(true);
+    setWorkspaceError(null);
+
+    async function loadWorkspace(signedInUser: User) {
       try {
-        const res = await fetch('/api/bootstrap');
-        if (!res.ok) {
-          throw new Error('Could not load workspace.');
-        }
-        const data = (await res.json()) as BootstrapPayload;
+        const [workspace, bootstrapRes] = await Promise.all([
+          ensureUserWorkspace(signedInUser),
+          fetch('/api/bootstrap').catch(() => null),
+        ]);
         if (!active) return;
-        setPolicies(data.policies);
-        setTasks(data.tasks);
-        setScenarios(data.goldenScenarios);
-        if (data.goldenScenarios.length > 0) {
-          setSelectedScenarioId(data.goldenScenarios[0].id);
+
+        setPolicies(workspace.policies);
+        setTasks(workspace.tasks);
+
+        if (bootstrapRes && bootstrapRes.ok) {
+          const data = (await bootstrapRes.json()) as BootstrapPayload;
+          if (!active) return;
+          setScenarios(data.goldenScenarios ?? []);
         }
       } catch (err) {
         if (active) {
-          setLoadError(err instanceof Error ? err.message : 'Connection error.');
+          setWorkspaceError(
+            err instanceof Error ? err.message : 'Could not load your saved workspace.'
+          );
         }
       } finally {
-        if (active) setLoading(false);
+        if (active) setWorkspaceLoading(false);
       }
     }
-    load();
+
+    void loadWorkspace(user);
     return () => {
       active = false;
     };
+  }, [authReady, user?.uid]);
+
+  const handleSignIn = useCallback(async () => {
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      const result = await googleSignIn();
+      setUser(result.user);
+      setGmailAccessToken(result.accessToken);
+      setActiveTab('reply');
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.';
+      setAuthError(message);
+    } finally {
+      setSigningIn(false);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    await logout();
+    setUser(null);
+    setGmailAccessToken(null);
+    setSelectedScenarioId(null);
+  }, []);
+
+  const handleTokenExpired = useCallback(() => {
+    clearAccessToken();
+    setGmailAccessToken(null);
   }, []);
 
   function handleSelectScenario(scenario: GoldenScenario) {
@@ -60,29 +124,47 @@ export default function App() {
   return (
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen bg-slate-50 text-slate-900">
-        <TopBar activeTab={activeTab} onSelectTab={setActiveTab} />
+        <TopBar
+          user={user}
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          onSignIn={() => void handleSignIn()}
+          onSignOut={() => void handleSignOut()}
+          signingIn={signingIn}
+        />
 
-        {activeTab === 'home' ? (
-          <main>
-            <LandingPage
-              onStartDrafting={() => setActiveTab('reply')}
-              onOpenRules={() => setActiveTab('rules')}
-            />
-          </main>
-        ) : loading ? (
+        {!authReady ? (
           <main className="mx-auto max-w-5xl px-6 py-12">
             <div className="h-64 animate-pulse rounded-xl border border-slate-200 bg-white" />
           </main>
-        ) : loadError ? (
+        ) : !user ? (
+          <main>
+            <LandingPage
+              onSignIn={() => void handleSignIn()}
+              signingIn={signingIn}
+              authError={authError}
+            />
+          </main>
+        ) : workspaceLoading ? (
+          <main className="mx-auto max-w-5xl px-6 py-12">
+            <div className="h-64 animate-pulse rounded-xl border border-slate-200 bg-white" />
+          </main>
+        ) : workspaceError ? (
           <main className="mx-auto max-w-5xl px-6 py-12">
             <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-sm text-red-800">
-              {loadError}
+              {workspaceError}
             </div>
           </main>
         ) : (
           <main>
             {activeTab === 'reply' ? (
               <WorkbenchView
+                user={user}
+                gmailAccessToken={gmailAccessToken}
+                onConnectGmail={handleSignIn}
+                onTokenExpired={handleTokenExpired}
+                policies={policies}
+                tasks={tasks}
                 scenarios={scenarios}
                 selectedScenarioId={selectedScenarioId}
                 onSelectScenario={handleSelectScenario}
@@ -90,6 +172,7 @@ export default function App() {
               />
             ) : (
               <PoliciesView
+                user={user}
                 policies={policies}
                 tasks={tasks}
                 onPoliciesUpdated={setPolicies}

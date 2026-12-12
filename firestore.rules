@@ -1,0 +1,198 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSubId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isEmailVerified() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRule(data, userId, ruleId) {
+      return data.keys().hasAll(['ruleId', 'ownerId', 'title', 'content', 'category', 'ownerName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ruleId', 'ownerId', 'title', 'content', 'category', 'ownerName', 'createdAt', 'updatedAt'])
+        && data.ruleId is string
+        && data.ruleId == ruleId
+        && isValidSubId(data.ruleId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 2000
+        && data.category in ['rate_card', 'refund', 'sla', 'scope']
+        && data.ownerName is string
+        && data.ownerName.size() >= 1
+        && data.ownerName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSchedule(data, userId, scheduleId) {
+      return data.keys().hasAll(['scheduleId', 'ownerId', 'title', 'status', 'approvedDueDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['scheduleId', 'ownerId', 'title', 'status', 'approvedDueDate', 'createdAt', 'updatedAt'])
+        && data.scheduleId is string
+        && data.scheduleId == scheduleId
+        && isValidSubId(data.scheduleId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.status in ['In Progress', 'Scheduled', 'Blocked', 'Review']
+        && data.approvedDueDate is string
+        && data.approvedDueDate.size() == 10
+        && data.approvedDueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidApproval(data, userId, approvalId) {
+      return data.keys().hasAll(['approvalId', 'ownerId', 'channel', 'subject', 'replyText', 'managerSigner', 'createdAt'])
+        && data.keys().hasOnly(['approvalId', 'ownerId', 'channel', 'subject', 'replyText', 'managerSigner', 'createdAt'])
+        && data.approvalId is string
+        && data.approvalId == approvalId
+        && isValidSubId(data.approvalId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.channel in ['email', 'message']
+        && data.subject is string
+        && data.subject.size() >= 1
+        && data.subject.size() <= 240
+        && data.replyText is string
+        && data.replyText.size() >= 1
+        && data.replyText.size() <= 2500
+        && data.managerSigner is string
+        && data.managerSigner.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      match /rules/{ruleId} {
+        allow get: if isValidId(userId) && isValidSubId(ruleId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(ruleId)
+          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidRule(incoming(), userId, ruleId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidSubId(ruleId)
+          && isVerifiedOwner(userId)
+          && isValidRule(incoming(), userId, ruleId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'ownerName', 'updatedAt'])
+          && incoming().ruleId == existing().ruleId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(ruleId) && isVerifiedOwner(userId);
+      }
+
+      match /schedules/{scheduleId} {
+        allow get: if isValidId(userId) && isValidSubId(scheduleId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(scheduleId)
+          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidSchedule(incoming(), userId, scheduleId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidSubId(scheduleId)
+          && isVerifiedOwner(userId)
+          && isValidSchedule(incoming(), userId, scheduleId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'approvedDueDate', 'updatedAt'])
+          && incoming().scheduleId == existing().scheduleId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(scheduleId) && isVerifiedOwner(userId);
+      }
+
+      match /approvals/{approvalId} {
+        allow get: if isValidId(userId) && isValidSubId(approvalId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(approvalId)
+          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidApproval(incoming(), userId, approvalId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+  }
+}

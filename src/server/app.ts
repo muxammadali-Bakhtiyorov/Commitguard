@@ -9,7 +9,7 @@ import {
   pmTasksStore,
   policiesStore,
 } from './store.ts';
-import type { ChannelId, PolicyDocument, ToneProfile } from '../shared/types.ts';
+import type { ChannelId, PmTask, PolicyDocument, ToneProfile } from '../shared/types.ts';
 
 export const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -40,6 +40,8 @@ app.post('/api/v1/draft', async (req, res) => {
       threadContext?: string;
       userIntent?: string;
       userId?: string;
+      policies?: PolicyDocument[];
+      tasks?: PmTask[];
     };
 
     const userIntent = (body.userIntent ?? '').trim();
@@ -58,6 +60,8 @@ app.post('/api/v1/draft', async (req, res) => {
       threadContext: body.threadContext ?? '',
       userIntent,
       userId: body.userId,
+      policies: Array.isArray(body.policies) ? body.policies : undefined,
+      tasks: Array.isArray(body.tasks) ? body.tasks : undefined,
     });
 
     return res.json(payload);
