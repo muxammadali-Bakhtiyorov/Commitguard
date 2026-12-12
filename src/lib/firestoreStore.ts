@@ -13,7 +13,14 @@ import {
   where,
   type Timestamp,
 } from 'firebase/firestore';
-import type { AppLang, ChannelId, PmTask, PolicyDocument } from '../shared/types.ts';
+import type {
+  AppLang,
+  ChannelId,
+  PmTask,
+  PolicyDocument,
+  ProductAvailability,
+  ProductItem,
+} from '../shared/types.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
 
 function daysFromNowIso(days: number): string {
@@ -150,6 +157,77 @@ export function getStarterSchedules(lang: AppLang = 'en'): PmTask[] {
   ];
 }
 
+export function getStarterProducts(lang: AppLang = 'en'): ProductItem[] {
+  const now = new Date().toISOString();
+  if (lang === 'ru') {
+    return [
+      {
+        product_id: 'PROD-PORTAL',
+        name: 'Пакет настройки биллинг-портала',
+        price: '$2,400 под ключ',
+        availability: 'in_stock',
+        category: 'Услуги',
+        description:
+          'Полная настройка оплаты, счетов и личного кабинета за 5 рабочих дней. Включает 2 раунда правок и интеграцию Stripe/эквайринга.',
+        updated_at: now,
+      },
+      {
+        product_id: 'PROD-AUDIT',
+        name: 'Аудит безопасности и SSO-входа',
+        price: '$950 разово',
+        availability: 'in_stock',
+        category: 'Аудит',
+        description:
+          'Проверка OAuth/SSO, прав доступа и утечек в течение 3 рабочих дней с отчетом по исправлению уязвимостей.',
+        updated_at: now,
+      },
+      {
+        product_id: 'PROD-SUPPORT',
+        name: 'Приоритетная поддержка Pro',
+        price: '$600 / мес',
+        availability: 'pre_order',
+        category: 'Подписка',
+        description:
+          'Ежемесячное сопровождение, реакция на критические сбои P1 до 4 рабочих часов и гарантия доступности 99.9%.',
+        updated_at: now,
+      },
+    ];
+  }
+
+  return [
+    {
+      product_id: 'PROD-PORTAL',
+      name: 'Client Billing Portal Setup',
+      price: '$2,400 flat',
+      availability: 'in_stock',
+      category: 'Services',
+      description:
+        'Full billing portal, invoicing, and client dashboard setup delivered in 5 business days. Includes 2 revision rounds and payment gateway integration.',
+      updated_at: now,
+    },
+    {
+      product_id: 'PROD-AUDIT',
+      name: 'Security & SSO Login Audit',
+      price: '$950 one-time',
+      availability: 'in_stock',
+      category: 'Audit',
+      description:
+        'Comprehensive OAuth/SSO, permissions, and data security review completed within 3 business days with a prioritized fix report.',
+      updated_at: now,
+    },
+    {
+      product_id: 'PROD-SUPPORT',
+      name: 'Priority Support Retainer',
+      price: '$600 / month',
+      availability: 'pre_order',
+      category: 'Subscription',
+      description:
+        'Monthly maintenance plan with 4-business-hour P1 response SLA and up to 99.9% uptime target.',
+      updated_at: now,
+    },
+  ];
+}
+
 export function sanitizeDocId(raw: string, fallbackPrefix = 'RULE'): string {
   const cleaned = raw
     .trim()
@@ -186,6 +264,18 @@ function normalizeStatus(value?: string): 'In Progress' | 'Scheduled' | 'Blocked
   return 'Scheduled';
 }
 
+function normalizeAvailability(value?: string): ProductAvailability {
+  if (
+    value === 'in_stock' ||
+    value === 'pre_order' ||
+    value === 'custom_quote' ||
+    value === 'unavailable'
+  ) {
+    return value;
+  }
+  return 'in_stock';
+}
+
 function toIsoDateOrFallback(dateStr: string): string {
   if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
   return daysFromNowIso(7);
@@ -198,12 +288,43 @@ function formatTimestamp(ts: unknown): string {
   return new Date().toISOString();
 }
 
+function isPermissionDenied(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return msg.includes('permission-denied') || msg.includes('missing or insufficient permissions');
+}
+
+function readLocalProducts(uid: string, lang: AppLang): ProductItem[] {
+  if (typeof window === 'undefined') return getStarterProducts(lang);
+  try {
+    const raw = window.localStorage.getItem(`commitguard_products_${uid}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ProductItem[];
+      if (Array.isArray(parsed)) return parsed;
+    }
+    const starter = getStarterProducts(lang);
+    window.localStorage.setItem(`commitguard_products_${uid}`, JSON.stringify(starter));
+    return starter;
+  } catch {
+    return getStarterProducts(lang);
+  }
+}
+
+function writeLocalProducts(uid: string, products: ProductItem[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`commitguard_products_${uid}`, JSON.stringify(products));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export async function ensureUserWorkspace(
   user: User,
   lang: AppLang = 'en'
 ): Promise<{
   policies: PolicyDocument[];
   tasks: PmTask[];
+  products: ProductItem[];
 }> {
   const isRu = lang === 'ru';
   const uid = user.uid;
@@ -307,6 +428,61 @@ export async function ensureUserWorkspace(
     })(),
   ]);
 
+  let products: ProductItem[] = [];
+  try {
+    const productsSnap = await getDocs(
+      query(collection(db, 'users', uid, 'products'), where('ownerId', '==', uid), limit(100))
+    );
+    const seedFlagKey = `commitguard_products_seeded_${uid}`;
+    const alreadySeeded =
+      typeof window !== 'undefined' && window.localStorage.getItem(seedFlagKey) === '1';
+
+    if (productsSnap.empty && !alreadySeeded) {
+      const starterProducts = getStarterProducts(lang);
+      for (const item of starterProducts) {
+        const productId = sanitizeDocId(item.product_id, 'PROD');
+        await setDoc(doc(db, 'users', uid, 'products', productId), {
+          productId,
+          ownerId: uid,
+          name: clampString(item.name, 140, 'Product'),
+          price: clampString(item.price, 80, '$0'),
+          availability: normalizeAvailability(item.availability),
+          category: clampString(item.category, 80, 'General'),
+          description: clampString(item.description, 2000, 'Product details'),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(seedFlagKey, '1');
+      }
+      products = starterProducts;
+    } else {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(seedFlagKey, '1');
+      }
+      products = productsSnap.docs.map((d) => {
+        const data = d.data();
+        return {
+          product_id: String(data.productId || d.id),
+          name: String(data.name || ''),
+          price: String(data.price || ''),
+          availability: normalizeAvailability(data.availability),
+          category: String(data.category || (isRu ? 'Общее' : 'General')),
+          description: String(data.description || ''),
+          updated_at: formatTimestamp(data.updatedAt),
+        };
+      });
+    }
+  } catch (error) {
+    if (isPermissionDenied(error)) {
+      // Fallback safely if the user's live Firebase Console hasn't added the /products rule yet
+      products = readLocalProducts(uid, lang);
+    } else {
+      handleFirestoreError(error, OperationType.LIST, `users/${uid}/products`);
+    }
+  }
+
   const policies: PolicyDocument[] = rulesSnap.docs.map((d) => {
     const data = d.data();
     return {
@@ -335,7 +511,7 @@ export async function ensureUserWorkspace(
     };
   });
 
-  return { policies, tasks };
+  return { policies, tasks, products };
 }
 
 export async function saveUserRule(
@@ -407,6 +583,102 @@ export async function deleteUserRule(uid: string, ruleId: string): Promise<void>
   try {
     await deleteDoc(doc(db, 'users', uid, 'rules', cleanId));
   } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveUserProduct(
+  uid: string,
+  input: Partial<ProductItem>,
+  lang: AppLang = 'en'
+): Promise<ProductItem> {
+  const isRu = lang === 'ru';
+  const productId = sanitizeDocId(input.product_id || `PROD-${Date.now()}`, 'PROD');
+  const productRef = doc(db, 'users', uid, 'products', productId);
+  const path = `users/${uid}/products/${productId}`;
+
+  const name = clampString(
+    input.name || '',
+    140,
+    isRu ? 'Товар без названия' : 'Untitled Product'
+  );
+  const price = clampString(input.price || '', 80, isRu ? 'По запросу' : 'Custom quote');
+  const availability = normalizeAvailability(input.availability);
+  const category = clampString(input.category || '', 80, isRu ? 'Услуги' : 'Services');
+  const description = clampString(
+    input.description || '',
+    2000,
+    isRu ? 'Описание товара или услуги' : 'Product or service details'
+  );
+
+  const savedItem: ProductItem = {
+    product_id: productId,
+    name,
+    price,
+    availability,
+    category,
+    description,
+    updated_at: new Date().toISOString(),
+  };
+
+  try {
+    const existing = await getDoc(productRef);
+    if (existing.exists()) {
+      await updateDoc(productRef, {
+        name,
+        price,
+        availability,
+        category,
+        description,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(productRef, {
+        productId,
+        ownerId: uid,
+        name,
+        price,
+        availability,
+        category,
+        description,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    if (isPermissionDenied(error)) {
+      const current = readLocalProducts(uid, lang);
+      const exists = current.some((p) => p.product_id === productId);
+      const next = exists
+        ? current.map((p) => (p.product_id === productId ? savedItem : p))
+        : [savedItem, ...current];
+      writeLocalProducts(uid, next);
+      return savedItem;
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+
+  return savedItem;
+}
+
+export async function deleteUserProduct(
+  uid: string,
+  productId: string,
+  lang: AppLang = 'en'
+): Promise<void> {
+  const cleanId = sanitizeDocId(productId, 'PROD');
+  const path = `users/${uid}/products/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'products', cleanId));
+  } catch (error) {
+    if (isPermissionDenied(error)) {
+      const current = readLocalProducts(uid, lang);
+      writeLocalProducts(
+        uid,
+        current.filter((p) => p.product_id !== cleanId)
+      );
+      return;
+    }
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

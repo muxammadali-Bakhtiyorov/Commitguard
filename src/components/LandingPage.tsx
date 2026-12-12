@@ -154,7 +154,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 transition={{ duration: 0.45, ease: EASE_OUT_EXPO }}
                 className="text-xs font-semibold tracking-wide text-blue-700"
               >
-                {isRu ? 'Защита клиентской переписки' : 'Client Reply Guardrail'}
+                {isRu ? 'Умный бизнес-ассистент для клиентов' : 'Business Reply Assistant Agent'}
               </motion.p>
 
               <motion.h1
@@ -164,7 +164,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 className="mt-3 text-balance text-4xl font-bold tracking-tight text-slate-950 sm:text-5xl lg:text-[3.4rem] lg:leading-[1.08]"
               >
                 {isRu
-                  ? 'Перестаньте отправлять ответы, которые стоят вам денег.'
+                  ? 'Отвечайте клиентам по вашим товарам и правилам за секунды.'
                   : 'Stop sending replies that cost you money.'}
               </motion.h1>
 
@@ -175,8 +175,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 className="mt-5 max-w-xl text-base leading-relaxed text-slate-600 sm:text-lg"
               >
                 {isRu
-                  ? 'Войдите через Google, чтобы подключить Gmail, сохранить свои правила цен и сроков и за секунды проверять каждый ответ перед отправкой.'
-                  : 'Sign in with Google to connect your Gmail inbox, save your pricing and deadline rules in your account, and draft rule-checked replies in seconds.'}
+                  ? 'Добавьте свои продукты, цены, наличие и правила бизнеса. Когда клиент спрашивает о товаре или сроках, ассистент сам готовит точный и безопасный ответ.'
+                  : 'Save your products, pricing, availability, and business rules. Whenever a customer asks about an offer or timeline, the assistant drafts a verified reply in seconds.'}
               </motion.p>
 
               <motion.div
@@ -229,10 +229,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 transition={{ duration: 0.6, delay: 0.34 }}
                 className="mt-10 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-slate-200 pt-6 text-xs text-slate-500"
               >
-                <span>{isRu ? 'Ответы прямо из Gmail' : 'Direct Gmail inbox replies'}</span>
+                <span>{isRu ? 'Каталог продуктов и цен' : 'Your product & price catalog'}</span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {isRu ? 'Правила сохраняются в аккаунте' : 'Rules saved to your account'}
+                  {isRu ? 'Автоответы в почте и чатах' : 'Gmail & quick chat replies'}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{isRu ? 'Никаких случайных скидок' : 'Zero unapproved discounts'}</span>

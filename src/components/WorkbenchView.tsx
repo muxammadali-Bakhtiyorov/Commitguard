@@ -12,6 +12,7 @@ import {
   Lock,
   Mail,
   MessageSquare,
+  Package,
   PenLine,
   RefreshCw,
   Search,
@@ -36,6 +37,7 @@ import type {
   GoldenScenario,
   PmTask,
   PolicyDocument,
+  ProductItem,
   SlopMetrics,
 } from '../shared/types.ts';
 
@@ -51,6 +53,7 @@ interface WorkbenchViewProps {
   onTokenExpired: () => void;
   policies: PolicyDocument[];
   tasks: PmTask[];
+  products: ProductItem[];
   scenarios: GoldenScenario[];
   selectedScenarioId: string | null;
   onSelectScenario: (scenario: GoldenScenario) => void;
@@ -74,6 +77,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   onTokenExpired,
   policies,
   tasks,
+  products,
   scenarios,
   selectedScenarioId,
   onSelectScenario,
@@ -288,11 +292,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
   async function handleGenerate(e?: React.FormEvent) {
     e?.preventDefault();
-    if (!userIntent.trim()) {
+    if (!userIntent.trim() && !threadContext.trim()) {
       setErrorMsg(
         isRu
-          ? 'Сначала напишите, что вы хотите ответить.'
-          : 'Please write what you want to reply first.'
+          ? 'Вставьте вопрос клиента или напишите, что вы хотите ответить.'
+          : 'Paste a client question or describe what you want to reply.'
       );
       return;
     }
@@ -320,6 +324,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           userId: user.uid,
           policies,
           tasks,
+          products,
         }),
       });
 
@@ -1065,12 +1070,16 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           </div>
 
           <div>
-            <label
-              htmlFor="your-intent"
-              className="mb-1.5 block text-sm font-semibold text-slate-900"
-            >
-              {isRu ? 'Что вы хотите ответить?' : 'What do you want to reply?'}
-            </label>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label htmlFor="your-intent" className="text-sm font-semibold text-slate-900">
+                {isRu ? 'Уточнение от вас (необязательно)' : 'Your goal or note (optional)'}
+              </label>
+              <span className="text-[11px] font-medium text-blue-700">
+                {isRu
+                  ? `Продуктов в базе: ${products.length}`
+                  : `${products.length} catalog items active`}
+              </span>
+            </div>
             <textarea
               ref={intentInputRef}
               id="your-intent"
@@ -1080,11 +1089,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               placeholder={
                 isEmailMode
                   ? isRu
-                    ? 'Например: Скажите, что вторник подходит, или +35% за срочность в пятницу.'
-                    : 'e.g. Say Tuesday works, or +35% rush fee for Friday.'
+                    ? 'Оставьте пустым, чтобы ассистент сам ответил по вашим Продуктам и Правилам, или уточните (напр.: «Предложи тариф Pro»).'
+                    : 'Leave blank to let the assistant auto-answer from your Products & Rules, or add a note (e.g. "Say Tuesday works").'
                   : isRu
-                    ? 'Например: Напишите, что не можем отменить доплату за срочность; сдача во вторник.'
-                    : "e.g. Say we can't waive the rush fee; Tuesday delivery."
+                    ? 'Оставьте пустым для автоответа по Продуктам и Правилам или уточните задачу...'
+                    : 'Leave blank to auto-answer from Products & Rules, or add a quick instruction...'
               }
               className="w-full rounded-lg border border-slate-200 bg-white p-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
             />
@@ -1103,19 +1112,19 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           <button
             type="submit"
             disabled={isDrafting}
-            className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+            className="w-full rounded-lg bg-slate-950 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isDrafting
               ? isRu
-                ? 'Проверяю по вашим правилам...'
-                : 'Checking against your rules...'
+                ? 'Подбираю товары и проверяю правила...'
+                : 'Checking products & rules...'
               : isEmailMode
                 ? isRu
-                  ? 'Составить безопасное письмо'
-                  : 'Draft Safe Email'
+                  ? 'Подготовить ответ ассистента'
+                  : 'Draft Assistant Reply'
                 : isRu
-                  ? 'Создать быстрое сообщение'
-                  : 'Generate Quick Message'}
+                  ? 'Сформировать быстрый ответ'
+                  : 'Generate Assistant Message'}
           </button>
 
           {draftResult && draftResult.pii_scrub.maskedCount > 0 && (
@@ -1302,6 +1311,24 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       onChange={(e) => void handleEditReply(e.target.value)}
                       className="w-full rounded-lg border border-slate-200 bg-white p-3.5 text-sm leading-relaxed text-slate-900 focus:border-slate-900 focus:outline-none"
                     />
+                    {draftResult.matched_products && draftResult.matched_products.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                        <span className="inline-flex items-center gap-1 font-medium text-slate-700">
+                          <Package className="h-3.5 w-3.5 text-blue-700" aria-hidden="true" />
+                          <span>
+                            {isRu ? 'Данные из каталога продуктов:' : 'From your product catalog:'}
+                          </span>
+                        </span>
+                        {draftResult.matched_products.map((prod) => (
+                          <span
+                            key={prod.product_id}
+                            className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-medium text-slate-800"
+                          >
+                            {prod.name} · <span className="font-mono text-blue-700">{prod.price}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   {/* Checklist + Actions */}

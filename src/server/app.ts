@@ -7,6 +7,7 @@ import {
   getGoldVoiceSamples,
   getPmTasksStore,
   getPoliciesStore,
+  getProductsStore,
   pendingDraftStore,
   pmTasksStore,
   policiesStore,
@@ -16,6 +17,7 @@ import type {
   ChannelId,
   PmTask,
   PolicyDocument,
+  ProductItem,
   ToneProfile,
 } from '../shared/types.ts';
 
@@ -37,6 +39,7 @@ app.get('/api/bootstrap', (req, res) => {
   res.json({
     policies: getPoliciesStore(lang),
     tasks: getPmTasksStore(lang),
+    products: getProductsStore(lang),
     goldVoiceSamples: getGoldVoiceSamples(lang),
     goldenScenarios: getGoldenScenarios(lang),
     auditLogs: auditLedgerStore,
@@ -55,20 +58,29 @@ app.post('/api/v1/draft', async (req, res) => {
     userId?: string;
     policies?: PolicyDocument[];
     tasks?: PmTask[];
+    products?: ProductItem[];
   };
 
   const lang = resolveLang(body.lang);
   const isRu = lang === 'ru';
 
   try {
-    const userIntent = (body.userIntent ?? '').trim();
-    if (!userIntent) {
+    const threadContext = (body.threadContext ?? '').trim();
+    const rawIntent = (body.userIntent ?? '').trim();
+
+    if (!rawIntent && !threadContext) {
       return res.status(400).json({
         error: isRu
-          ? 'Сначала напишите, что вы хотите ответить.'
-          : 'Please describe what you want to reply first.',
+          ? 'Вставьте вопрос клиента или напишите, что нужно ответить.'
+          : 'Paste a customer question or describe what you want to reply.',
       });
     }
+
+    const userIntent =
+      rawIntent ||
+      (isRu
+        ? 'Ответь клиенту как бизнес-ассистент, используя наш каталог продуктов, точные цены, наличие, описание и правила.'
+        : 'Answer the customer directly as a helpful business assistant using our product catalog, exact prices, availability, specs, and saved rules.');
 
     const channel: ChannelId = body.channel === 'message' ? 'message' : 'email';
     const mode: 'balanced' | 'strict' = body.mode === 'strict' ? 'strict' : 'balanced';
@@ -79,11 +91,12 @@ app.post('/api/v1/draft', async (req, res) => {
       mode,
       tone,
       lang,
-      threadContext: body.threadContext ?? '',
+      threadContext,
       userIntent,
       userId: body.userId,
       policies: Array.isArray(body.policies) ? body.policies : undefined,
       tasks: Array.isArray(body.tasks) ? body.tasks : undefined,
+      products: Array.isArray(body.products) ? body.products : undefined,
     });
 
     return res.json(payload);

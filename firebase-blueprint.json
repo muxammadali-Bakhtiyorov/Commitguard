@@ -122,6 +122,58 @@
       },
       "required": ["scheduleId", "ownerId", "title", "status", "approvedDueDate", "createdAt", "updatedAt"]
     },
+    "BusinessProduct": {
+      "title": "BusinessProduct",
+      "description": "User-owned product or service catalog entry with price, availability, and details used by the assistant agent.",
+      "type": "object",
+      "properties": {
+        "productId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "price": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "availability": {
+          "type": "string",
+          "enum": ["in_stock", "pre_order", "custom_quote", "unavailable"]
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["productId", "ownerId", "name", "price", "availability", "category", "description", "createdAt", "updatedAt"]
+    },
     "ApprovedReplyRecord": {
       "title": "ApprovedReplyRecord",
       "description": "Persisted history of approved and sent replies for a user.",
@@ -177,6 +229,10 @@
     "/users/{userId}/schedules/{scheduleId}": {
       "schema": { "$ref": "#/entities/ProjectSchedule" },
       "description": "User's persisted project delivery dates."
+    },
+    "/users/{userId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/BusinessProduct" },
+      "description": "User's persisted business products, prices, and info."
     },
     "/users/{userId}/approvals/{approvalId}": {
       "schema": { "$ref": "#/entities/ApprovedReplyRecord" },

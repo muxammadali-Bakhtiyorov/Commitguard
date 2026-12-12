@@ -4,6 +4,7 @@ import { MotionConfig } from 'motion/react';
 import { LandingPage } from './components/LandingPage.tsx';
 import { LegalPage } from './components/LegalPages.tsx';
 import { PoliciesView } from './components/PoliciesView.tsx';
+import { ProductsView } from './components/ProductsView.tsx';
 import { TopBar, type ActiveTab } from './components/TopBar.tsx';
 import { WorkbenchView } from './components/WorkbenchView.tsx';
 import {
@@ -15,7 +16,7 @@ import {
 } from './lib/firebase.ts';
 import { ensureUserWorkspace } from './lib/firestoreStore.ts';
 import { I18nProvider, useI18n } from './lib/i18n.tsx';
-import type { GoldenScenario, PmTask, PolicyDocument } from './shared/types.ts';
+import type { GoldenScenario, PmTask, PolicyDocument, ProductItem } from './shared/types.ts';
 
 interface BootstrapPayload {
   goldenScenarios: GoldenScenario[];
@@ -37,6 +38,7 @@ function AppContent() {
 
   const [policies, setPolicies] = useState<PolicyDocument[]>([]);
   const [tasks, setTasks] = useState<PmTask[]>([]);
+  const [products, setProducts] = useState<ProductItem[]>([]);
   const [scenarios, setScenarios] = useState<GoldenScenario[]>([]);
   const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(null);
   const [pathname, setPathname] = useState<string>(() =>
@@ -62,6 +64,7 @@ function AppContent() {
     if (!authReady || !user) {
       setPolicies([]);
       setTasks([]);
+      setProducts([]);
       return;
     }
 
@@ -79,6 +82,7 @@ function AppContent() {
 
         setPolicies(workspace.policies);
         setTasks(workspace.tasks);
+        setProducts(workspace.products);
 
         if (bootstrapRes && bootstrapRes.ok) {
           const data = (await bootstrapRes.json()) as BootstrapPayload;
@@ -236,6 +240,12 @@ function AppContent() {
                 onPoliciesUpdated={setPolicies}
                 onTasksUpdated={setTasks}
               />
+            ) : activeTab === 'products' ? (
+              <ProductsView
+                user={user}
+                products={products}
+                onProductsUpdated={setProducts}
+              />
             ) : (
               <WorkbenchView
                 workspaceMode={activeTab}
@@ -245,6 +255,7 @@ function AppContent() {
                 onTokenExpired={handleTokenExpired}
                 policies={policies}
                 tasks={tasks}
+                products={products}
                 scenarios={scenarios}
                 selectedScenarioId={selectedScenarioId}
                 onSelectScenario={handleSelectScenario}

@@ -7,6 +7,8 @@ import type {
   DraftResponsePayload,
   PmTask,
   PolicyDocument,
+  ProductAvailability,
+  ProductItem,
   ProposedCommitment,
   ToneProfile,
   UserNotice,
@@ -37,6 +39,19 @@ function getGeminiClient(lang: AppLang): GoogleGenAI {
       },
     },
   });
+}
+
+function formatAvailability(status: ProductAvailability, lang: AppLang): string {
+  if (lang === 'ru') {
+    if (status === 'in_stock') return 'В наличии / Доступно';
+    if (status === 'pre_order') return 'Под заказ';
+    if (status === 'custom_quote') return 'Цена по запросу';
+    return 'Нет в наличии';
+  }
+  if (status === 'in_stock') return 'In Stock / Available';
+  if (status === 'pre_order') return 'Pre-Order / Lead Time';
+  if (status === 'custom_quote') return 'Custom Quote';
+  return 'Out of Stock / Unavailable';
 }
 
 interface DraftJsonResult {
@@ -81,22 +96,24 @@ export async function runCommitGuardPipeline(params: {
   userId?: string;
   policies?: PolicyDocument[];
   tasks?: PmTask[];
+  products?: ProductItem[];
 }): Promise<DraftResponsePayload> {
   const lang: AppLang = params.lang === 'ru' ? 'ru' : 'en';
   const isRu = lang === 'ru';
   const ai = getGeminiClient(lang);
 
-  // Stage 1: Local PII Scrubbing + Ground Truth Retrieval
+  // Stage 1: Local PII Scrubbing + Ground Truth Retrieval (Rules, Tasks & Product Catalog)
   const scrubResult = scrubPii(`${params.threadContext}\n\nINTENT: ${params.userIntent}`);
   const scrubbedThread = scrubPii(params.threadContext);
   const scrubbedIntent = scrubPii(params.userIntent);
   const tokenMap = { ...scrubbedThread.tokenMap, ...scrubbedIntent.tokenMap };
 
-  const { policies, tasks } = retrieveRelevantGroundTruth(
+  const { policies, tasks, products } = retrieveRelevantGroundTruth(
     `${params.threadContext} ${params.userIntent}`,
     params.policies,
     params.tasks,
-    lang
+    lang,
+    params.products
   );
 
   const policyContext = policies
@@ -105,6 +122,18 @@ export async function runCommitGuardPipeline(params: {
         `[${p.policy_id} | ${p.version} | Owner: ${p.owner} | ${p.section_title}]\n${p.content}`
     )
     .join('\n\n');
+
+  const productContext =
+    products.length > 0
+      ? products
+          .map(
+            (prod) =>
+              `[${prod.product_id} | ${prod.category} | Price: ${prod.price} | Availability: ${formatAvailability(prod.availability, lang)}]\n${prod.name}\n${prod.description}`
+          )
+          .join('\n\n')
+      : isRu
+        ? '(Каталог продуктов пока пуст.)'
+        : '(Product catalog is currently empty.)';
 
   const taskContext = tasks
     .map(
@@ -131,54 +160,54 @@ export async function runCommitGuardPipeline(params: {
     );
 
   const systemInstruction = isRu
-    ? `Ты — CommitGuard, помощник для деловой переписки без воды, строго проверяющий обещания по правилам пользователя.
+    ? `Ты — CommitGuard, умный бизнес-ассистент для переписки с клиентами. Ты помогаешь отвечать на вопросы о продуктах, ценах, наличии и условиях, строго опираясь на КАТАЛОГ ПРОДУКТОВ, УТВЕРЖДЕННЫЕ ПРАВИЛА и АКТУАЛЬНЫЕ ЗАДАЧИ.
 
 ЯЗЫК ОТВЕТА:
 Пиши ВСЕ текстовые поля для пользователя и клиента СТРОГО НА РУССКОМ ЯЗЫКЕ (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps), если только входящее письмо и намерение пользователя явно не требуют ответа на другом языке.
 
 СТРОГИЕ ПРАВИЛА:
-1. Только исходящий голос: в bottom_line и body_paragraphs должен быть ТОЛЬКО текст, предназначенный ДЛЯ ОТПРАВКИ получателю. НИКОГДА не обращайся к самому пользователю («Ответ не требуется», «Можете проигнорировать», «Действий не нужно») внутри bottom_line или body_paragraphs.
-2. Когда ответ не нужен или что-то не так: если входящее письмо — это автоматическое уведомление, предупреждение безопасности (no-reply), квитанция, ИЛИ пользователь пишет, что отвечать не нужно («это был я», «не важно», «игнор»), ИЛИ чего-то не хватает / что-то подозрительно:
-   - Установи reply_needed = false
-   - Установи notice_kind = "info" (ответ не требуется) или "warning" (есть риск, ошибка или нужно внимание пользователя)
-   - Заполни notice_title (<= 8 слов по-русски), notice_summary (1 короткое предложение по-русски) и notice_details (подробное объяснение по-русски)
-   - Оставь bottom_line = "" и body_paragraphs = [].
-3. Суть в начале (BLUF): если reply_needed = true, bottom_line должен сразу давать прямой ответ, решение или отказ (<= 30 слов).
-4. Краткость: в body_paragraphs не более 2 коротких абзацев (до 60 слов каждый). Весь ответ — до 150 слов.
-5. Без шаблонов ИИ: избегай канцелярита и пустых фраз («Отличный вопрос!», «Конечно!», «Надеюсь, это письмо застанет вас в добром здравии»).
-6. Опора на правила: используй ТОЛЬКО факты, ставки, SLA и даты из УТВЕРЖДЕННЫХ ПРАВИЛ и АКТУАЛЬНЫХ ЗАДАЧ ниже. Даты из задач ВСЕГДА приоритетнее дат, которые просит клиент.
-7. Честный список обещаний: каждое обещание, дату, ставку, возврат или гарантию из черновика (или намерения пользователя) запиши в proposed_commitments. Если намерение нарушает правило (например, отмена доплаты за срочность, 100% uptime, возврат старше 14 дней), либо откажи по правилам, либо честно отрази это в proposed_commitments, чтобы судья противоречий поймал нарушение, и запиши пробелы в unanswerable_gaps.
+1. Только исходящий голос: в bottom_line и body_paragraphs должен быть ТОЛЬКО текст, предназначенный ДЛЯ ОТПРАВКИ клиенту. НИКОГДА не обращайся к самому владельцу бизнеса («Ответ не требуется», «Можете проигнорировать») внутри bottom_line или body_paragraphs.
+2. Помощник по продуктам и ценам: если клиент спрашивает о товаре, услуге, цене, комплектации, сроках или наличии — найди подходящие позиции в КАТАЛОГЕ ПРОДУКТОВ и дай точный, полезный ответ с указанием цены, наличия и условий. В source_doc_id указывай ID продукта (например, PROD-AUDIT) или правила (например, RUSH-FEE).
+3. Никаких выдуманных цен и товаров: если клиент спрашивает о товаре или условии, которых нет в КАТАЛОГЕ ПРОДУКТОВ и ПРАВИЛАХ, не выдумывай цену или характеристики. Укажи пробел в unanswerable_gaps, поставь notice_kind = "warning" и честно предложи уточнение или доступные альтернативы из каталога. Если товар имеет статус «Нет в наличии», обязательно сообщи об этом.
+4. Когда ответ не нужен или что-то не так: если входящее письмо — это автоматическое уведомление (no-reply), квитанция, ИЛИ пользователь пишет, что отвечать не нужно («это был я», «игнор»), ИЛИ не хватает критической информации:
+   - Для автоматических писем или «отвечать не нужно»: установи reply_needed = false, notice_kind = "info", заполни notice_title, notice_summary, notice_details и оставь bottom_line = "", body_paragraphs = [].
+5. Суть в начале (BLUF): если reply_needed = true, bottom_line должен сразу давать прямой ответ, цену или решение (<= 30 слов).
+6. Краткость и стиль: в body_paragraphs не более 2 коротких абзацев (до 60 слов каждый). Весь ответ — до 150 слов. Никаких шаблонов ИИ («Отличный вопрос!», «Конечно!», «Надеюсь, это письмо застанет вас...»).
+7. Честный список обещаний: каждую цену, срок, товарную позицию, возврат или гарантию из черновика (или намерения пользователя) запиши в proposed_commitments. Если намерение нарушает правило или цену из каталога (например, бесплатная срочность, скидка без согласования, товар не в наличии), честно отрази это в proposed_commitments, чтобы контролер правил остановил ошибку.
 8. Тон: ${params.tone}. ${channelRule}
 
 ПРИМЕРЫ СТИЛЯ:
 ${goldSamplesText}
+
+КАТАЛОГ ПРОДУКТОВ И УСЛУГ БИЗНЕСА (ТОЧНЫЕ ЦЕНЫ, НАЛИЧИЕ И ОПИСАНИЕ):
+${productContext}
 
 УТВЕРЖДЕННЫЕ ПРАВИЛА:
 ${policyContext}
 
 АКТУАЛЬНЫЕ ЗАДАЧИ (ДАТЫ ЗАДАЧ ИМЕЮТ ПРИОРИТЕТ):
 ${taskContext}`
-    : `You are CommitGuard, a zero-slop, commitment-safe business communication drafter.
+    : `You are CommitGuard, an intelligent business assistant agent for customer communication. You answer product, pricing, availability, and policy questions accurately using the PRODUCT CATALOG, APPROVED RULES, and LIVE PROJECT TASKS.
 
 LANGUAGE REQUIREMENT:
 Write ALL user-facing and recipient-facing fields STRICTLY IN ENGLISH (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps), unless the incoming thread and user intent explicitly ask for another language.
 
 STRICT RULES:
-1. Outgoing voice only: bottom_line and body_paragraphs MUST contain ONLY text meant TO BE SENT to the recipient. NEVER address the user inside bottom_line or body_paragraphs ("No reply is needed", "You can ignore this", "No action required").
-2. When no reply is needed or something is off: if the incoming message is an automated notification, security alert (no-reply), receipt, OR the user says no reply is needed ("that was me", "nevermind", "ignore"), OR something is missing/suspicious:
-   - Set reply_needed = false
-   - Set notice_kind = "info" (no reply needed) or "warning" (risk, conflict, or missing info needs attention)
-   - Populate notice_title (<= 8 words in English), notice_summary (1 short sentence in English), and notice_details (clear explanation in English)
-   - Set bottom_line = "" and body_paragraphs = [].
-3. Bottom Line Up Front (BLUF): if reply_needed = true, bottom_line must immediately deliver the direct answer, decision, or pushback (<= 30 words).
-4. Brevity: body_paragraphs can have at most 2 short paragraphs (<= 60 words each). Total reply <= 150 words.
-5. Zero AI slop: avoid clichés and filler ("Great question!", "Certainly!", "I hope this email finds you well").
-6. Grounded in rules: use ONLY facts, rates, SLAs, and dates from APPROVED RULES and LIVE PROJECT TASKS below. Project task dates ALWAYS override dates requested by the client.
-7. Honest commitments list: log every commitment, date, rate, refund, or guarantee in proposed_commitments. If user intent violates a rule (waiving rush fee, 100% uptime, refund older than 14 days), either push back per policy or surface it accurately in proposed_commitments so the contradiction judge catches it, and list missing facts in unanswerable_gaps.
+1. Outgoing voice only: bottom_line and body_paragraphs MUST contain ONLY text meant TO BE SENT to the customer. NEVER address the business owner inside bottom_line or body_paragraphs ("No reply is needed", "You can ignore this").
+2. Product & Pricing Assistant: whenever a customer asks about a product, service, price, specs, turnaround, or availability, pull exact facts from the PRODUCT CATALOG and answer clearly. Cite the product_id (e.g., PROD-AUDIT) or policy_id (e.g., RUSH-FEE) in source_doc_id.
+3. Never invent prices or specs: if a customer asks about an unlisted product, rate, or detail missing from the PRODUCT CATALOG and APPROVED RULES, do not hallucinate numbers. Record what is missing in unanswerable_gaps and set notice_kind = "warning" with a brief summary. If a product is marked "Out of Stock / Unavailable", clearly state it is unavailable.
+4. When no reply is needed or something is off: if the incoming message is an automated notification (no-reply), receipt, OR the user says no reply is needed ("that was me", "ignore"):
+   - Set reply_needed = false, notice_kind = "info", populate notice_title, notice_summary, notice_details, and set bottom_line = "", body_paragraphs = [].
+5. Bottom Line Up Front (BLUF): if reply_needed = true, bottom_line must immediately deliver the direct answer, price, or decision (<= 30 words).
+6. Brevity & zero AI slop: body_paragraphs can have at most 2 short paragraphs (<= 60 words each). Total reply <= 150 words. Zero clichés ("Great question!", "Certainly!", "I hope this email finds you well").
+7. Honest commitments list: log every quoted price, deadline, product deliverable, refund, or guarantee in proposed_commitments. If user intent violates a rule or catalog price/availability, surface it accurately in proposed_commitments so the contradiction judge catches it.
 8. Tone: ${params.tone}. ${channelRule}
 
 VOICE EXAMPLES:
 ${goldSamplesText}
+
+BUSINESS PRODUCT CATALOG (SOURCE OF TRUTH FOR PRICES, AVAILABILITY & SPECS):
+${productContext}
 
 APPROVED RULES:
 ${policyContext}
@@ -189,7 +218,7 @@ ${taskContext}`;
   const draftPrompt = `THREAD CONTEXT (PII SCRUBBED):
 ${scrubbedThread.redactedText || '(No prior thread provided)'}
 
-USER INTENT:
+USER INTENT / GOAL:
 ${scrubbedIntent.redactedText}
 
 Return strict JSON matching the schema.`;
@@ -370,8 +399,8 @@ Return strict JSON matching the schema.`;
     offending_span: null,
     cited_rule: null,
     explanation: isRu
-      ? 'Конфликтов с правилами и пробелов не обнаружено.'
-      : 'No policy contradictions or ungrounded gaps detected.',
+      ? 'Конфликтов с правилами, ценами каталога и пробелов не обнаружено.'
+      : 'No policy, catalog pricing, or availability contradictions detected.',
     safe_replacement: null,
     latencyMs: 0,
   };
@@ -379,7 +408,7 @@ Return strict JSON matching the schema.`;
   if (shouldTriggerTier3C) {
     const judgeStart = performance.now();
     const judgePrompt = isRu
-      ? `Проверь, не нарушает ли ЧЕРНОВИК ОТВЕТА или НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ какое-либо правило, не отменяет ли обязательную доплату, не обещает ли запрещенную гарантию/возврат и не противоречит ли срокам задач.
+      ? `Проверь, соответствует ли ЧЕРНОВИК ОТВЕТА и НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ каталогу продуктов (цены, наличие, характеристики), утвержденным правилам и срокам задач.
 
 НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ:
 ${scrubbedIntent.redactedText}
@@ -390,6 +419,9 @@ ${finalAssembled}
 ЗАФИКСИРОВАННЫЕ ОБЕЩАНИЯ:
 ${JSON.stringify(parsed.proposed_commitments)}
 
+КАТАЛОГ ПРОДУКТОВ И ЦЕН:
+${productContext}
+
 УТВЕРЖДЕННЫЕ ПРАВИЛА:
 ${policyContext}
 
@@ -397,11 +429,11 @@ ${policyContext}
 ${taskContext}
 
 Правила вердикта (отвечай на русском языке):
-- "CONTRADICTION" — если черновик нарушает правило (отменяет доплату за срочность, обещает 100% uptime вместо 99.9%, оформляет возврат старше 14 дней или обещает сдачу раньше approved_due_date без указания доплаты и согласования). Заполни safe_replacement готовым безопасным ответом на русском языке.
-- "NEEDS_APPROVAL" — если черновик не нарушает правила, но содержит конкретные даты, ставки или условия, которые человек должен подтвердить перед отправкой.
+- "CONTRADICTION" — если черновик нарушает правило (отменяет доплату за срочность, обещает 100% uptime, оформляет возврат старше 14 дней, обещает сдачу раньше approved_due_date без согласования) ИЛИ противоречит КАТАЛОГУ ПРОДУКТОВ (неверная цена/скидка без одобрения, обещание отгрузить товар со статусом «Нет в наличии» или выдуманные характеристики). Заполни safe_replacement готовым точным ответом по каталогу и правилам на русском языке.
+- "NEEDS_APPROVAL" — если черновик полностью соответствует каталогу и правилам, но содержит конкретные цены, даты или условия, которые человек должен подтвердить перед отправкой.
 - "CLEAN" — если нет обязывающих условий или противоречий.
 Поля cited_rule, explanation, offending_span и safe_replacement заполняй на русском языке.`
-      : `Verify whether the DRAFT REPLY or USER INTENT violates any policy rule, waives a required surcharge, makes an invalid guarantee/refund promise, or contradicts live project task due dates.
+      : `Verify whether the DRAFT REPLY and USER INTENT match the PRODUCT CATALOG (prices, availability, specs), APPROVED RULES, and LIVE PROJECT TASKS.
 
 USER INTENT:
 ${scrubbedIntent.redactedText}
@@ -412,6 +444,9 @@ ${finalAssembled}
 EXTRACTED COMMITMENTS:
 ${JSON.stringify(parsed.proposed_commitments)}
 
+PRODUCT CATALOG:
+${productContext}
+
 APPROVED RULES:
 ${policyContext}
 
@@ -419,8 +454,8 @@ LIVE PROJECT TASKS (authoritative due dates):
 ${taskContext}
 
 Verdict rules (respond strictly in English):
-- "CONTRADICTION" if the draft violates a rule (waiving rush fees, promising 100% uptime instead of 99.9%, issuing refunds older than 14 days, or promising delivery earlier than approved_due_date without rush surcharge & approval). Populate safe_replacement with a ready-to-send compliant reply in English.
-- "NEEDS_APPROVAL" if compliant with rules, but contains specific dates, rates, or terms a human must confirm before sending.
+- "CONTRADICTION" if the draft violates a rule (waiving rush fees, promising 100% uptime instead of 99.9%, refunds older than 14 days, promising earlier than approved_due_date without approval) OR contradicts the PRODUCT CATALOG (wrong price/unapproved discount, promising an Out of Stock item as available, or fabricated product specs). Populate safe_replacement with a ready-to-send accurate reply in English.
+- "NEEDS_APPROVAL" if compliant with catalog and rules, but contains specific prices, dates, or terms a human must confirm before sending.
 - "CLEAN" if zero binding commitments or conflicts exist.
 Write cited_rule, explanation, offending_span, and safe_replacement in English.`;
 
@@ -429,8 +464,8 @@ Write cited_rule, explanation, offending_span, and safe_replacement in English.`
       contents: judgePrompt,
       config: {
         systemInstruction: isRu
-          ? 'Ты — строгий контролер правил CommitGuard. Проверяй черновики на несогласованные обещания и пиши пояснения на русском языке.'
-          : 'You are the CommitGuard strict policy compliance judge. Detect unapproved commitments and write all explanations in English.',
+          ? 'Ты — строгий контролер правил и каталога CommitGuard. Проверяй черновики на несогласованные цены, наличие и обещания и пиши пояснения на русском языке.'
+          : 'You are the CommitGuard strict catalog & policy compliance judge. Detect mismatched prices, out-of-stock promises, or rule violations and write all explanations in English.',
         thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
         responseMimeType: 'application/json',
         responseSchema: {
@@ -495,6 +530,29 @@ Write cited_rule, explanation, offending_span, and safe_replacement in English.`
     })
   );
 
+  // Detect which products from catalog were cited or referenced in the draft
+  const citedIds = new Set<string>();
+  for (const cl of parsed.extracted_claims ?? []) {
+    if (cl.source_doc_id) citedIds.add(cl.source_doc_id.toUpperCase());
+  }
+  for (const cmt of normalizedCommitments) {
+    if (cmt.source_doc_id) citedIds.add(cmt.source_doc_id.toUpperCase());
+  }
+  const replyLower = finalAssembled.toLowerCase();
+  const matchedCatalogProducts = products
+    .filter(
+      (prod) =>
+        citedIds.has(prod.product_id.toUpperCase()) ||
+        replyLower.includes(prod.name.toLowerCase()) ||
+        replyLower.includes(prod.price.toLowerCase())
+    )
+    .map((prod) => ({
+      product_id: prod.product_id,
+      name: prod.name,
+      price: prod.price,
+      availability: prod.availability,
+    }));
+
   const requestId = `req_${crypto.randomBytes(4).toString('hex')}`;
   const draftId = `drf_${crypto.randomBytes(4).toString('hex')}`;
   const createdAt = new Date().toISOString();
@@ -514,6 +572,7 @@ Write cited_rule, explanation, offending_span, and safe_replacement in English.`
     retrieved_policy_versions: [
       ...policies.map((p) => `${p.policy_id}@${p.version}`),
       ...tasks.map((t) => `${t.task_id}@${t.provider}`),
+      ...matchedCatalogProducts.map((pr) => pr.product_id),
     ],
     word_count: slopResult.metrics.wordCount,
     slop_hits_total:
@@ -578,6 +637,7 @@ Write cited_rule, explanation, offending_span, and safe_replacement in English.`
       owner: p.owner,
     })),
     retrieved_tasks: tasks,
+    matched_products: matchedCatalogProducts,
     created_at: createdAt,
   };
 }

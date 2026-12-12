@@ -19,6 +19,18 @@ export interface PolicyDocument {
   content: string;
 }
 
+export type ProductAvailability = 'in_stock' | 'pre_order' | 'custom_quote' | 'unavailable';
+
+export interface ProductItem {
+  product_id: string;
+  name: string;
+  price: string;
+  availability: ProductAvailability;
+  category: string;
+  description: string;
+  updated_at: string;
+}
+
 export interface PmTask {
   task_id: string;
   provider: 'Asana' | 'Jira';
@@ -124,6 +136,12 @@ export interface DraftResponsePayload {
     owner: string;
   }>;
   retrieved_tasks: PmTask[];
+  matched_products: Array<{
+    product_id: string;
+    name: string;
+    price: string;
+    availability: ProductAvailability;
+  }>;
   created_at: string;
 }
 

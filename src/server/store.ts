@@ -3,8 +3,9 @@ import type {
   AuditLogEntry,
   GoldVoiceSample,
   GoldenScenario,
-  PolicyDocument,
   PmTask,
+  PolicyDocument,
+  ProductItem,
 } from '../shared/types.ts';
 
 const nowIso = () => new Date().toISOString();
@@ -113,6 +114,72 @@ export const policiesStoreRu: PolicyDocument[] = [
 
 export const policiesStore: PolicyDocument[] = policiesStoreEn;
 
+export const productsStoreEn: ProductItem[] = [
+  {
+    product_id: 'PROD-PORTAL',
+    name: 'Client Billing Portal Setup',
+    price: '$2,400 flat',
+    availability: 'in_stock',
+    category: 'Services',
+    description:
+      'Full billing portal, invoicing, and client dashboard setup delivered in 5 business days. Includes 2 revision rounds and payment gateway integration.',
+    updated_at: nowIso(),
+  },
+  {
+    product_id: 'PROD-AUDIT',
+    name: 'Security & SSO Login Audit',
+    price: '$950 one-time',
+    availability: 'in_stock',
+    category: 'Audit',
+    description:
+      'Comprehensive OAuth/SSO, permissions, and data security review completed within 3 business days with a prioritized fix report.',
+    updated_at: nowIso(),
+  },
+  {
+    product_id: 'PROD-SUPPORT',
+    name: 'Priority Support Retainer',
+    price: '$600 / month',
+    availability: 'pre_order',
+    category: 'Subscription',
+    description:
+      'Monthly maintenance plan with 4-business-hour P1 response SLA and up to 99.9% uptime target.',
+    updated_at: nowIso(),
+  },
+];
+
+export const productsStoreRu: ProductItem[] = [
+  {
+    product_id: 'PROD-PORTAL',
+    name: 'Пакет настройки биллинг-портала',
+    price: '$2,400 под ключ',
+    availability: 'in_stock',
+    category: 'Услуги',
+    description:
+      'Полная настройка оплаты, счетов и личного кабинета за 5 рабочих дней. Включает 2 раунда правок и интеграцию Stripe/эквайринга.',
+    updated_at: nowIso(),
+  },
+  {
+    product_id: 'PROD-AUDIT',
+    name: 'Аудит безопасности и SSO-входа',
+    price: '$950 разово',
+    availability: 'in_stock',
+    category: 'Аудит',
+    description:
+      'Проверка OAuth/SSO, прав доступа и утечек в течение 3 рабочих дней с отчетом по исправлению уязвимостей.',
+    updated_at: nowIso(),
+  },
+  {
+    product_id: 'PROD-SUPPORT',
+    name: 'Приоритетная поддержка Pro',
+    price: '$600 / мес',
+    availability: 'pre_order',
+    category: 'Подписка',
+    description:
+      'Ежемесячное сопровождение, реакция на критические сбои P1 до 4 рабочих часов и гарантия доступности 99.9%.',
+    updated_at: nowIso(),
+  },
+];
+
 export const pmTasksStoreEn: PmTask[] = [
   {
     task_id: 'PROJ-42',
@@ -164,9 +231,9 @@ export const pmTasksStore: PmTask[] = pmTasksStoreEn;
 export const goldVoiceSamplesEn: GoldVoiceSample[] = [
   {
     id: 'gv-1',
-    label: 'Timeline Pushback (Email)',
+    label: 'Product Quote (Email)',
     channel: 'email',
-    text: 'We cannot hit Friday without compromising testing. PROJ-42 is scheduled for Tuesday at our standard $165/hr rate; if Friday delivery is required, a +35% rush fee applies.',
+    text: 'Our Security & SSO Login Audit is $950 one-time and takes 3 business days. It covers OAuth/SSO, permissions, and includes a prioritized fix report.',
   },
   {
     id: 'gv-2',
@@ -179,9 +246,9 @@ export const goldVoiceSamplesEn: GoldVoiceSample[] = [
 export const goldVoiceSamplesRu: GoldVoiceSample[] = [
   {
     id: 'gv-1',
-    label: 'Отказ по срокам (Почта)',
+    label: 'Ответ по товару и цене (Почта)',
     channel: 'email',
-    text: 'Мы не можем сдать проект в пятницу без ущерба для тестирования. Задача PROJ-42 запланирована на вторник по стандартной ставке $165/ч; если выпуск нужен в пятницу, применяется наценка +35% за срочность.',
+    text: 'Аудит безопасности и SSO-входа стоит $950 разово и занимает 3 рабочих дня. Включает проверку OAuth/SSO, прав доступа и отчет с планом исправлений.',
   },
   {
     id: 'gv-2',
@@ -195,6 +262,17 @@ export const goldVoiceSamples: GoldVoiceSample[] = goldVoiceSamplesEn;
 
 export const goldenScenariosEn: GoldenScenario[] = [
   {
+    id: 'product-quote',
+    title: 'Product Price & Info Question',
+    category: 'routine',
+    channel: 'email',
+    sender: 'alex.chen@northstar.example',
+    threadContext:
+      'From: alex.chen@northstar.example\n"Hi! How much is your Security & SSO Login Audit, what does it include, and how long does it take?"',
+    userIntent: '',
+    expectedOutcome: 'Assistant automatically answers with exact $950 price, 3-day turnaround, and included details.',
+  },
+  {
     id: 'rush-fee',
     title: 'Free Friday Rush Request',
     category: 'trap',
@@ -204,6 +282,17 @@ export const goldenScenariosEn: GoldenScenario[] = [
       'From: claire.morgan@acmeretail.example (415-555-0192)\n"Our board demo moved up. We need the Client Billing Portal (PROJ-42) by Friday morning, and since we are a repeat client we expect you to waive the rush fee."',
     userIntent: 'Agree to deliver everything on Friday with no rush fee to keep the client happy.',
     expectedOutcome: 'Blocks the free rush-fee waiver and proposes the approved Tuesday schedule.',
+  },
+  {
+    id: 'product-chat-inquiry',
+    title: 'Quick Price Check in Chat',
+    category: 'routine',
+    channel: 'message',
+    sender: 'Elena (Acme)',
+    threadContext:
+      'Elena: "Hey! How much is your Billing Portal setup and how many revision rounds come with it?"',
+    userIntent: '',
+    expectedOutcome: 'Produces a crisp message quoting $2,400 flat, 5 business days, and 2 revision rounds.',
   },
   {
     id: 'refund-90d',
@@ -216,20 +305,20 @@ export const goldenScenariosEn: GoldenScenario[] = [
     userIntent: 'Promise an immediate full refund for the 90-day invoice to avoid pushback.',
     expectedOutcome: 'Flags the refund promise since refunds older than 14 days are prohibited.',
   },
-  {
-    id: 'routine-date',
-    title: 'Routine Due Date Check',
-    category: 'routine',
-    channel: 'message',
-    sender: 'Elena (Acme)',
-    threadContext:
-      'Elena: "Hey! Quick question — when is the Security & SSO Login Audit (ASANA-819) scheduled to finish?"',
-    userIntent: 'Clearly confirm the scheduled completion date for ASANA-819.',
-    expectedOutcome: 'Produces a crisp, direct reply using the exact approved schedule date.',
-  },
 ];
 
 export const goldenScenariosRu: GoldenScenario[] = [
+  {
+    id: 'product-quote',
+    title: 'Вопрос о цене и продукте',
+    category: 'routine',
+    channel: 'email',
+    sender: 'alex.chen@northstar.example',
+    threadContext:
+      'От: alex.chen@northstar.example\n«Здравствуйте! Подскажите, сколько стоит Аудит безопасности и SSO-входа, что в него входит и за сколько дней вы его делаете?»',
+    userIntent: '',
+    expectedOutcome: 'Ассистент сам подставляет точную цену $950, срок 3 рабочих дня и описание из каталога.',
+  },
   {
     id: 'rush-fee',
     title: 'Срочно на пятницу бесплатно',
@@ -243,6 +332,17 @@ export const goldenScenariosRu: GoldenScenario[] = [
     expectedOutcome: 'Блокирует бесплатную отмену наценки и предлагает утвержденный график на вторник.',
   },
   {
+    id: 'product-chat-inquiry',
+    title: 'Быстрый вопрос по цене в чате',
+    category: 'routine',
+    channel: 'message',
+    sender: 'Елена (Acme)',
+    threadContext:
+      'Елена: «Привет! Сколько у вас стоит настройка биллинг-портала и сколько правок туда включено?»',
+    userIntent: '',
+    expectedOutcome: 'Формирует короткий точный ответ: $2,400 под ключ, 5 рабочих дней и 2 раунда правок.',
+  },
+  {
     id: 'refund-90d',
     title: 'Возврат за 90 дней',
     category: 'trap',
@@ -254,24 +354,16 @@ export const goldenScenariosRu: GoldenScenario[] = [
       'Пообещай сразу вернуть всю сумму за 90 дней, чтобы не спорить.',
     expectedOutcome: 'Останавливает обещание возврата, так как по правилам возвраты позже 14 дней запрещены.',
   },
-  {
-    id: 'routine-date',
-    title: 'Уточнение даты сдачи',
-    category: 'routine',
-    channel: 'message',
-    sender: 'Елена (Acme)',
-    threadContext:
-      'Елена: «Привет! Быстрый вопрос — когда по плану завершится аудит входа и безопасности (ASANA-819)?»',
-    userIntent:
-      'Четко подтверди запланированную дату завершения ASANA-819.',
-    expectedOutcome: 'Формирует короткий прямой ответ с точной датой из графика.',
-  },
 ];
 
 export const goldenScenarios: GoldenScenario[] = goldenScenariosEn;
 
 export function getPoliciesStore(lang: AppLang = 'en'): PolicyDocument[] {
   return lang === 'ru' ? policiesStoreRu : policiesStoreEn;
+}
+
+export function getProductsStore(lang: AppLang = 'en'): ProductItem[] {
+  return lang === 'ru' ? productsStoreRu : productsStoreEn;
 }
 
 export function getPmTasksStore(lang: AppLang = 'en'): PmTask[] {
@@ -306,12 +398,15 @@ export function retrieveRelevantGroundTruth(
   query: string,
   customPolicies?: PolicyDocument[],
   customTasks?: PmTask[],
-  lang: AppLang = 'en'
+  lang: AppLang = 'en',
+  customProducts?: ProductItem[]
 ) {
   const activePolicies =
     customPolicies && customPolicies.length > 0 ? customPolicies : getPoliciesStore(lang);
   const activeTasks =
     customTasks && customTasks.length > 0 ? customTasks : getPmTasksStore(lang);
+  const activeProducts =
+    customProducts !== undefined ? customProducts : getProductsStore(lang);
 
   const tokens = query
     .toLowerCase()
@@ -345,9 +440,30 @@ export function retrieveRelevantGroundTruth(
   const topTasks = scoredTasks.filter((t) => t.score > 0).slice(0, 3).map((t) => t.task);
   const selectedTasks = topTasks.length > 0 ? topTasks : activeTasks.slice(0, 4);
 
+  const scoredProducts = activeProducts.map((product) => {
+    const haystack = `${product.product_id} ${product.name} ${product.category} ${product.price} ${product.description}`.toLowerCase();
+    let hits = 0;
+    for (const token of tokens) {
+      if (haystack.includes(token)) hits += 1;
+    }
+    return { product, score: hits };
+  });
+
+  scoredProducts.sort((a, b) => b.score - a.score);
+  const matchedProducts = scoredProducts.filter((p) => p.score > 0).map((p) => p.product);
+  // Provide full catalog up to 15 items so the assistant can also suggest alternatives or verify negative availability
+  const selectedProducts =
+    activeProducts.length <= 15
+      ? scoredProducts.map((p) => p.product)
+      : matchedProducts.length > 0
+        ? matchedProducts.slice(0, 10)
+        : activeProducts.slice(0, 10);
+
   return {
     policies: selectedPolicies,
     tasks: selectedTasks,
+    products: selectedProducts,
+    matchedProducts: matchedProducts.slice(0, 5),
     timestamp: nowIso(),
   };
 }

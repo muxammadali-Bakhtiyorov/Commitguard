@@ -120,6 +120,33 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidProduct(data, userId, productId) {
+      return data.keys().hasAll(['productId', 'ownerId', 'name', 'price', 'availability', 'category', 'description', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['productId', 'ownerId', 'name', 'price', 'availability', 'category', 'description', 'createdAt', 'updatedAt'])
+        && data.productId is string
+        && data.productId == productId
+        && isValidSubId(data.productId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 140
+        && data.price is string
+        && data.price.size() >= 1
+        && data.price.size() <= 80
+        && data.availability in ['in_stock', 'pre_order', 'custom_quote', 'unavailable']
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 80
+        && data.description is string
+        && data.description.size() >= 1
+        && data.description.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isVerifiedOwner(userId);
       allow list: if false;
@@ -179,6 +206,28 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time;
         allow delete: if isValidId(userId) && isValidSubId(scheduleId) && isVerifiedOwner(userId);
+      }
+
+      match /products/{productId} {
+        allow get: if isValidId(userId) && isValidSubId(productId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(productId)
+          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidProduct(incoming(), userId, productId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidSubId(productId)
+          && isVerifiedOwner(userId)
+          && isValidProduct(incoming(), userId, productId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'price', 'availability', 'category', 'description', 'updatedAt'])
+          && incoming().productId == existing().productId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(productId) && isVerifiedOwner(userId);
       }
 
       match /approvals/{approvalId} {

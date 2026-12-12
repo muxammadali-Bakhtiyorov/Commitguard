@@ -4,7 +4,7 @@ import { LogOut } from 'lucide-react';
 import { LanguageToggle, useI18n } from '../lib/i18n.tsx';
 import { GoogleSignInButton } from './GoogleSignInButton.tsx';
 
-export type ActiveTab = 'email' | 'message' | 'rules';
+export type ActiveTab = 'email' | 'message' | 'products' | 'rules';
 
 interface TopBarProps {
   user: User | null;
@@ -94,7 +94,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <nav
           aria-label={isRu ? 'Навигация по рабочему пространству' : 'Workspace navigation'}
-          className="flex items-center gap-4 sm:gap-7"
+          className="flex items-center gap-3 sm:gap-6 overflow-x-auto"
         >
           <button
             type="button"
@@ -121,6 +121,22 @@ export const TopBar: React.FC<TopBarProps> = ({
           >
             {isRu ? 'Быстрые сообщения' : 'Quick Messages'}
             {activeTab === 'message' && (
+              <span
+                aria-hidden="true"
+                className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-slate-950"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectTab('products')}
+            className={`relative py-1 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-colors ${
+              activeTab === 'products' ? 'text-slate-950' : 'text-slate-500 hover:text-slate-950'
+            }`}
+          >
+            {isRu ? 'Продукты' : 'Products'}
+            {activeTab === 'products' && (
               <span
                 aria-hidden="true"
                 className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-slate-950"
