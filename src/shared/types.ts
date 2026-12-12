@@ -1,3 +1,5 @@
+export type AppLang = 'en' | 'ru';
+
 export type ChannelId = 'email' | 'message';
 
 export type ToneProfile = 'direct' | 'warm-firm';

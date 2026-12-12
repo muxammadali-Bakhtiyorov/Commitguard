@@ -3,16 +3,28 @@ import { runCommitGuardPipeline } from './guardrailPipeline.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
 import {
   auditLedgerStore,
-  goldenScenarios,
-  goldVoiceSamples,
+  getGoldenScenarios,
+  getGoldVoiceSamples,
+  getPmTasksStore,
+  getPoliciesStore,
   pendingDraftStore,
   pmTasksStore,
   policiesStore,
 } from './store.ts';
-import type { ChannelId, PmTask, PolicyDocument, ToneProfile } from '../shared/types.ts';
+import type {
+  AppLang,
+  ChannelId,
+  PmTask,
+  PolicyDocument,
+  ToneProfile,
+} from '../shared/types.ts';
 
 export const app = express();
 app.use(express.json({ limit: '1mb' }));
+
+function resolveLang(raw: unknown): AppLang {
+  return raw === 'ru' ? 'ru' : 'en';
+}
 
 // Health check
 app.get('/api/health', (_req, res) => {
@@ -20,33 +32,42 @@ app.get('/api/health', (_req, res) => {
 });
 
 // Bootstrap workspace data
-app.get('/api/bootstrap', (_req, res) => {
+app.get('/api/bootstrap', (req, res) => {
+  const lang = resolveLang(req.query.lang);
   res.json({
-    policies: policiesStore,
-    tasks: pmTasksStore,
-    goldVoiceSamples,
-    goldenScenarios,
+    policies: getPoliciesStore(lang),
+    tasks: getPmTasksStore(lang),
+    goldVoiceSamples: getGoldVoiceSamples(lang),
+    goldenScenarios: getGoldenScenarios(lang),
     auditLogs: auditLedgerStore,
   });
 });
 
 // Stage 1-4 Guardrail Draft Endpoint
 app.post('/api/v1/draft', async (req, res) => {
-  try {
-    const body = req.body as {
-      channel?: ChannelId;
-      mode?: 'balanced' | 'strict';
-      tone?: ToneProfile;
-      threadContext?: string;
-      userIntent?: string;
-      userId?: string;
-      policies?: PolicyDocument[];
-      tasks?: PmTask[];
-    };
+  const body = req.body as {
+    channel?: ChannelId;
+    mode?: 'balanced' | 'strict';
+    tone?: ToneProfile;
+    lang?: AppLang;
+    threadContext?: string;
+    userIntent?: string;
+    userId?: string;
+    policies?: PolicyDocument[];
+    tasks?: PmTask[];
+  };
 
+  const lang = resolveLang(body.lang);
+  const isRu = lang === 'ru';
+
+  try {
     const userIntent = (body.userIntent ?? '').trim();
     if (!userIntent) {
-      return res.status(400).json({ error: 'Type what you want to reply first.' });
+      return res.status(400).json({
+        error: isRu
+          ? 'Сначала напишите, что вы хотите ответить.'
+          : 'Please describe what you want to reply first.',
+      });
     }
 
     const channel: ChannelId = body.channel === 'message' ? 'message' : 'email';
@@ -57,6 +78,7 @@ app.post('/api/v1/draft', async (req, res) => {
       channel,
       mode,
       tone,
+      lang,
       threadContext: body.threadContext ?? '',
       userIntent,
       userId: body.userId,
@@ -66,7 +88,12 @@ app.post('/api/v1/draft', async (req, res) => {
 
     return res.json(payload);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to generate safe reply.';
+    const message =
+      err instanceof Error
+        ? err.message
+        : isRu
+          ? 'Не удалось составить безопасный ответ.'
+          : 'Failed to draft a safe reply.';
     console.error('[CommitGuard /api/v1/draft]', err);
     return res.status(500).json({ error: message });
   }
@@ -76,7 +103,7 @@ app.post('/api/v1/draft', async (req, res) => {
 app.post('/api/v1/slop-check', (req, res) => {
   const { text } = req.body as { text?: string };
   if (typeof text !== 'string') {
-    return res.status(400).json({ error: 'text field is required.' });
+    return res.status(400).json({ error: 'text string is required.' });
   }
   const result = runDeterministicSlopGate(text);
   return res.json(result);
@@ -104,12 +131,12 @@ app.post('/api/v1/approve', (req, res) => {
 
   const entry = auditLedgerStore.find((item) => item.draft_id === draft_id);
   if (!entry) {
-    return res.status(404).json({ error: 'Draft record not found.' });
+    return res.status(404).json({ error: 'Draft not found.' });
   }
 
   if (entry.judge_verdict === 'CONTRADICTION' && !override_contradiction) {
     return res.status(409).json({
-      error: 'Fix the rule conflict before approving this reply.',
+      error: 'Resolve policy conflict before approving reply.',
     });
   }
 
@@ -117,7 +144,7 @@ app.post('/api/v1/approve', (req, res) => {
   const needsManager = Boolean(pending?.requires_manager_signoff);
   if (needsManager && (!manager_signer || !manager_signer.trim())) {
     return res.status(409).json({
-      error: 'Manager approval name is required for this commitment.',
+      error: 'Approver name is required for this commitment.',
     });
   }
 
@@ -146,15 +173,15 @@ app.post('/api/v1/approve', (req, res) => {
 app.post('/api/v1/policies', (req, res) => {
   const body = req.body as Partial<PolicyDocument>;
   if (!body.policy_id || !body.title || !body.content) {
-    return res.status(400).json({ error: 'Short code, title, and rule text are required.' });
+    return res.status(400).json({ error: 'policy_id, title, and content are required.' });
   }
   const existingIdx = policiesStore.findIndex((p) => p.policy_id === body.policy_id);
   const nextDoc: PolicyDocument = {
     policy_id: body.policy_id.trim().toUpperCase(),
     title: body.title.trim(),
-    section_title: body.section_title?.trim() || 'Rule Terms',
+    section_title: body.section_title?.trim() || 'Policy Terms',
     version: body.version?.trim() || 'v1',
-    owner: body.owner?.trim() || 'Elena Vance',
+    owner: body.owner?.trim() || 'Elena Volkova',
     effective_date: body.effective_date || new Date().toISOString().slice(0, 10),
     category: body.category ?? 'scope',
     content: body.content.trim(),

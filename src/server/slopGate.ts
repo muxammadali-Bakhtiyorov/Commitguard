@@ -11,6 +11,10 @@ const TIER_1_WORDS = [
   'multifaceted',
   'myriad',
   'plethora',
+  'многогранный',
+  'несомненно',
+  'краеугольный',
+  'беспрецедентный',
 ];
 
 const TIER_2_WORDS = [
@@ -28,6 +32,13 @@ const TIER_2_WORDS = [
   'holistic',
   'cutting-edge',
   'game-changer',
+  'бесшовный',
+  'бесшовно',
+  'синергия',
+  'инновационный',
+  'оптимизировать',
+  'раскрыть потенциал',
+  'трансформировать',
 ];
 
 const FILLER_PHRASES = [
@@ -41,22 +52,30 @@ const FILLER_PHRASES = [
   'rest assured',
   'at the end of the day',
   'thank you for reaching out',
+  'надеюсь, это письмо застанет вас в добром здравии',
+  'надеюсь, это поможет',
+  'двигаясь дальше',
+  'будьте уверены',
+  'в современном быстро меняющемся мире',
+  'в конечном итоге',
+  'не стесняйтесь обращаться',
+  'спасибо за обращение',
 ];
 
 const OPENER_REGEX =
-  /^(?:great question!|absolutely!|certainly!|happy to help!|i'd be delighted to[^.!?]*[.!?]?|sure thing!)\s*/i;
+  /^(?:great question!|absolutely!|certainly!|happy to help!|i'd be delighted to[^.!?]*[.!?]?|sure thing!|отличный вопрос!|конечно!|безусловно!|с удовольствием помогу!|буду рад помочь!)\s*/i;
 
 const NEGATIVE_PARALLELISM_REGEX =
-  /\b(?:it's|it is|this is|that's)?\s*not\s+(?:just|only|merely)\s+[^.!?\n]+,\s*(?:it's|it is|but(?:\s+also)?)\s+[^.!?\n]+/gi;
+  /(?:\b(?:it's|it is|this is|that's)?\s*not\s+(?:just|only|merely)\s+[^.!?\n]+,\s*(?:it's|it is|but(?:\s+also)?)\s+[^.!?\n]+|это\s+не\s+просто\s+[^.!?\n]+,\s*(?:а|но\s+и)\s+[^.!?\n]+)/gi;
 
 const COMMITMENT_TOKEN_REGEX =
-  /(?:\$\d[\d,]*(?:\.\d{1,2})?|\b\d{1,3}(?:\.\d+)?%|\b(?:guarantee|guaranteed|promise|promised|refund|waive|waived|free|complimentary|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|tonight|eod|end of day|24\/7|100%)\b)/gi;
+  /(?:(?:\$|€|₽)\s*\d[\d,]*(?:\.\d{1,2})?|\d[\d\s,]*(?:руб(?:\.|лей)?|₽)|\b\d{1,3}(?:\.\d+)?%|(?:guarantee|guaranteed|promise|promised|refund|waive|waived|free|complimentary|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|tonight|eod|end of day|24\/7|100%|гарантир\p{L}*|обеща\p{L}*|возврат\p{L}*|бесплатно|понедельник|вторник|среда|среду|четверг|пятница|пятницу|суббота|субботу|воскресенье|завтра|сегодня))/giu;
 
 function countSyllables(word: string): number {
-  const clean = word.toLowerCase().replace(/[^a-z]/g, '');
+  const clean = word.toLowerCase().replace(/[^a-zа-яё]/g, '');
   if (clean.length <= 3) return 1;
   const trimmed = clean.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, '').replace(/^y/, '');
-  const matches = trimmed.match(/[aeiouy]{1,2}/g);
+  const matches = trimmed.match(/[aeiouyаеёиоуыэюя]{1,2}/g);
   return matches ? Math.max(1, matches.length) : 1;
 }
 

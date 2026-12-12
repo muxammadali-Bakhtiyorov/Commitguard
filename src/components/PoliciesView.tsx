@@ -6,6 +6,7 @@ import {
   saveUserRule,
   updateUserScheduleDate,
 } from '../lib/firestoreStore.ts';
+import { useI18n } from '../lib/i18n.tsx';
 import type { PmTask, PolicyDocument } from '../shared/types.ts';
 
 interface PoliciesViewProps {
@@ -16,6 +17,20 @@ interface PoliciesViewProps {
   onTasksUpdated: (tasks: PmTask[]) => void;
 }
 
+const STATUS_LABELS_RU: Record<PmTask['status'], string> = {
+  'In Progress': 'В работе',
+  Scheduled: 'Запланировано',
+  Blocked: 'Заблокировано',
+  Review: 'На проверке',
+};
+
+const STATUS_LABELS_EN: Record<PmTask['status'], string> = {
+  'In Progress': 'In Progress',
+  Scheduled: 'Scheduled',
+  Blocked: 'Blocked',
+  Review: 'In Review',
+};
+
 export const PoliciesView: React.FC<PoliciesViewProps> = ({
   user,
   policies,
@@ -23,12 +38,17 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   onPoliciesUpdated,
   onTasksUpdated,
 }) => {
+  const { lang } = useI18n();
+  const isRu = lang === 'ru';
+  const statusLabels = isRu ? STATUS_LABELS_RU : STATUS_LABELS_EN;
+
   const [editing, setEditing] = useState<Partial<PolicyDocument> | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
 
-  const ownerName = user.displayName || user.email?.split('@')[0] || 'Account Owner';
+  const ownerName =
+    user.displayName || user.email?.split('@')[0] || (isRu ? 'Владелец аккаунта' : 'Account Owner');
 
   function flashSaved(msg: string) {
     setSaveNotice(msg);
@@ -41,16 +61,22 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     setSaving(true);
     setErrorNotice(null);
     try {
-      const saved = await saveUserRule(user.uid, ownerName, editing);
+      const saved = await saveUserRule(user.uid, ownerName, editing, lang);
       const exists = policies.some((p) => p.policy_id === saved.policy_id);
       const next = exists
         ? policies.map((p) => (p.policy_id === saved.policy_id ? saved : p))
         : [saved, ...policies];
       onPoliciesUpdated(next);
       setEditing(null);
-      flashSaved('Rule saved to your account');
+      flashSaved(isRu ? 'Правило сохранено в аккаунте' : 'Rule saved to your account');
     } catch (err) {
-      setErrorNotice(err instanceof Error ? err.message : 'Could not save rule.');
+      setErrorNotice(
+        err instanceof Error
+          ? err.message
+          : isRu
+            ? 'Не удалось сохранить правило.'
+            : 'Could not save rule.'
+      );
     } finally {
       setSaving(false);
     }
@@ -61,9 +87,15 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     try {
       await deleteUserRule(user.uid, id);
       onPoliciesUpdated(policies.filter((p) => p.policy_id !== id));
-      flashSaved('Rule removed');
+      flashSaved(isRu ? 'Правило удалено' : 'Rule deleted');
     } catch (err) {
-      setErrorNotice(err instanceof Error ? err.message : 'Could not delete rule.');
+      setErrorNotice(
+        err instanceof Error
+          ? err.message
+          : isRu
+            ? 'Не удалось удалить правило.'
+            : 'Could not delete rule.'
+      );
     }
   }
 
@@ -73,9 +105,15 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
     try {
       const updated = await updateUserScheduleDate(user.uid, task, nextDate);
       onTasksUpdated(tasks.map((t) => (t.task_id === updated.task_id ? updated : t)));
-      flashSaved('Delivery date saved');
+      flashSaved(isRu ? 'Дата сдачи сохранена' : 'Delivery date saved');
     } catch (err) {
-      setErrorNotice(err instanceof Error ? err.message : 'Could not update delivery date.');
+      setErrorNotice(
+        err instanceof Error
+          ? err.message
+          : isRu
+            ? 'Не удалось обновить дату сдачи.'
+            : 'Could not update delivery date.'
+      );
     }
   }
 
@@ -85,10 +123,12 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         <div className="mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              My Rules &amp; Rates
+              {isRu ? 'Мои правила и тарифы' : 'My Rules & Rates'}
             </h1>
             <p className="mt-1 text-sm text-slate-600">
-              Saved to your Google account ({user.email}). Every reply is checked against these rules.
+              {isRu
+                ? `Сохранено в вашем Google-аккаунте (${user.email}). Каждый ответ проверяется по этим правилам.`
+                : `Saved to your Google account (${user.email}). Every reply is checked against these rules.`}
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -112,7 +152,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Add Rule</span>
+              <span>{isRu ? 'Добавить правило' : 'Add Rule'}</span>
             </button>
           </div>
         </div>
@@ -132,19 +172,21 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             className="mb-6 space-y-4 rounded-xl border border-slate-200 bg-white p-6"
           >
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-900">Edit Rule</h2>
+              <h2 className="text-sm font-semibold text-slate-900">
+                {isRu ? 'Редактировать правило' : 'Edit Rule'}
+              </h2>
               <button
                 type="button"
                 onClick={() => setEditing(null)}
                 className="text-xs font-medium text-slate-500 hover:text-slate-900"
               >
-                Cancel
+                {isRu ? 'Отмена' : 'Cancel'}
               </button>
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  Short Code
+                  {isRu ? 'Код (латиницей)' : 'Short Code'}
                 </label>
                 <input
                   required
@@ -156,20 +198,20 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               </div>
               <div className="sm:col-span-2">
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  Rule Name
+                  {isRu ? 'Название правила' : 'Rule Name'}
                 </label>
                 <input
                   required
                   maxLength={140}
                   value={editing.title ?? ''}
                   onChange={(e) => setEditing({ ...editing, title: e.target.value })}
-                  placeholder="e.g. Rush Fee Policy"
+                  placeholder={isRu ? 'Например: Доплата за срочность' : 'e.g. Rush Turnaround Fee'}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
                 />
               </div>
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  Type
+                  {isRu ? 'Категория' : 'Category'}
                 </label>
                 <select
                   value={editing.category ?? 'scope'}
@@ -181,16 +223,16 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   }
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
                 >
-                  <option value="rate_card">Pricing &amp; Rush</option>
-                  <option value="refund">Refunds</option>
-                  <option value="sla">Support &amp; Uptime</option>
-                  <option value="scope">Scope &amp; Revisions</option>
+                  <option value="rate_card">{isRu ? 'Цены и срочность' : 'Pricing & Rush'}</option>
+                  <option value="refund">{isRu ? 'Возвраты' : 'Refunds'}</option>
+                  <option value="sla">{isRu ? 'Поддержка и SLA' : 'Support & SLA'}</option>
+                  <option value="scope">{isRu ? 'Объем и правки' : 'Scope & Revisions'}</option>
                 </select>
               </div>
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">
-                What is allowed / not allowed?
+                {isRu ? 'Что разрешено и что запрещено?' : 'What is allowed vs. blocked?'}
               </label>
               <textarea
                 required
@@ -198,7 +240,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 rows={3}
                 value={editing.content ?? ''}
                 onChange={(e) => setEditing({ ...editing, content: e.target.value })}
-                placeholder="Write your pricing, refund, or delivery rule in plain English..."
+                placeholder={
+                  isRu
+                    ? 'Опишите ваши правила по ценам, возвратам или срокам простыми словами...'
+                    : 'Describe your pricing, refund, or delivery rules in plain English...'
+                }
                 className="w-full rounded-lg border border-slate-200 p-3 text-sm"
               />
             </div>
@@ -208,7 +254,13 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 disabled={saving}
                 className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
               >
-                {saving ? 'Saving...' : 'Save Rule'}
+                {saving
+                  ? isRu
+                    ? 'Сохранение...'
+                    : 'Saving...'
+                  : isRu
+                    ? 'Сохранить правило'
+                    : 'Save Rule'}
               </button>
             </div>
           </form>
@@ -231,11 +283,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       onClick={() => setEditing(pol)}
                       className="font-medium text-slate-600 hover:text-slate-900"
                     >
-                      Edit
+                      {isRu ? 'Изменить' : 'Edit'}
                     </button>
                     <button
                       type="button"
-                      aria-label={`Delete ${pol.title}`}
+                      aria-label={isRu ? `Удалить ${pol.title}` : `Delete ${pol.title}`}
                       onClick={() => handleDeleteRule(pol.policy_id)}
                       className="text-slate-400 hover:text-red-600"
                     >
@@ -258,10 +310,12 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       <section>
         <div className="mb-4 border-b border-slate-200 pb-4">
           <h2 className="text-xl font-bold tracking-tight text-slate-900">
-            Project Delivery Dates
+            {isRu ? 'Сроки сдачи проектов' : 'Project Due Dates'}
           </h2>
           <p className="mt-1 text-sm text-slate-600">
-            Approved project deadlines used when answering client schedule questions.
+            {isRu
+              ? 'Утвержденные дедлайны, которые используются при ответах клиентам о сроках.'
+              : 'Approved delivery dates referenced whenever replies mention timelines.'}
           </p>
         </div>
 
@@ -276,11 +330,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   {task.title}
                 </div>
                 <div className="text-xs text-slate-500">
-                  {task.task_id} · {task.status}
+                  {task.task_id} · {statusLabels[task.status] ?? task.status}
                 </div>
               </div>
               <label className="flex items-center gap-2 text-xs font-medium text-slate-600">
-                <span>Due date:</span>
+                <span>{isRu ? 'Срок сдачи:' : 'Approved due:'}</span>
                 <input
                   type="date"
                   value={task.approved_due_date}

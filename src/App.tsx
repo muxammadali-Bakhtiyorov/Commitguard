@@ -14,13 +14,17 @@ import {
   logout,
 } from './lib/firebase.ts';
 import { ensureUserWorkspace } from './lib/firestoreStore.ts';
+import { I18nProvider, useI18n } from './lib/i18n.tsx';
 import type { GoldenScenario, PmTask, PolicyDocument } from './shared/types.ts';
 
 interface BootstrapPayload {
   goldenScenarios: GoldenScenario[];
 }
 
-export default function App() {
+function AppContent() {
+  const { lang } = useI18n();
+  const isRu = lang === 'ru';
+
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [gmailAccessToken, setGmailAccessToken] = useState<string | null>(null);
@@ -68,8 +72,8 @@ export default function App() {
     async function loadWorkspace(signedInUser: User) {
       try {
         const [workspace, bootstrapRes] = await Promise.all([
-          ensureUserWorkspace(signedInUser),
-          fetch('/api/bootstrap').catch(() => null),
+          ensureUserWorkspace(signedInUser, lang),
+          fetch(`/api/bootstrap?lang=${lang}`).catch(() => null),
         ]);
         if (!active) return;
 
@@ -84,7 +88,11 @@ export default function App() {
       } catch (err) {
         if (active) {
           setWorkspaceError(
-            err instanceof Error ? err.message : 'Could not load your saved workspace.'
+            err instanceof Error
+              ? err.message
+              : isRu
+                ? 'Не удалось загрузить рабочее пространство.'
+                : 'Could not load your saved workspace.'
           );
         }
       } finally {
@@ -96,7 +104,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [authReady, user?.uid]);
+  }, [authReady, user?.uid, lang]);
 
   const handleSignIn = useCallback(async () => {
     setSigningIn(true);
@@ -108,25 +116,33 @@ export default function App() {
       setActiveTab('email');
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.';
+        err instanceof Error
+          ? err.message
+          : isRu
+            ? 'Вход через Google отменен или завершился ошибкой.'
+            : 'Google sign-in was cancelled or failed.';
       setAuthError(message);
     } finally {
       setSigningIn(false);
     }
-  }, []);
+  }, [isRu]);
 
   const handleConnectGmail = useCallback(async () => {
     setAuthError(null);
     try {
-      const result = await connectGmail();
+      const result = await connectGmail(lang);
       setUser(result.user);
       setGmailAccessToken(result.accessToken);
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : 'Could not connect Gmail permissions.';
+        err instanceof Error
+          ? err.message
+          : isRu
+            ? 'Не удалось подключить доступ к Gmail.'
+            : 'Could not connect Gmail permissions.';
       setAuthError(message);
     }
-  }, []);
+  }, [isRu, lang]);
 
   const handleSignOut = useCallback(async () => {
     await logout();
@@ -153,10 +169,7 @@ export default function App() {
   if (pathname === '/privacy' || pathname === '/terms') {
     return (
       <MotionConfig reducedMotion="user">
-        <LegalPage
-          page={pathname === '/privacy' ? 'privacy' : 'terms'}
-          onBack={navigateHome}
-        />
+        <LegalPage page={pathname === '/privacy' ? 'privacy' : 'terms'} onBack={navigateHome} />
       </MotionConfig>
     );
   }
@@ -185,7 +198,7 @@ export default function App() {
                 onClick={() => setAuthError(null)}
                 className="font-semibold underline hover:text-red-950"
               >
-                Dismiss
+                {isRu ? 'Закрыть' : 'Dismiss'}
               </button>
             </div>
           </div>
@@ -242,5 +255,13 @@ export default function App() {
         )}
       </div>
     </MotionConfig>
+  );
+}
+
+export default function App() {
+  return (
+    <I18nProvider>
+      <AppContent />
+    </I18nProvider>
   );
 }

@@ -29,6 +29,7 @@ import {
   sendGmailReply,
   type GmailMessageItem,
 } from '../lib/gmailClient.ts';
+import { useI18n } from '../lib/i18n.tsx';
 import type {
   ChannelId,
   DraftResponsePayload,
@@ -40,7 +41,7 @@ import type {
 
 type InboxFilter = 'all' | 'high' | 'unread' | 'starred';
 type InboxSort = 'priority' | 'newest';
-type QuickPlatform = 'WhatsApp / Telegram' | 'SMS / Text' | 'Social / DM';
+type QuickPlatformId = 'whatsapp' | 'sms' | 'social';
 
 interface WorkbenchViewProps {
   workspaceMode: ChannelId;
@@ -78,11 +79,25 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   onSelectScenario,
   onClearScenario,
 }) => {
+  const { lang } = useI18n();
+  const isRu = lang === 'ru';
   const isEmailMode = workspaceMode === 'email';
+
+  const platformOptions: ReadonlyArray<{ id: QuickPlatformId; label: string }> = useMemo(
+    () => [
+      { id: 'whatsapp', label: 'WhatsApp / Telegram' },
+      { id: 'sms', label: isRu ? 'SMS / Сообщения' : 'SMS / Text' },
+      { id: 'social', label: isRu ? 'Соцсети / ЛС' : 'Social / DM' },
+    ],
+    [isRu]
+  );
 
   const [showInbox, setShowInbox] = useState(true);
   const [showExamples, setShowExamples] = useState(false);
-  const [quickPlatform, setQuickPlatform] = useState<QuickPlatform>('WhatsApp / Telegram');
+  const [quickPlatform, setQuickPlatform] = useState<QuickPlatformId>('whatsapp');
+
+  const quickPlatformLabel =
+    platformOptions.find((p) => p.id === quickPlatform)?.label ?? 'WhatsApp / Telegram';
 
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>('all');
   const [inboxSort, setInboxSort] = useState<InboxSort>('priority');
@@ -120,7 +135,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const [alertModalOpen, setAlertModalOpen] = useState(false);
   const [forceShowReply, setForceShowReply] = useState(false);
 
-  // Reset transient draft output when switching cleanly between Email Replies and Quick Messages
+  // Reset transient draft UI when switching between Email Replies and Quick Messages
   useEffect(() => {
     setDraftResult(null);
     setEditableReply('');
@@ -144,20 +159,26 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       setInboxLoading(true);
       setInboxError(null);
       try {
-        const items = await listInboxMessages(gmailAccessToken, queryText, 18);
+        const items = await listInboxMessages(gmailAccessToken, queryText, 18, lang);
         setInboxMessages(items);
       } catch (err) {
         if (err instanceof GmailAuthError) {
           onTokenExpired();
           setInboxError(err.message);
         } else {
-          setInboxError(err instanceof Error ? err.message : 'Could not load Gmail inbox.');
+          setInboxError(
+            err instanceof Error
+              ? err.message
+              : isRu
+                ? 'Не удалось загрузить входящие Gmail.'
+                : 'Failed to load Gmail inbox.'
+          );
         }
       } finally {
         setInboxLoading(false);
       }
     },
-    [gmailAccessToken, onTokenExpired]
+    [gmailAccessToken, onTokenExpired, lang, isRu]
   );
 
   useEffect(() => {
@@ -183,6 +204,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       setActionNotice(null);
       setErrorMsg(null);
       setCopied(false);
+      setAlertModalOpen(false);
+      setForceShowReply(false);
     }
   }, [selectedScenarioId, scenarios]);
 
@@ -225,7 +248,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setRecipientEmail(msg.replyToEmail);
     setEmailSubject(msg.subject);
     setThreadContext(
-      `From: ${msg.from}\nSubject: ${msg.subject}\n\n${msg.bodyText || msg.snippet}`
+      `${isRu ? 'От' : 'From'}: ${msg.from}\n${isRu ? 'Тема' : 'Subject'}: ${msg.subject}\n\n${msg.bodyText || msg.snippet}`
     );
     setUserIntent('');
     setDraftResult(null);
@@ -234,6 +257,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setActionNotice(null);
     setErrorMsg(null);
     setCopied(false);
+    setAlertModalOpen(false);
+    setForceShowReply(false);
     setTimeout(() => {
       intentInputRef.current?.focus();
     }, 140);
@@ -254,6 +279,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setActionNotice(null);
     setErrorMsg(null);
     setCopied(false);
+    setAlertModalOpen(false);
+    setForceShowReply(false);
     setTimeout(() => {
       clientInputRef.current?.focus();
     }, 180);
@@ -262,7 +289,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   async function handleGenerate(e?: React.FormEvent) {
     e?.preventDefault();
     if (!userIntent.trim()) {
-      setErrorMsg('Type what you want to reply first.');
+      setErrorMsg(
+        isRu
+          ? 'Сначала напишите, что вы хотите ответить.'
+          : 'Please write what you want to reply first.'
+      );
       return;
     }
 
@@ -273,7 +304,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
     const effectiveThread = isEmailMode
       ? threadContext
-      : `[Platform: ${quickPlatform}]\n${threadContext}`.trim();
+      : `[${isRu ? 'Площадка' : 'Platform'}: ${quickPlatformLabel}]\n${threadContext}`.trim();
 
     try {
       const response = await fetch('/api/v1/draft', {
@@ -283,6 +314,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           channel: workspaceMode,
           mode: 'strict',
           tone: isEmailMode ? 'warm-firm' : 'direct',
+          lang,
           threadContext: effectiveThread,
           userIntent,
           userId: user.uid,
@@ -293,7 +325,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data.error || 'Could not draft reply.');
+        throw new Error(
+          data.error ||
+            (isRu ? 'Не удалось составить безопасный ответ.' : 'Failed to build a safe reply.')
+        );
       }
 
       const payload = data as DraftResponsePayload;
@@ -311,7 +346,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       setCheckedPromises(initialChecks);
       setManagerName('');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Server connection failed.');
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : isRu
+            ? 'Не удалось связаться с сервером.'
+            : 'Unable to reach CommitGuard server.'
+      );
     } finally {
       setIsDrafting(false);
     }
@@ -332,7 +373,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         setLiveSlopMetrics(data.metrics);
       }
     } catch {
-      // Ignore transient check errors while typing
+      // Ignore transient typing check failures
     }
   }
 
@@ -373,24 +414,38 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setIsApproving(true);
     setErrorMsg(null);
     try {
-      await saveUserApprovalRecord(user.uid, {
-        channel: workspaceMode,
-        subject: isEmailMode
-          ? emailSubject || selectedEmail?.subject || 'Email Reply'
-          : `${quickPlatform} Reply`,
-        replyText: editableReply,
-        managerSigner: managerName.trim() || '',
-      });
+      await saveUserApprovalRecord(
+        user.uid,
+        {
+          channel: workspaceMode,
+          subject: isEmailMode
+            ? emailSubject || selectedEmail?.subject || (isRu ? 'Ответ на письмо' : 'Email reply')
+            : `${isRu ? 'Сообщение' : 'Quick Message'} (${quickPlatformLabel})`,
+          replyText: editableReply,
+          managerSigner: managerName.trim() || '',
+        },
+        lang
+      );
       await navigator.clipboard?.writeText(editableReply);
       setCopied(true);
       setActionNotice(
         isEmailMode
-          ? 'Email reply approved and copied to your clipboard.'
-          : 'Message approved and copied to your clipboard.'
+          ? isRu
+            ? 'Ответ подтвержден и скопирован в буфер обмена.'
+            : 'Reply approved and copied to clipboard.'
+          : isRu
+            ? 'Сообщение подтверждено и скопировано в буфер обмена.'
+            : 'Message approved and copied to clipboard.'
       );
       setTimeout(() => setCopied(false), 2500);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Approval failed.');
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : isRu
+            ? 'Не удалось подтвердить ответ.'
+            : 'Approval failed.'
+      );
     } finally {
       setIsApproving(false);
     }
@@ -400,10 +455,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     if (!canUnlockReply) return;
     const to = (selectedEmail?.replyToEmail || recipientEmail).trim();
     if (!to) {
-      setErrorMsg('Enter a recipient email address before sending or saving to Gmail.');
+      setErrorMsg(
+        isRu
+          ? 'Укажите email получателя перед отправкой или сохранением в Gmail.'
+          : 'Enter a recipient email address before sending or saving to Gmail.'
+      );
       return;
     }
-    const rawSubject = (selectedEmail?.subject || emailSubject || 'Client Reply').trim();
+    const rawSubject = (
+      selectedEmail?.subject ||
+      emailSubject ||
+      (isRu ? 'Ответ клиенту' : 'Client reply')
+    ).trim();
     const formattedSubject = /^re:/i.test(rawSubject) ? rawSubject : `Re: ${rawSubject}`;
     setErrorMsg(null);
     setPendingGmailAction({
@@ -422,19 +485,31 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setErrorMsg(null);
     try {
       if (pendingGmailAction.mode === 'send') {
-        await sendGmailReply(gmailAccessToken, pendingGmailAction);
-        setActionNotice(`Reply sent via Gmail to ${pendingGmailAction.to}.`);
+        await sendGmailReply(gmailAccessToken, pendingGmailAction, lang);
+        setActionNotice(
+          isRu
+            ? `Письмо отправлено через Gmail на ${pendingGmailAction.to}.`
+            : `Email sent via Gmail to ${pendingGmailAction.to}.`
+        );
       } else {
-        await createGmailDraft(gmailAccessToken, pendingGmailAction);
-        setActionNotice(`Draft saved to your Gmail account for ${pendingGmailAction.to}.`);
+        await createGmailDraft(gmailAccessToken, pendingGmailAction, lang);
+        setActionNotice(
+          isRu
+            ? `Черновик сохранен в вашем Gmail для ${pendingGmailAction.to}.`
+            : `Draft saved in your Gmail account for ${pendingGmailAction.to}.`
+        );
       }
 
-      await saveUserApprovalRecord(user.uid, {
-        channel: 'email',
-        subject: pendingGmailAction.subject,
-        replyText: pendingGmailAction.body,
-        managerSigner: managerName.trim() || '',
-      });
+      await saveUserApprovalRecord(
+        user.uid,
+        {
+          channel: 'email',
+          subject: pendingGmailAction.subject,
+          replyText: pendingGmailAction.body,
+          managerSigner: managerName.trim() || '',
+        },
+        lang
+      );
 
       setPendingGmailAction(null);
     } catch (err) {
@@ -443,7 +518,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         onTokenExpired();
         setErrorMsg(err.message);
       } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Gmail action failed.');
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : isRu
+              ? 'Не удалось выполнить действие в Gmail.'
+              : 'Gmail action failed.'
+        );
       }
     } finally {
       setIsExecutingGmail(false);
@@ -460,29 +541,43 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
   return (
     <div className="mx-auto max-w-6xl px-6 py-8">
-      {/* Mode-Specific Header */}
+      {/* Mode Header */}
       <div className="mb-6 flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold text-blue-700">
             {isEmailMode ? (
               <>
                 <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Gmail &amp; Business Email Workspace</span>
+                <span>{isRu ? 'Gmail и деловая переписка' : 'Gmail & Formal Email Replies'}</span>
               </>
             ) : (
               <>
                 <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Messaging &amp; Social DM Generator</span>
+                <span>
+                  {isRu
+                    ? 'Генератор сообщений для мессенджеров и соцсетей'
+                    : 'Social & Messaging Generator'}
+                </span>
               </>
             )}
           </div>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-            {isEmailMode ? 'Reply to client emails safely' : 'Write crisp quick messages'}
+            {isEmailMode
+              ? isRu
+                ? 'Безопасные ответы на письма'
+                : 'Policy-Safe Email Replies'
+              : isRu
+                ? 'Четкие быстрые сообщения'
+                : 'Clear Quick Messages'}
           </h1>
           <p className="mt-1 text-sm text-slate-600">
             {isEmailMode
-              ? 'Sort your inbox by priority, choose an email, and draft a rule-checked reply you can send through Gmail.'
-              : 'Generate short, direct replies under 70 words for WhatsApp, Telegram, SMS, or DMs—checked against your saved rules.'}
+              ? isRu
+                ? 'Сортируйте входящие по важности, выбирайте письмо и готовьте проверенный по правилам ответ для отправки через Gmail.'
+                : 'Triage your Gmail inbox by importance, pick a message, and draft a verified reply ready to send.'
+              : isRu
+                ? 'Создавайте короткие ответы до 70 слов для WhatsApp, Telegram, SMS или личных сообщений с проверкой по вашим правилам.'
+                : 'Draft crisp under-70-word replies for WhatsApp, Telegram, SMS, or social DMs checked against your rules.'}
           </p>
         </div>
 
@@ -493,7 +588,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               onClick={() => setShowInbox((v) => !v)}
               className="text-xs font-medium text-slate-600 underline-offset-4 hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
             >
-              {showInbox ? 'Hide Gmail Inbox' : 'Show Gmail Inbox'}
+              {showInbox
+                ? isRu
+                  ? 'Скрыть входящие Gmail'
+                  : 'Hide Gmail Inbox'
+                : isRu
+                  ? 'Показать входящие Gmail'
+                  : 'Show Gmail Inbox'}
             </button>
           )}
 
@@ -502,7 +603,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             onClick={() => setShowExamples((v) => !v)}
             className="text-xs font-medium text-slate-500 underline-offset-4 hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
           >
-            {showExamples ? 'Hide examples' : 'Try an example'}
+            {showExamples
+              ? isRu
+                ? 'Скрыть примеры'
+                : 'Hide examples'
+              : isRu
+                ? 'Попробовать пример'
+                : 'Try an example'}
           </button>
 
           <button
@@ -511,12 +618,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
           >
             <PenLine className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Write your own</span>
+            <span>{isRu ? 'Написать вручную' : 'Write Your Own'}</span>
           </button>
         </div>
       </div>
 
-      {/* Email Mode Only: Gmail Inbox Picker with Priority Filters & Sorting */}
+      {/* Email mode only: Gmail Inbox with importance triage */}
       <AnimatePresence initial={false}>
         {isEmailMode && showInbox && (
           <motion.section
@@ -535,10 +642,14 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   </div>
                   <div>
                     <h2 className="text-sm font-semibold text-slate-900">
-                      Connect your Gmail inbox (optional)
+                      {isRu
+                        ? 'Подключите входящие Gmail (необязательно)'
+                        : 'Connect Gmail Inbox (Optional)'}
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-600">
-                      Connect Gmail to sort your inbox by priority and reply directly, or click &ldquo;Write your own&rdquo; to paste an email manually.
+                      {isRu
+                        ? 'Подключите Gmail, чтобы сортировать письма по важности и отвечать прямо здесь, или нажмите «Написать вручную», чтобы вставить письмо текстом.'
+                        : 'Connect Gmail to sort messages by importance and reply directly here, or click Write Your Own to paste any email.'}
                     </p>
                   </div>
                 </div>
@@ -548,7 +659,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   className="inline-flex items-center gap-2 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
                 >
                   <Inbox className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Connect Gmail Inbox</span>
+                  <span>{isRu ? 'Подключить Gmail' : 'Connect Gmail'}</span>
                 </button>
               </div>
             ) : (
@@ -557,21 +668,41 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   <div className="flex flex-wrap items-center gap-3">
                     <div className="flex items-center gap-2">
                       <Inbox className="h-4 w-4 text-slate-700" aria-hidden="true" />
-                      <h2 className="text-sm font-semibold text-slate-900">Gmail Inbox</h2>
+                      <h2 className="text-sm font-semibold text-slate-900">
+                        {isRu ? 'Входящие Gmail' : 'Gmail Inbox'}
+                      </h2>
                     </div>
 
-                    {/* Balanced 4-tab Importance Filter */}
+                    {/* 4 importance filter options */}
                     <div
                       role="group"
-                      aria-label="Filter emails by importance"
+                      aria-label={isRu ? 'Фильтр писем по важности' : 'Filter emails by importance'}
                       className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
                     >
                       {(
                         [
-                          { id: 'all', label: `All (${filterCounts.all})` },
-                          { id: 'high', label: `High Priority (${filterCounts.high})` },
-                          { id: 'unread', label: `Unread (${filterCounts.unread})` },
-                          { id: 'starred', label: `Starred (${filterCounts.starred})` },
+                          {
+                            id: 'all',
+                            label: isRu ? `Все (${filterCounts.all})` : `All (${filterCounts.all})`,
+                          },
+                          {
+                            id: 'high',
+                            label: isRu
+                              ? `Важные (${filterCounts.high})`
+                              : `High Priority (${filterCounts.high})`,
+                          },
+                          {
+                            id: 'unread',
+                            label: isRu
+                              ? `Непрочитанные (${filterCounts.unread})`
+                              : `Unread (${filterCounts.unread})`,
+                          },
+                          {
+                            id: 'starred',
+                            label: isRu
+                              ? `Со звездочкой (${filterCounts.starred})`
+                              : `Starred (${filterCounts.starred})`,
+                          },
                         ] as const
                       ).map((tab) => (
                         <button
@@ -589,7 +720,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       ))}
                     </div>
 
-                    {/* Sort Toggle */}
+                    {/* Sort toggle */}
                     <button
                       type="button"
                       onClick={() =>
@@ -599,7 +730,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     >
                       <ArrowUpDown className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
                       <span>
-                        Sort: {inboxSort === 'priority' ? 'Priority First' : 'Newest First'}
+                        {isRu
+                          ? `Сортировка: ${inboxSort === 'priority' ? 'Сначала важные' : 'Сначала новые'}`
+                          : `Sort: ${inboxSort === 'priority' ? 'Priority First' : 'Newest First'}`}
                       </span>
                     </button>
                   </div>
@@ -621,7 +754,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                           type="text"
                           value={inboxSearch}
                           onChange={(e) => setInboxSearch(e.target.value)}
-                          placeholder="Search inbox..."
+                          placeholder={isRu ? 'Поиск по почте...' : 'Search inbox...'}
                           className="w-40 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none sm:w-52"
                         />
                       </div>
@@ -629,7 +762,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                         type="submit"
                         className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                       >
-                        Search
+                        {isRu ? 'Найти' : 'Search'}
                       </button>
                     </form>
 
@@ -637,14 +770,14 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       type="button"
                       onClick={() => void fetchInbox(inboxSearch)}
                       disabled={inboxLoading}
-                      aria-label="Refresh inbox"
+                      aria-label={isRu ? 'Обновить входящие' : 'Refresh inbox'}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`h-3.5 w-3.5 ${inboxLoading ? 'animate-spin' : ''}`}
                         aria-hidden="true"
                       />
-                      <span>Refresh</span>
+                      <span>{isRu ? 'Обновить' : 'Refresh'}</span>
                     </button>
                   </div>
                 </div>
@@ -669,7 +802,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   </div>
                 ) : filteredSortedInbox.length === 0 ? (
                   <p className="py-4 text-center text-xs text-slate-500">
-                    No emails match this filter.
+                    {isRu
+                      ? 'Нет писем, подходящих под выбранный фильтр.'
+                      : 'No emails match this filter.'}
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -731,7 +866,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                                   active ? 'text-amber-300' : 'text-amber-700'
                                 }`}
                               >
-                                High Priority{msg.priorityReason ? ` · ${msg.priorityReason}` : ''}
+                                {isRu ? 'Важное' : 'High Priority'}
+                                {msg.priorityReason ? ` · ${msg.priorityReason}` : ''}
                               </div>
                             )}
                           </div>
@@ -746,39 +882,41 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Quick Messages Mode: Dedicated Platform Selector */}
+      {/* Quick Messages mode: platform selector */}
       {!isEmailMode && (
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
-            <span className="font-semibold text-slate-800">Where are you sending this?</span>
+            <span className="font-semibold text-slate-800">
+              {isRu ? 'Куда вы отправляете сообщение?' : 'Where are you sending this?'}
+            </span>
             <div
               role="group"
-              aria-label="Target messaging platform"
+              aria-label={isRu ? 'Выбор площадки для сообщения' : 'Select messaging platform'}
               className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
             >
-              {(['WhatsApp / Telegram', 'SMS / Text', 'Social / DM'] as const).map((plat) => (
+              {platformOptions.map((plat) => (
                 <button
-                  key={plat}
+                  key={plat.id}
                   type="button"
-                  onClick={() => setQuickPlatform(plat)}
+                  onClick={() => setQuickPlatform(plat.id)}
                   className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    quickPlatform === plat
+                    quickPlatform === plat.id
                       ? 'bg-white text-slate-950 shadow-xs'
                       : 'text-slate-600 hover:text-slate-950'
                   }`}
                 >
-                  {plat}
+                  {plat.label}
                 </button>
               ))}
             </div>
           </div>
           <span className="text-xs text-slate-500">
-            Target length: under 70 words, no greetings fluff
+            {isRu ? 'Формат: до 70 слов, без лишних приветствий' : 'Output: under 70 words, zero fluff'}
           </span>
         </div>
       )}
 
-      {/* Optional Dismissible Examples Row */}
+      {/* Collapsible Examples Strip */}
       <AnimatePresence initial={false}>
         {showExamples && (
           <motion.div
@@ -790,7 +928,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3"
           >
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-              <span>Example scenarios:</span>
+              <span>{isRu ? 'Примеры сценариев:' : 'Example scenarios:'}</span>
               {visibleScenarios.map((sc) => (
                 <button
                   key={sc.id}
@@ -810,7 +948,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Two Clean Columns */}
+      {/* Two-Column Workbench */}
       <motion.div layout className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
         {/* Left: Input */}
         <form
@@ -822,10 +960,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
                 <div className="min-w-0">
                   <div className="truncate font-semibold text-slate-900">
-                    Replying to: {selectedEmail.replyToEmail}
+                    {isRu ? 'Кому' : 'To'}: {selectedEmail.replyToEmail}
                   </div>
                   <div className="truncate text-slate-500">
-                    Subject: {selectedEmail.subject}
+                    {isRu ? 'Тема' : 'Subject'}: {selectedEmail.subject}
                   </div>
                 </div>
                 <button
@@ -835,7 +973,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     setRecipientEmail('');
                     setEmailSubject('');
                   }}
-                  aria-label="Clear selected email"
+                  aria-label={isRu ? 'Очистить выбранное письмо' : 'Clear selected email'}
                   className="text-slate-400 hover:text-slate-700"
                 >
                   <X className="h-4 w-4" aria-hidden="true" />
@@ -847,7 +985,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
                   <Info className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
                   <span>
-                    Automated no-reply address — usually does not accept or need replies.
+                    {isRu
+                      ? 'Автоматический адрес no-reply — обычно не принимает и не требует ответа.'
+                      : 'Automated no-reply address — usually does not accept or need replies.'}
                   </span>
                 </div>
               )}
@@ -861,7 +1001,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     htmlFor="to-email"
                     className="mb-1 block text-xs font-semibold text-slate-700"
                   >
-                    Recipient email (for Gmail)
+                    {isRu ? 'Email получателя (для Gmail)' : 'Recipient Email (for Gmail)'}
                   </label>
                   <input
                     id="to-email"
@@ -877,14 +1017,14 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     htmlFor="email-subject"
                     className="mb-1 block text-xs font-semibold text-slate-700"
                   >
-                    Subject
+                    {isRu ? 'Тема письма' : 'Subject'}
                   </label>
                   <input
                     id="email-subject"
                     type="text"
                     value={emailSubject}
                     onChange={(e) => setEmailSubject(e.target.value)}
-                    placeholder="Project schedule update"
+                    placeholder={isRu ? 'Обновление по срокам проекта' : 'Project timeline update'}
                     className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
                   />
                 </div>
@@ -897,7 +1037,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               htmlFor="client-msg"
               className="mb-1.5 block text-sm font-semibold text-slate-900"
             >
-              {isEmailMode ? 'What did their email say?' : 'What did they message you?'}
+              {isEmailMode
+                ? isRu
+                  ? 'Что написал клиент в письме?'
+                  : 'What did the client email?'
+                : isRu
+                  ? 'Что вам написали?'
+                  : 'What did they message you?'}
             </label>
             <textarea
               ref={clientInputRef}
@@ -907,8 +1053,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               onChange={(e) => setThreadContext(e.target.value)}
               placeholder={
                 isEmailMode
-                  ? 'Select an email above or paste their email here...'
-                  : `Paste their ${quickPlatform} message here (optional)...`
+                  ? isRu
+                    ? 'Выберите письмо выше или вставьте его текст сюда...'
+                    : 'Pick an email above or paste their email here...'
+                  : isRu
+                    ? `Вставьте сообщение из ${quickPlatformLabel} сюда (необязательно)...`
+                    : `Paste the ${quickPlatformLabel} message here (optional)...`
               }
               className="w-full rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
             />
@@ -919,7 +1069,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               htmlFor="your-intent"
               className="mb-1.5 block text-sm font-semibold text-slate-900"
             >
-              What do you want to say?
+              {isRu ? 'Что вы хотите ответить?' : 'What do you want to reply?'}
             </label>
             <textarea
               ref={intentInputRef}
@@ -929,8 +1079,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               onChange={(e) => setUserIntent(e.target.value)}
               placeholder={
                 isEmailMode
-                  ? 'Example: Tell them Tuesday works, or +35% rush fee for Friday.'
-                  : 'Example: Say we cannot waive the rush fee; Tuesday is standard.'
+                  ? isRu
+                    ? 'Например: Скажите, что вторник подходит, или +35% за срочность в пятницу.'
+                    : 'e.g. Say Tuesday works, or +35% rush fee for Friday.'
+                  : isRu
+                    ? 'Например: Напишите, что не можем отменить доплату за срочность; сдача во вторник.'
+                    : "e.g. Say we can't waive the rush fee; Tuesday delivery."
               }
               className="w-full rounded-lg border border-slate-200 bg-white p-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
             />
@@ -952,36 +1106,53 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isDrafting
-              ? 'Checking your rules...'
+              ? isRu
+                ? 'Проверяю по вашим правилам...'
+                : 'Checking against your rules...'
               : isEmailMode
-                ? 'Write Safe Email Reply'
-                : 'Generate Quick Message'}
+                ? isRu
+                  ? 'Составить безопасное письмо'
+                  : 'Draft Safe Email'
+                : isRu
+                  ? 'Создать быстрое сообщение'
+                  : 'Generate Quick Message'}
           </button>
 
           {draftResult && draftResult.pii_scrub.maskedCount > 0 && (
             <p className="text-xs text-slate-500">
-              Private details hidden automatically ({draftResult.pii_scrub.maskedCount} item
-              {draftResult.pii_scrub.maskedCount === 1 ? '' : 's'} masked before AI processing).
+              {isRu
+                ? `Личные данные скрыты автоматически (замаскировано элементов: ${draftResult.pii_scrub.maskedCount} до обработки ИИ).`
+                : `Personal details protected automatically (${draftResult.pii_scrub.maskedCount} items masked before AI).`}
             </p>
           )}
         </form>
 
-        {/* Right: Output & Safety Check */}
+        {/* Right: Reply & Guardrails */}
         <section className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-7">
           {!draftResult ? (
             <div className="flex min-h-[340px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50/50 p-8 text-center">
               <h2 className="text-base font-semibold text-slate-900">
-                {isEmailMode ? 'Your email reply will appear here' : 'Your quick message will appear here'}
+                {isEmailMode
+                  ? isRu
+                    ? 'Здесь появится готовый ответ на письмо'
+                    : 'Your email reply appears here'
+                  : isRu
+                    ? 'Здесь появится готовое сообщение'
+                    : 'Your quick message appears here'}
               </h2>
               <p className="mt-1.5 max-w-sm text-sm text-slate-500">
                 {isEmailMode
-                  ? 'We keep emails concise and check every date, rate, and refund term against your saved rules.'
-                  : 'We trim robotic phrasing and keep chat replies under 70 words while guarding your prices and dates.'}
+                  ? isRu
+                    ? 'Мы делаем письма краткими и сверяем каждую дату, ставку и условие возврата с вашими правилами.'
+                    : 'We keep replies brief and check every date, rate, and refund against your rules.'
+                  : isRu
+                    ? 'Убираем штампы и укладываем ответ для мессенджера в 70 слов с защитой ваших цен и сроков.'
+                    : 'Zero fluff, under 70 words, formatted for chat and checked against your pricing and deadlines.'}
               </p>
             </div>
           ) : (
             <div className="space-y-5">
-              {/* Clickable Alert / Warning Pop-up Card when no reply is needed or something is wrong */}
+              {/* Clickable Alert / Warning Banner */}
               {((draftResult.contradiction_check.verdict === 'CONTRADICTION' &&
                 !contradictionResolved) ||
                 !draftResult.reply_needed ||
@@ -997,16 +1168,26 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     draftResult.unanswerable_gaps.length > 0;
 
                   const title = isRuleConflict
-                    ? 'Warning: Breaks your rules'
+                    ? isRu
+                      ? 'Внимание: нарушает ваши правила'
+                      : 'Warning: Breaks your rules'
                     : draftResult.user_notice?.title ||
                       (draftResult.unanswerable_gaps.length > 0
-                        ? 'Action needed: Missing info'
-                        : 'No reply needed');
+                        ? isRu
+                          ? 'Нужно уточнение: не хватает данных'
+                          : 'Action needed: Missing info'
+                        : isRu
+                          ? 'Ответ не требуется'
+                          : 'No reply needed');
 
                   const summary = isRuleConflict
-                    ? 'This draft conflicts with one of your saved rules.'
+                    ? isRu
+                      ? 'Этот черновик противоречит одному из ваших сохраненных правил.'
+                      : 'This draft conflicts with one of your saved rules.'
                     : draftResult.user_notice?.summary ||
-                      'Some requested terms are not covered by your saved rules.';
+                      (isRu
+                        ? 'Некоторые запрошенные условия не описаны в ваших правилах.'
+                        : 'Some requested terms are missing from your saved rules.');
 
                   return (
                     <motion.div
@@ -1061,7 +1242,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                               : 'bg-amber-800 text-white group-hover:bg-amber-900'
                           }`}
                         >
-                          <span>See full info</span>
+                          <span>{isRu ? 'Подробнее' : 'Full info'}</span>
                           <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                         </span>
                       </button>
@@ -1072,17 +1253,19 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               {!draftResult.reply_needed && !forceShowReply ? (
                 <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center">
                   <p className="text-sm font-semibold text-slate-900">
-                    No outbound reply created
+                    {isRu ? 'Исходящий ответ не создан' : 'No outgoing reply generated'}
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Nothing will be sent. Click the notice above to read the full details.
+                    {isRu
+                      ? 'Ничего не будет отправлено. Нажмите на уведомление выше, чтобы прочитать подробности.'
+                      : 'Nothing needs to be sent. Click the alert above to read the full explanation.'}
                   </p>
                   <button
                     type="button"
                     onClick={() => setForceShowReply(true)}
                     className="mt-4 rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
                   >
-                    Write a reply anyway
+                    {isRu ? 'Всё равно написать ответ' : 'Write a reply anyway'}
                   </button>
                 </div>
               ) : (
@@ -1093,11 +1276,23 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                         htmlFor="draft-output"
                         className="text-sm font-semibold text-slate-900"
                       >
-                        {isEmailMode ? 'Suggested email reply' : `Suggested ${quickPlatform} reply`}
+                        {isEmailMode
+                          ? isRu
+                            ? 'Предлагаемый текст письма'
+                            : 'Suggested email reply'
+                          : isRu
+                            ? `Сообщение для ${quickPlatformLabel}`
+                            : `${quickPlatformLabel} message`}
                       </label>
                       <span className="text-xs text-slate-500 tabular-nums">
-                        {metrics?.wordCount ?? 0} words ·{' '}
-                        {hasSlopHits ? 'Contains AI buzzwords' : 'No robotic filler'}
+                        {metrics?.wordCount ?? 0} {isRu ? 'слов' : 'words'} ·{' '}
+                        {hasSlopHits
+                          ? isRu
+                            ? 'Есть шаблонные фразы ИИ'
+                            : 'Contains AI clichés'
+                          : isRu
+                            ? 'Без воды и штампов'
+                            : 'No fluff'}
                       </span>
                     </div>
                     <textarea
@@ -1109,163 +1304,195 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     />
                   </div>
 
-              {/* Promise Checklist & Actions */}
-              <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
-                  {canUnlockReply ? (
-                    <Unlock className="h-4 w-4 text-emerald-700" aria-hidden="true" />
-                  ) : (
-                    <Lock className="h-4 w-4 text-amber-700" aria-hidden="true" />
-                  )}
-                  <span>
-                    {draftResult.proposed_commitments.length > 0
-                      ? 'Confirm promises before sending or copying'
-                      : 'Ready to use'}
-                  </span>
-                </div>
+                  {/* Checklist + Actions */}
+                  <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                      {canUnlockReply ? (
+                        <Unlock className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+                      ) : (
+                        <Lock className="h-4 w-4 text-amber-700" aria-hidden="true" />
+                      )}
+                      <span>
+                        {draftResult.proposed_commitments.length > 0
+                          ? isRu
+                            ? 'Подтвердите обещания перед отправкой или копированием'
+                            : 'Confirm your promises before sending or copying'
+                          : isRu
+                            ? 'Готово к отправке'
+                            : 'Ready to send'}
+                      </span>
+                    </div>
 
-                {draftResult.proposed_commitments.length > 0 && (
-                  <div className="space-y-2">
-                    {draftResult.proposed_commitments.map((item) => {
-                      const checked = Boolean(checkedPromises[item.id]);
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() =>
-                            setCheckedPromises((prev) => ({
-                              ...prev,
-                              [item.id]: !prev[item.id],
-                            }))
-                          }
-                          className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors ${
-                            checked
-                              ? 'border-emerald-300 bg-emerald-50/60'
-                              : 'border-slate-200 bg-white hover:border-slate-300'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <span
-                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                    {draftResult.proposed_commitments.length > 0 && (
+                      <div className="space-y-2">
+                        {draftResult.proposed_commitments.map((item) => {
+                          const checked = Boolean(checkedPromises[item.id]);
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() =>
+                                setCheckedPromises((prev) => ({
+                                  ...prev,
+                                  [item.id]: !prev[item.id],
+                                }))
+                              }
+                              className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors ${
                                 checked
-                                  ? 'border-emerald-700 bg-emerald-700 text-white'
-                                  : 'border-slate-300 bg-white'
+                                  ? 'border-emerald-300 bg-emerald-50/60'
+                                  : 'border-slate-200 bg-white hover:border-slate-300'
                               }`}
                             >
-                              {checked && <Check className="h-3 w-3" aria-hidden="true" />}
-                            </span>
-                            <div className="text-xs text-slate-800">
-                              <span className="font-semibold">{item.value}</span>
-                              {item.deadline_iso ? ` (${item.deadline_iso})` : ''}
-                              <span className="text-slate-500">
-                                {' '}
-                                · {item.source_doc_id || 'Unverified'}
+                              <div className="flex items-center gap-2.5">
+                                <span
+                                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                    checked
+                                      ? 'border-emerald-700 bg-emerald-700 text-white'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
+                                >
+                                  {checked && <Check className="h-3 w-3" aria-hidden="true" />}
+                                </span>
+                                <div className="text-xs text-slate-800">
+                                  <span className="font-semibold">{item.value}</span>
+                                  {item.deadline_iso ? ` (${item.deadline_iso})` : ''}
+                                  <span className="text-slate-500">
+                                    {' '}
+                                    · {item.source_doc_id || (isRu ? 'Не подтверждено' : 'Unverified')}
+                                  </span>
+                                </div>
+                              </div>
+                              <span className="text-xs font-medium text-slate-500">
+                                {checked
+                                  ? isRu
+                                    ? 'Подтверждено'
+                                    : 'Checked'
+                                  : isRu
+                                    ? 'Отметить'
+                                    : 'Check'}
                               </span>
-                            </div>
-                          </div>
-                          <span className="text-xs font-medium text-slate-500">
-                            {checked ? 'Confirmed' : 'Check'}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {needsManager && (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <input
-                      type="text"
-                      value={managerName}
-                      onChange={(e) => setManagerName(e.target.value)}
-                      placeholder="Approver name for this rate/term..."
-                      className="min-w-[200px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setManagerName(user.displayName || user.email || 'Account Owner')
-                      }
-                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                    >
-                      Approve as me
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <span className="text-xs text-slate-500">
-                    {!contradictionResolved
-                      ? 'Fix the rule conflict above first'
-                      : !allPromisesChecked
-                        ? 'Check every promise above to unlock'
-                        : needsManager && !managerName.trim()
-                          ? 'Enter approver name to unlock'
-                          : 'Verified against your rules'}
-                  </span>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={!canUnlockReply || isApproving}
-                      onClick={() => void handleConfirmAndCopy()}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                        isEmailMode && gmailAccessToken
-                          ? 'border border-slate-200 bg-white text-slate-800 hover:bg-slate-100'
-                          : 'bg-slate-950 text-white hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-600'
-                      }`}
-                    >
-                      {copied ? (
-                        <>
-                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                          <span>Copied!</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>
-                            {isApproving
-                              ? 'Saving...'
-                              : isEmailMode
-                                ? 'Confirm & Copy'
-                                : 'Confirm & Copy Message'}
-                          </span>
-                        </>
-                      )}
-                    </button>
-
-                    {isEmailMode && gmailAccessToken && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={!canUnlockReply}
-                          onClick={() => openGmailConfirmation('draft')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
-                        >
-                          <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Save Gmail Draft</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={!canUnlockReply}
-                          onClick={() => openGmailConfirmation('send')}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 whitespace-nowrap shrink-0"
-                        >
-                          <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Send via Gmail</span>
-                        </button>
-                      </>
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
-                  </div>
-                </div>
-              </div>
 
-              {actionNotice && (
-                <p className="text-xs font-medium text-emerald-700">
-                  {actionNotice}
-                </p>
-              )}
+                    {needsManager && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <input
+                          type="text"
+                          value={managerName}
+                          onChange={(e) => setManagerName(e.target.value)}
+                          placeholder={
+                            isRu
+                              ? 'Имя утверждающего для этой ставки/условия...'
+                              : 'Approver name for this rate or term...'
+                          }
+                          className="min-w-[200px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setManagerName(
+                              user.displayName ||
+                                user.email ||
+                                (isRu ? 'Владелец аккаунта' : 'Account Owner')
+                            )
+                          }
+                          className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          {isRu ? 'Согласовать от моего имени' : 'Approve as myself'}
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                      <span className="text-xs text-slate-500">
+                        {!contradictionResolved
+                          ? isRu
+                            ? 'Сначала исправьте конфликт правил выше'
+                            : 'Fix the rule warning above first'
+                          : !allPromisesChecked
+                            ? isRu
+                              ? 'Отметьте все обещания выше для разблокировки'
+                              : 'Check all items above to unlock'
+                            : needsManager && !managerName.trim()
+                              ? isRu
+                                ? 'Введите имя согласующего для разблокировки'
+                                : 'Enter approver name to unlock'
+                              : isRu
+                                ? 'Проверено по вашим правилам'
+                                : 'Verified against your rules'}
+                      </span>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={!canUnlockReply || isApproving}
+                          onClick={() => void handleConfirmAndCopy()}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                            isEmailMode && gmailAccessToken
+                              ? 'border border-slate-200 bg-white text-slate-800 hover:bg-slate-100'
+                              : 'bg-slate-950 text-white hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-600'
+                          }`}
+                        >
+                          {copied ? (
+                            <>
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                              <span>{isRu ? 'Скопировано!' : 'Copied!'}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>
+                                {isApproving
+                                  ? isRu
+                                    ? 'Сохранение...'
+                                    : 'Saving...'
+                                  : isEmailMode
+                                    ? isRu
+                                      ? 'Подтвердить и скопировать'
+                                      : 'Confirm & Copy'
+                                    : isRu
+                                      ? 'Подтвердить и скопировать сообщение'
+                                      : 'Confirm & Copy Message'}
+                              </span>
+                            </>
+                          )}
+                        </button>
+
+                        {isEmailMode && gmailAccessToken && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={!canUnlockReply}
+                              onClick={() => openGmailConfirmation('draft')}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{isRu ? 'Сохранить черновик Gmail' : 'Save Gmail Draft'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={!canUnlockReply}
+                              onClick={() => openGmailConfirmation('send')}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 whitespace-nowrap shrink-0"
+                            >
+                              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{isRu ? 'Отправить через Gmail' : 'Send via Gmail'}</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {actionNotice && (
+                    <p className="text-xs font-medium text-emerald-700">
+                      {actionNotice}
+                    </p>
+                  )}
                 </>
               )}
             </div>
@@ -1273,7 +1500,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         </section>
       </motion.div>
 
-      {/* Full Info Pop-up Modal when user clicks Alert / Warning */}
+      {/* Full Info Modal when user clicks Alert / Warning card */}
       {alertModalOpen && draftResult && (
         <div
           role="dialog"
@@ -1293,14 +1520,17 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 <h2 id="alert-modal-title" className="text-lg font-bold text-slate-950">
                   {draftResult.contradiction_check.verdict === 'CONTRADICTION' &&
                   !contradictionResolved
-                    ? 'Rule Conflict Details'
-                    : draftResult.user_notice?.title || 'Notice Details'}
+                    ? isRu
+                      ? 'Подробности конфликта правил'
+                      : 'Rule Conflict Details'
+                    : draftResult.user_notice?.title ||
+                      (isRu ? 'Подробности уведомления' : 'Notice Details')}
                 </h2>
               </div>
               <button
                 type="button"
                 onClick={() => setAlertModalOpen(false)}
-                aria-label="Close details"
+                aria-label={isRu ? 'Закрыть подробности' : 'Close details'}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
@@ -1316,14 +1546,20 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     </p>
                     {draftResult.contradiction_check.cited_rule && (
                       <p className="text-slate-700">
-                        <span className="font-semibold">Rule broken: </span>
+                        <span className="font-semibold">
+                          {isRu ? 'Нарушенное правило: ' : 'Rule affected: '}
+                        </span>
                         {draftResult.contradiction_check.cited_rule}
                       </p>
                     )}
                     {draftResult.contradiction_check.offending_span && (
                       <p className="text-slate-700">
-                        <span className="font-semibold">Flagged phrasing: </span>
-                        &ldquo;{draftResult.contradiction_check.offending_span}&rdquo;
+                        <span className="font-semibold">
+                          {isRu ? 'Спорная формулировка: ' : 'Flagged text: '}
+                        </span>
+                        {isRu
+                          ? `«${draftResult.contradiction_check.offending_span}»`
+                          : `"${draftResult.contradiction_check.offending_span}"`}
                       </p>
                     )}
                   </>
@@ -1337,7 +1573,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
               {draftResult.unanswerable_gaps.length > 0 && (
                 <div className="border-t border-slate-200 pt-2">
-                  <div className="font-semibold text-slate-900">Missing info:</div>
+                  <div className="font-semibold text-slate-900">
+                    {isRu ? 'Недостающие данные:' : 'Missing information:'}
+                  </div>
                   <ul className="mt-1 list-disc pl-4 text-slate-700 space-y-1">
                     {draftResult.unanswerable_gaps.map((gap, i) => (
                       <li key={i}>{gap}</li>
@@ -1359,7 +1597,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     }}
                     className="rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800"
                   >
-                    Fix using my rules
+                    {isRu ? 'Исправить по правилам' : 'Fix using safe version'}
                   </button>
                 )}
 
@@ -1372,7 +1610,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   }}
                   className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
-                  Write a reply anyway
+                  {isRu ? 'Всё равно написать ответ' : 'Write a reply anyway'}
                 </button>
               )}
 
@@ -1381,14 +1619,14 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 onClick={() => setAlertModalOpen(false)}
                 className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
               >
-                Got it
+                {isRu ? 'Понятно' : 'Got it'}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Explicit Confirmation Modal Before Gmail Send or Draft Creation */}
+      {/* Explicit Confirmation Modal before Gmail Send or Draft */}
       {pendingGmailAction && (
         <div
           role="dialog"
@@ -1399,22 +1637,32 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
             <h2 id="gmail-confirm-title" className="text-lg font-bold text-slate-950">
               {pendingGmailAction.mode === 'send'
-                ? 'Send this email via Gmail?'
-                : 'Save this reply as a Gmail draft?'}
+                ? isRu
+                  ? 'Отправить это письмо через Gmail?'
+                  : 'Send this email via Gmail?'
+                : isRu
+                  ? 'Сохранить этот ответ как черновик Gmail?'
+                  : 'Save this reply as a Gmail draft?'}
             </h2>
             <p className="mt-1 text-xs text-slate-600">
               {pendingGmailAction.mode === 'send'
-                ? 'Please confirm the recipient, subject, and message below before sending.'
-                : 'This will create a new draft in your Gmail account.'}
+                ? isRu
+                  ? 'Проверьте получателя, тему и текст письма перед отправкой.'
+                  : 'Review the recipient, subject, and message before it is sent.'
+                : isRu
+                  ? 'В вашем аккаунте Gmail будет создан новый черновик.'
+                  : 'A draft will be created in your Gmail account.'}
             </p>
 
             <div className="mt-4 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs">
               <div>
-                <span className="font-semibold text-slate-700">To: </span>
+                <span className="font-semibold text-slate-700">{isRu ? 'Кому: ' : 'To: '}</span>
                 <span className="text-slate-900">{pendingGmailAction.to}</span>
               </div>
               <div>
-                <span className="font-semibold text-slate-700">Subject: </span>
+                <span className="font-semibold text-slate-700">
+                  {isRu ? 'Тема: ' : 'Subject: '}
+                </span>
                 <span className="text-slate-900">{pendingGmailAction.subject}</span>
               </div>
               <div className="border-t border-slate-200 pt-2 whitespace-pre-wrap leading-relaxed text-slate-800">
@@ -1429,7 +1677,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 onClick={() => setPendingGmailAction(null)}
                 className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
-                Cancel
+                {isRu ? 'Отмена' : 'Cancel'}
               </button>
               <button
                 type="button"
@@ -1439,11 +1687,19 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               >
                 {isExecutingGmail
                   ? pendingGmailAction.mode === 'send'
-                    ? 'Sending...'
-                    : 'Saving Draft...'
+                    ? isRu
+                      ? 'Отправка...'
+                      : 'Sending...'
+                    : isRu
+                      ? 'Сохранение черновика...'
+                      : 'Saving draft...'
                   : pendingGmailAction.mode === 'send'
-                    ? 'Confirm & Send'
-                    : 'Confirm & Save Draft'}
+                    ? isRu
+                      ? 'Подтвердить и отправить'
+                      : 'Confirm & Send'
+                    : isRu
+                      ? 'Сохранить черновик'
+                      : 'Save Draft'}
               </button>
             </div>
           </div>

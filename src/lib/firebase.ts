@@ -127,13 +127,17 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
   }
 }
 
-export async function connectGmail(): Promise<{ user: User; accessToken: string }> {
+export async function connectGmail(lang: 'en' | 'ru' = 'en'): Promise<{ user: User; accessToken: string }> {
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, gmailProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
-      throw new Error('Google sign-in completed, but Gmail permission token was not returned.');
+      throw new Error(
+        lang === 'ru'
+          ? 'Вход выполнен, но токен доступа к Gmail не был получен.'
+          : 'Signed in, but no Gmail access token was returned.'
+      );
     }
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };

@@ -1,5 +1,9 @@
+import type { AppLang } from '../shared/types.ts';
+
 export class GmailAuthError extends Error {
-  constructor(message = 'Gmail access expired. Please reconnect your Gmail inbox.') {
+  constructor(
+    message = 'Gmail access expired. Please reconnect your mailbox.'
+  ) {
     super(message);
     this.name = 'GmailAuthError';
   }
@@ -71,14 +75,31 @@ const HIGH_SIGNAL_TERMS = [
   'friday',
   'today',
   'tomorrow',
+  'срочно',
+  'дедлайн',
+  'возврат',
+  'счет',
+  'оплата',
+  'бюджет',
+  'договор',
+  'согласование',
+  'пятница',
+  'сегодня',
+  'завтра',
+  'цена',
+  'стоимость',
 ];
 
-function scoreMessageImportance(params: {
-  labelIds: string[];
-  from: string;
-  subject: string;
-  snippet: string;
-}): { priority: EmailPriorityLevel; score: number; reason: string | null } {
+function scoreMessageImportance(
+  params: {
+    labelIds: string[];
+    from: string;
+    subject: string;
+    snippet: string;
+  },
+  lang: AppLang = 'en'
+): { priority: EmailPriorityLevel; score: number; reason: string | null } {
+  const isRu = lang === 'ru';
   const labels = params.labelIds;
   const unread = labels.includes('UNREAD');
   const important = labels.includes('IMPORTANT');
@@ -97,16 +118,16 @@ function scoreMessageImportance(params: {
 
   if (starred) {
     score += 45;
-    reasons.push('Starred');
+    reasons.push(isRu ? 'Со звездочкой' : 'Starred');
   }
   if (important) {
     score += 30;
-    reasons.push('Marked important');
+    reasons.push(isRu ? 'Отмечено важным' : 'Marked Important');
   }
   if (unread) {
     score += 20;
     if (!isPromoOrSocial && !isAutomated) {
-      reasons.push('Unread');
+      reasons.push(isRu ? 'Непрочитанное' : 'Unread');
     }
   }
 
@@ -118,7 +139,7 @@ function scoreMessageImportance(params: {
   }
   if (keywordHits > 0) {
     score += Math.min(35, keywordHits * 15);
-    reasons.push('Needs decision or terms');
+    reasons.push(isRu ? 'Требует решения или условий' : 'Action / commitment signal');
   }
 
   if (isPromoOrSocial) {
@@ -227,11 +248,14 @@ function extractEmailAddress(fromHeader: string): string {
   return plainMatch?.[0] ?? fromHeader.trim();
 }
 
-function formatShortDate(dateHeader: string): string {
+function formatShortDate(dateHeader: string, lang: AppLang = 'en'): string {
   if (!dateHeader) return '';
   const parsed = new Date(dateHeader);
   if (Number.isNaN(parsed.getTime())) return dateHeader;
-  return parsed.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return parsed.toLocaleDateString(lang === 'ru' ? 'ru-RU' : 'en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
 }
 
 function sanitizeHeaderValue(value: string): string {
@@ -245,7 +269,7 @@ function buildReplyRawMessage(params: {
   inReplyTo?: string;
 }): string {
   const cleanTo = sanitizeHeaderValue(params.to);
-  const rawSubject = sanitizeHeaderValue(params.subject || 'Client Reply');
+  const rawSubject = sanitizeHeaderValue(params.subject || 'Client reply');
   const replySubject = /^re:/i.test(rawSubject) ? rawSubject : `Re: ${rawSubject}`;
   const cleanReplyTo = sanitizeHeaderValue(params.inReplyTo || '');
 
@@ -265,7 +289,12 @@ function buildReplyRawMessage(params: {
   return encodeBase64Url(mimeMessage);
 }
 
-async function gmailFetch<T>(url: string, accessToken: string, init?: RequestInit): Promise<T> {
+async function gmailFetch<T>(
+  url: string,
+  accessToken: string,
+  init?: RequestInit,
+  lang: AppLang = 'en'
+): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -276,14 +305,18 @@ async function gmailFetch<T>(url: string, accessToken: string, init?: RequestIni
   });
 
   if (res.status === 401 || res.status === 403) {
-    throw new GmailAuthError();
+    throw new GmailAuthError(
+      lang === 'ru'
+        ? 'Доступ к Gmail истек. Подключите почту заново.'
+        : 'Gmail access expired. Please reconnect your mailbox.'
+    );
   }
 
   const data = await res.json();
   if (!res.ok) {
     const errMsg =
       (data as { error?: { message?: string } })?.error?.message ||
-      'Gmail request failed.';
+      (lang === 'ru' ? 'Не удалось выполнить запрос к Gmail.' : 'Gmail request failed.');
     throw new Error(errMsg);
   }
 
@@ -293,8 +326,10 @@ async function gmailFetch<T>(url: string, accessToken: string, init?: RequestIni
 export async function listInboxMessages(
   accessToken: string,
   searchQuery = '',
-  maxResults = 18
+  maxResults = 18,
+  lang: AppLang = 'en'
 ): Promise<GmailMessageItem[]> {
+  const isRu = lang === 'ru';
   const params = new URLSearchParams({
     labelIds: 'INBOX',
     maxResults: String(maxResults),
@@ -305,7 +340,9 @@ export async function listInboxMessages(
 
   const listData = await gmailFetch<{ messages?: Array<{ id: string; threadId: string }> }>(
     `https://gmail.googleapis.com/gmail/v1/users/me/messages?${params.toString()}`,
-    accessToken
+    accessToken,
+    undefined,
+    lang
   );
 
   const refs = listData.messages ?? [];
@@ -315,7 +352,9 @@ export async function listInboxMessages(
     refs.map((ref) =>
       gmailFetch<GmailMessageResponse>(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=full`,
-        accessToken
+        accessToken,
+        undefined,
+        lang
       )
     )
   );
@@ -323,20 +362,23 @@ export async function listInboxMessages(
   return detailed.map((msg) => {
     const headers = msg.payload?.headers;
     const labels = msg.labelIds ?? [];
-    const from = getHeader(headers, 'From') || 'Unknown sender';
+    const from = getHeader(headers, 'From') || (isRu ? 'Неизвестный отправитель' : 'Unknown sender');
     const replyToHeader = getHeader(headers, 'Reply-To');
-    const subject = getHeader(headers, 'Subject') || '(No subject)';
-    const date = formatShortDate(getHeader(headers, 'Date'));
+    const subject = getHeader(headers, 'Subject') || (isRu ? '(Без темы)' : '(No subject)');
+    const date = formatShortDate(getHeader(headers, 'Date'), lang);
     const messageIdHeader = getHeader(headers, 'Message-ID');
     const bodyText = extractBodyFromPayload(msg.payload) || msg.snippet || '';
     const snippet = msg.snippet ?? '';
 
-    const scored = scoreMessageImportance({
-      labelIds: labels,
-      from,
-      subject,
-      snippet,
-    });
+    const scored = scoreMessageImportance(
+      {
+        labelIds: labels,
+        from,
+        subject,
+        snippet,
+      },
+      lang
+    );
 
     return {
       id: msg.id,
@@ -367,7 +409,8 @@ export async function sendGmailReply(
     body: string;
     threadId?: string;
     inReplyTo?: string;
-  }
+  },
+  lang: AppLang = 'en'
 ): Promise<{ id: string; threadId: string }> {
   const raw = buildReplyRawMessage(params);
   return gmailFetch<{ id: string; threadId: string }>(
@@ -379,7 +422,8 @@ export async function sendGmailReply(
         raw,
         ...(params.threadId ? { threadId: params.threadId } : {}),
       }),
-    }
+    },
+    lang
   );
 }
 
@@ -391,7 +435,8 @@ export async function createGmailDraft(
     body: string;
     threadId?: string;
     inReplyTo?: string;
-  }
+  },
+  lang: AppLang = 'en'
 ): Promise<{ id: string }> {
   const raw = buildReplyRawMessage(params);
   return gmailFetch<{ id: string }>(
@@ -405,6 +450,7 @@ export async function createGmailDraft(
           ...(params.threadId ? { threadId: params.threadId } : {}),
         },
       }),
-    }
+    },
+    lang
   );
 }

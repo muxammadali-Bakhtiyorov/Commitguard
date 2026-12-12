@@ -1,4 +1,5 @@
 import React from 'react';
+import { useI18n } from '../lib/i18n.tsx';
 
 interface GoogleSignInButtonProps {
   onClick: () => void;
@@ -9,8 +10,10 @@ interface GoogleSignInButtonProps {
 export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   onClick,
   disabled = false,
-  label = 'Sign in with Google',
+  label,
 }) => {
+  const { lang } = useI18n();
+  const displayLabel = label ?? (lang === 'ru' ? 'Войти через Google' : 'Sign in with Google');
   return (
     <button
       type="button"
@@ -47,7 +50,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
             <path fill="none" d="M0 0h48v48H0z" />
           </svg>
         </div>
-        <span className="gsi-material-button-contents">{label}</span>
+        <span className="gsi-material-button-contents">{displayLabel}</span>
       </div>
     </button>
   );

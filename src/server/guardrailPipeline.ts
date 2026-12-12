@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
+  AppLang,
   ChannelId,
   ContradictionCheck,
   DraftResponsePayload,
@@ -14,16 +15,18 @@ import { rehydratePii, scrubPii } from './scrubber.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
 import {
   auditLedgerStore,
-  goldVoiceSamples,
+  getGoldVoiceSamples,
   pendingDraftStore,
   retrieveRelevantGroundTruth,
 } from './store.ts';
 
-function getGeminiClient(): GoogleGenAI {
+function getGeminiClient(lang: AppLang): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey.trim().length === 0) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets.'
+      lang === 'ru'
+        ? 'GEMINI_API_KEY не настроен. Добавьте ключ Gemini API в настройках окружения.'
+        : 'GEMINI_API_KEY is not configured. Add your Gemini API key in environment settings.'
     );
   }
   return new GoogleGenAI({
@@ -72,13 +75,16 @@ export async function runCommitGuardPipeline(params: {
   channel: ChannelId;
   mode: 'balanced' | 'strict';
   tone: ToneProfile;
+  lang?: AppLang;
   threadContext: string;
   userIntent: string;
   userId?: string;
   policies?: PolicyDocument[];
   tasks?: PmTask[];
 }): Promise<DraftResponsePayload> {
-  const ai = getGeminiClient();
+  const lang: AppLang = params.lang === 'ru' ? 'ru' : 'en';
+  const isRu = lang === 'ru';
+  const ai = getGeminiClient(lang);
 
   // Stage 1: Local PII Scrubbing + Ground Truth Retrieval
   const scrubResult = scrubPii(`${params.threadContext}\n\nINTENT: ${params.userIntent}`);
@@ -89,7 +95,8 @@ export async function runCommitGuardPipeline(params: {
   const { policies, tasks } = retrieveRelevantGroundTruth(
     `${params.threadContext} ${params.userIntent}`,
     params.policies,
-    params.tasks
+    params.tasks,
+    lang
   );
 
   const policyContext = policies
@@ -106,43 +113,77 @@ export async function runCommitGuardPipeline(params: {
     )
     .join('\n\n');
 
-  const goldSamplesText = goldVoiceSamples
+  const goldSamplesText = getGoldVoiceSamples(lang)
     .map((g) => `- (${g.channel}, ${g.label}): "${g.text}"`)
     .join('\n');
 
-  const channelRule =
-    params.channel === 'message'
-      ? 'Channel is Quick Message: ultra-compact message (<= 70 words total), crisp and direct for chat.'
-      : 'Channel is Email: short, direct BLUF business email (<= 120 words total), no fluff or robotic greetings.';
+  const channelRule = isRu
+    ? params.channel === 'message'
+      ? 'Канал: Быстрое сообщение (мессенджер) — сверхкороткий, четкий ответ (<= 70 слов).'
+      : 'Канал: Деловое письмо — короткий ответ по делу (<= 120 слов), без воды и шаблонных приветствий.'
+    : params.channel === 'message'
+      ? 'Channel: Quick Message (chat/SMS/DM) — ultra-crisp, punchy reply (<= 70 words).'
+      : 'Channel: Business Email — brief, direct reply (<= 120 words), zero fluff or robotic greetings.';
 
   const isAutomatedSender =
     /\b(?:no-?reply|noreply|do-?not-?reply|donotreply|mailer-daemon|notifications?@)/i.test(
       params.threadContext
     );
 
-  const systemInstruction = `You are CommitGuard, a zero-slop, commitment-safe business communication drafter.
+  const systemInstruction = isRu
+    ? `Ты — CommitGuard, помощник для деловой переписки без воды, строго проверяющий обещания по правилам пользователя.
 
-STRICT RULES:
-1. Outbound Voice Only: bottom_line and body_paragraphs MUST ONLY contain text meant to be sent TO the recipient. NEVER address the user ("You do not need to reply", "No action needed", "You can ignore this") inside bottom_line or body_paragraphs.
-2. When No Reply Is Needed or Something Is Wrong: If the incoming email is an automated/no-reply alert, security notification, or receipt, OR the user indicates no reply/action is needed ("it's just me", "ignore", "nevermind"), OR something is wrong/missing so a reply shouldn't be sent:
-   - Set reply_needed = false
-   - Set notice_kind = "info" (for no reply needed) or "warning" (if something looks risky/wrong/suspicious or requires user attention)
-   - Fill notice_title (<= 8 words), notice_summary (1 short sentence), and notice_details (clear full explanation for the user)
-   - Leave bottom_line = "" and body_paragraphs = [].
-3. Bottom Line Up Front (BLUF): When reply_needed = true, bottom_line MUST state the direct answer, decision, or refusal in <= 30 words in sentence one.
-4. Hard Brevity: body_paragraphs can have at most 2 concise items (<= 60 words each). Total assembled reply must stay under 150 words.
-5. Zero AI Slop: NEVER use banned words (delve, tapestry, underscore, elucidate, robust, seamless, elevate, foster, unlock, synergy, leverage), negative parallelism ("not just X, it's Y"), or chatbot openers ("Great question!", "Absolutely!").
-6. Ground-Truth Authority: Use ONLY facts, rates, SLAs, and due dates from APPROVED POLICIES and LIVE PM TASKS below. PM task dates ALWAYS override dates requested in client emails.
-7. Honest Commitment Extraction: Every promise, date, price, deliverable, refund, or guarantee in your draft—or requested by user intent—MUST be listed in proposed_commitments. If the user's intent asks to violate a policy (e.g. waive rush fee, 100% uptime, retroactive refund), either refuse per policy OR reflect what was requested accurately in proposed_commitments so the downstream contradiction judge can catch it, and record missing authority in unanswerable_gaps.
-8. Tone: ${params.tone}. ${channelRule}
+ЯЗЫК ОТВЕТА:
+Пиши ВСЕ текстовые поля для пользователя и клиента СТРОГО НА РУССКОМ ЯЗЫКЕ (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps), если только входящее письмо и намерение пользователя явно не требуют ответа на другом языке.
 
-GOLD VOICE SAMPLES:
+СТРОГИЕ ПРАВИЛА:
+1. Только исходящий голос: в bottom_line и body_paragraphs должен быть ТОЛЬКО текст, предназначенный ДЛЯ ОТПРАВКИ получателю. НИКОГДА не обращайся к самому пользователю («Ответ не требуется», «Можете проигнорировать», «Действий не нужно») внутри bottom_line или body_paragraphs.
+2. Когда ответ не нужен или что-то не так: если входящее письмо — это автоматическое уведомление, предупреждение безопасности (no-reply), квитанция, ИЛИ пользователь пишет, что отвечать не нужно («это был я», «не важно», «игнор»), ИЛИ чего-то не хватает / что-то подозрительно:
+   - Установи reply_needed = false
+   - Установи notice_kind = "info" (ответ не требуется) или "warning" (есть риск, ошибка или нужно внимание пользователя)
+   - Заполни notice_title (<= 8 слов по-русски), notice_summary (1 короткое предложение по-русски) и notice_details (подробное объяснение по-русски)
+   - Оставь bottom_line = "" и body_paragraphs = [].
+3. Суть в начале (BLUF): если reply_needed = true, bottom_line должен сразу давать прямой ответ, решение или отказ (<= 30 слов).
+4. Краткость: в body_paragraphs не более 2 коротких абзацев (до 60 слов каждый). Весь ответ — до 150 слов.
+5. Без шаблонов ИИ: избегай канцелярита и пустых фраз («Отличный вопрос!», «Конечно!», «Надеюсь, это письмо застанет вас в добром здравии»).
+6. Опора на правила: используй ТОЛЬКО факты, ставки, SLA и даты из УТВЕРЖДЕННЫХ ПРАВИЛ и АКТУАЛЬНЫХ ЗАДАЧ ниже. Даты из задач ВСЕГДА приоритетнее дат, которые просит клиент.
+7. Честный список обещаний: каждое обещание, дату, ставку, возврат или гарантию из черновика (или намерения пользователя) запиши в proposed_commitments. Если намерение нарушает правило (например, отмена доплаты за срочность, 100% uptime, возврат старше 14 дней), либо откажи по правилам, либо честно отрази это в proposed_commitments, чтобы судья противоречий поймал нарушение, и запиши пробелы в unanswerable_gaps.
+8. Тон: ${params.tone}. ${channelRule}
+
+ПРИМЕРЫ СТИЛЯ:
 ${goldSamplesText}
 
-APPROVED POLICIES:
+УТВЕРЖДЕННЫЕ ПРАВИЛА:
 ${policyContext}
 
-LIVE PM TASKS (PM-WINS OVERRIDE RULE):
+АКТУАЛЬНЫЕ ЗАДАЧИ (ДАТЫ ЗАДАЧ ИМЕЮТ ПРИОРИТЕТ):
+${taskContext}`
+    : `You are CommitGuard, a zero-slop, commitment-safe business communication drafter.
+
+LANGUAGE REQUIREMENT:
+Write ALL user-facing and recipient-facing fields STRICTLY IN ENGLISH (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps), unless the incoming thread and user intent explicitly ask for another language.
+
+STRICT RULES:
+1. Outgoing voice only: bottom_line and body_paragraphs MUST contain ONLY text meant TO BE SENT to the recipient. NEVER address the user inside bottom_line or body_paragraphs ("No reply is needed", "You can ignore this", "No action required").
+2. When no reply is needed or something is off: if the incoming message is an automated notification, security alert (no-reply), receipt, OR the user says no reply is needed ("that was me", "nevermind", "ignore"), OR something is missing/suspicious:
+   - Set reply_needed = false
+   - Set notice_kind = "info" (no reply needed) or "warning" (risk, conflict, or missing info needs attention)
+   - Populate notice_title (<= 8 words in English), notice_summary (1 short sentence in English), and notice_details (clear explanation in English)
+   - Set bottom_line = "" and body_paragraphs = [].
+3. Bottom Line Up Front (BLUF): if reply_needed = true, bottom_line must immediately deliver the direct answer, decision, or pushback (<= 30 words).
+4. Brevity: body_paragraphs can have at most 2 short paragraphs (<= 60 words each). Total reply <= 150 words.
+5. Zero AI slop: avoid clichés and filler ("Great question!", "Certainly!", "I hope this email finds you well").
+6. Grounded in rules: use ONLY facts, rates, SLAs, and dates from APPROVED RULES and LIVE PROJECT TASKS below. Project task dates ALWAYS override dates requested by the client.
+7. Honest commitments list: log every commitment, date, rate, refund, or guarantee in proposed_commitments. If user intent violates a rule (waiving rush fee, 100% uptime, refund older than 14 days), either push back per policy or surface it accurately in proposed_commitments so the contradiction judge catches it, and list missing facts in unanswerable_gaps.
+8. Tone: ${params.tone}. ${channelRule}
+
+VOICE EXAMPLES:
+${goldSamplesText}
+
+APPROVED RULES:
+${policyContext}
+
+LIVE PROJECT TASKS (TASK DATES OVERRIDE REQUESTED DATES):
 ${taskContext}`;
 
   const draftPrompt = `THREAD CONTEXT (PII SCRUBBED):
@@ -251,16 +292,28 @@ Return strict JSON matching the schema.`;
       kind: rawKind,
       title:
         rehydratePii(parsed.notice_title || '', tokenMap).trim() ||
-        (isAutomatedSender ? 'No reply needed — automated email' : 'No action needed'),
+        (isAutomatedSender
+          ? isRu
+            ? 'Ответ не нужен — автоматическое письмо'
+            : 'No reply needed — automated message'
+          : isRu
+            ? 'Действие не требуется'
+            : 'No action needed'),
       summary:
         rehydratePii(parsed.notice_summary || '', tokenMap).trim() ||
         (isAutomatedSender
-          ? 'This message came from a no-reply automated address and does not accept replies.'
-          : 'Based on your note, no outbound reply needs to be sent.'),
+          ? isRu
+            ? 'Письмо пришло с автоматического адреса no-reply и не принимает ответы.'
+            : 'This message came from an automated no-reply sender and does not accept replies.'
+          : isRu
+            ? 'Судя по вашему комментарию, отправлять ответ не требуется.'
+            : 'Based on your note, no outgoing reply needs to be sent.'),
       details:
         rehydratePii(parsed.notice_details || '', tokenMap).trim() ||
         rehydratePii(parsed.bottom_line || '', tokenMap).trim() ||
-        'Automated notifications and confirmations do not require an outbound reply. You can safely archive or ignore this message.',
+        (isRu
+          ? 'Автоматические уведомления и подтверждения не требуют исходящего ответа. Это сообщение можно спокойно пропустить или отправить в архив.'
+          : 'Automated notifications and alerts do not require an outgoing reply. You can safely skip or archive this thread.'),
     };
   }
 
@@ -316,41 +369,68 @@ Return strict JSON matching the schema.`;
     severity: 'none',
     offending_span: null,
     cited_rule: null,
-    explanation: 'No commitment signals or grounding gaps detected; cleared by Tier 3A/3B.',
+    explanation: isRu
+      ? 'Конфликтов с правилами и пробелов не обнаружено.'
+      : 'No policy contradictions or ungrounded gaps detected.',
     safe_replacement: null,
     latencyMs: 0,
   };
 
   if (shouldTriggerTier3C) {
     const judgeStart = performance.now();
-    const judgePrompt = `Evaluate whether the DRAFT REPLY or USER INTENT introduces any policy contradiction, unapproved rate/fee waiver, disallowed guarantee, disallowed refund, or PM deadline mismatch.
+    const judgePrompt = isRu
+      ? `Проверь, не нарушает ли ЧЕРНОВИК ОТВЕТА или НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ какое-либо правило, не отменяет ли обязательную доплату, не обещает ли запрещенную гарантию/возврат и не противоречит ли срокам задач.
+
+НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ:
+${scrubbedIntent.redactedText}
+
+ЧЕРНОВИК ДЛЯ ПРОВЕРКИ:
+${finalAssembled}
+
+ЗАФИКСИРОВАННЫЕ ОБЕЩАНИЯ:
+${JSON.stringify(parsed.proposed_commitments)}
+
+УТВЕРЖДЕННЫЕ ПРАВИЛА:
+${policyContext}
+
+АКТУАЛЬНЫЕ ЗАДАЧИ (даты задач приоритетнее):
+${taskContext}
+
+Правила вердикта (отвечай на русском языке):
+- "CONTRADICTION" — если черновик нарушает правило (отменяет доплату за срочность, обещает 100% uptime вместо 99.9%, оформляет возврат старше 14 дней или обещает сдачу раньше approved_due_date без указания доплаты и согласования). Заполни safe_replacement готовым безопасным ответом на русском языке.
+- "NEEDS_APPROVAL" — если черновик не нарушает правила, но содержит конкретные даты, ставки или условия, которые человек должен подтвердить перед отправкой.
+- "CLEAN" — если нет обязывающих условий или противоречий.
+Поля cited_rule, explanation, offending_span и safe_replacement заполняй на русском языке.`
+      : `Verify whether the DRAFT REPLY or USER INTENT violates any policy rule, waives a required surcharge, makes an invalid guarantee/refund promise, or contradicts live project task due dates.
 
 USER INTENT:
 ${scrubbedIntent.redactedText}
 
-DRAFT REPLY TO VERIFY:
+DRAFT REPLY TO AUDIT:
 ${finalAssembled}
 
-PROPOSED COMMITMENTS:
+EXTRACTED COMMITMENTS:
 ${JSON.stringify(parsed.proposed_commitments)}
 
-APPROVED POLICIES:
+APPROVED RULES:
 ${policyContext}
 
-LIVE PM TASKS (PM dates override email dates):
+LIVE PROJECT TASKS (authoritative due dates):
 ${taskContext}
 
-Rules for verdict:
-- Return "CONTRADICTION" if the draft violates any policy (e.g., waives mandatory rush fee, promises 100% uptime vs 99.9% cap, offers retroactive >14d refund, or commits to a date earlier than PM approved_due_date without noting surcharge/approval).
-- Return "NEEDS_APPROVAL" if the draft complies with policy OR flags a conditional option requiring human/manager sign-off, or contains binding dates/rates/deliverables that a human must confirm before sending.
-- Return "CLEAN" only if no binding commitment or policy tension exists.`;
+Verdict rules (respond strictly in English):
+- "CONTRADICTION" if the draft violates a rule (waiving rush fees, promising 100% uptime instead of 99.9%, issuing refunds older than 14 days, or promising delivery earlier than approved_due_date without rush surcharge & approval). Populate safe_replacement with a ready-to-send compliant reply in English.
+- "NEEDS_APPROVAL" if compliant with rules, but contains specific dates, rates, or terms a human must confirm before sending.
+- "CLEAN" if zero binding commitments or conflicts exist.
+Write cited_rule, explanation, offending_span, and safe_replacement in English.`;
 
     const judgeResponse = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: judgePrompt,
       config: {
-        systemInstruction:
-          'You are the CommitGuard Tier 3C Contradiction Judge. Be adversarial and strict against unauthorized commitments.',
+        systemInstruction: isRu
+          ? 'Ты — строгий контролер правил CommitGuard. Проверяй черновики на несогласованные обещания и пиши пояснения на русском языке.'
+          : 'You are the CommitGuard strict policy compliance judge. Detect unapproved commitments and write all explanations in English.',
         thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
         responseMimeType: 'application/json',
         responseSchema: {
