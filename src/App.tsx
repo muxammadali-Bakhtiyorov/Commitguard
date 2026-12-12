@@ -133,6 +133,24 @@ export default function App() {
           signingIn={signingIn}
         />
 
+        {authError && user && (
+          <div className="mx-auto max-w-6xl px-6 pt-4">
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800"
+            >
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={() => setAuthError(null)}
+                className="font-semibold underline hover:text-red-950"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {!authReady ? (
           <main className="mx-auto max-w-5xl px-6 py-12">
             <div className="h-64 animate-pulse rounded-xl border border-slate-200 bg-white" />
