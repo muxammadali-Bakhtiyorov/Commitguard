@@ -1,12 +1,12 @@
 {
-  "projectId": "seraphic-return-sq7xb",
-  "appId": "1:689417680379:web:efc7c47d49cebb12b2075e",
-  "apiKey": "AIzaSyD8l2ajLiNXk1oLY9ZfrgbZrsMX5Owzu3c",
-  "authDomain": "seraphic-return-sq7xb.firebaseapp.com",
+  "projectId": "commitguard-517510",
+  "appId": "1:540911841242:web:aafb2ff22d42cf0b5e1ae3",
+  "apiKey": "AIzaSyAyCm_ceWvzKKyx-XeZUKFnRiPRuH3JTM0",
+  "authDomain": "commitguard-517510.firebaseapp.com",
   "firestoreDatabaseId": "(default)",
-  "storageBucket": "seraphic-return-sq7xb.firebasestorage.app",
-  "messagingSenderId": "689417680379",
-  "measurementId": "",
+  "storageBucket": "commitguard-517510.firebasestorage.app",
+  "messagingSenderId": "540911841242",
+  "measurementId": "G-H4WDJK3S47",
   "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }
