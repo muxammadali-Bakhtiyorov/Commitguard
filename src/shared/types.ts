@@ -1,4 +1,4 @@
-export type AppLang = 'en' | 'ru';
+export type AppLang = 'en' | 'ru' | 'uz';
 
 export type ChannelId = 'email' | 'message';
 
@@ -7,6 +7,19 @@ export type ToneProfile = 'direct' | 'warm-firm';
 export type CommitmentType = 'DEADLINE' | 'RATE' | 'DELIVERABLE' | 'GUARANTEE' | 'REFUND' | 'SCOPE';
 
 export type JudgeVerdict = 'CLEAN' | 'NEEDS_APPROVAL' | 'CONTRADICTION';
+
+export type ProjectStatus = 'Pending' | 'Working' | 'Done';
+
+export interface BusinessProfile {
+  companyName: string;
+  tagline: string;
+  aboutText: string;
+  servicesOverview: string;
+  workingHours: string;
+  contactInfo: string;
+  toneNotes: string;
+  updatedAt: string;
+}
 
 export interface PolicyDocument {
   policy_id: string;
@@ -33,13 +46,24 @@ export interface ProductItem {
 
 export interface PmTask {
   task_id: string;
-  provider: 'Asana' | 'Jira';
+  provider: 'Asana' | 'Jira' | 'Workspace';
   title: string;
+  clientName?: string;
+  notes?: string;
   assignee: string;
-  status: 'In Progress' | 'Scheduled' | 'Blocked' | 'Review';
+  status: ProjectStatus;
   approved_due_date: string;
   last_synced_at: string;
   stale: boolean;
+}
+
+export interface SuggestedProjectFromEmail {
+  detected: boolean;
+  title: string;
+  clientName: string;
+  dueDate: string;
+  notes: string;
+  recommendedStatus: ProjectStatus;
 }
 
 export interface GoldVoiceSample {
@@ -119,6 +143,7 @@ export interface DraftResponsePayload {
   extracted_claims: ExtractedClaim[];
   proposed_commitments: ProposedCommitment[];
   unanswerable_gaps: string[];
+  suggested_project: SuggestedProjectFromEmail | null;
   pii_scrub: {
     maskedCount: number;
     maskedTypes: string[];

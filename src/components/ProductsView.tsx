@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { Check, Package, Plus, Search, Trash2 } from 'lucide-react';
 import { deleteUserProduct, saveUserProduct } from '../lib/firestoreStore.ts';
-import { useI18n } from '../lib/i18n.tsx';
+import { tr, useI18n } from '../lib/i18n.tsx';
 import type { ProductAvailability, ProductItem } from '../shared/types.ts';
 
 interface ProductsViewProps {
@@ -25,6 +25,13 @@ const AVAILABILITY_LABELS_RU: Record<ProductAvailability, string> = {
   unavailable: 'Нет в наличии',
 };
 
+const AVAILABILITY_LABELS_UZ: Record<ProductAvailability, string> = {
+  in_stock: 'Mavjud / Omborda bor',
+  pre_order: 'Buyurtma asosida',
+  custom_quote: 'Kelishilgan narxda',
+  unavailable: 'Mavjud emas',
+};
+
 const AVAILABILITY_BADGE_CLASS: Record<ProductAvailability, string> = {
   in_stock: 'border-emerald-200 bg-emerald-50 text-emerald-800',
   pre_order: 'border-amber-200 bg-amber-50 text-amber-800',
@@ -38,8 +45,12 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   onProductsUpdated,
 }) => {
   const { lang } = useI18n();
-  const isRu = lang === 'ru';
-  const availabilityLabels = isRu ? AVAILABILITY_LABELS_RU : AVAILABILITY_LABELS_EN;
+  const availabilityLabels =
+    lang === 'ru'
+      ? AVAILABILITY_LABELS_RU
+      : lang === 'uz'
+        ? AVAILABILITY_LABELS_UZ
+        : AVAILABILITY_LABELS_EN;
 
   const [editing, setEditing] = useState<Partial<ProductItem> | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -78,14 +89,22 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
         : [saved, ...products];
       onProductsUpdated(next);
       setEditing(null);
-      flashSaved(isRu ? 'Продукт сохранен' : 'Product saved');
+      flashSaved(
+        tr(lang, {
+          en: 'Product saved',
+          ru: 'Продукт сохранен',
+          uz: 'Mahsulot saqlandi',
+        })
+      );
     } catch (err) {
       setErrorNotice(
         err instanceof Error
           ? err.message
-          : isRu
-            ? 'Не удалось сохранить продукт.'
-            : 'Could not save product.'
+          : tr(lang, {
+              en: 'Could not save product.',
+              ru: 'Не удалось сохранить продукт.',
+              uz: 'Mahsulotni saqlab bo‘lmadi.',
+            })
       );
     } finally {
       setSaving(false);
@@ -97,14 +116,22 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
     try {
       await deleteUserProduct(user.uid, productId, lang);
       onProductsUpdated(products.filter((p) => p.product_id !== productId));
-      flashSaved(isRu ? 'Продукт удален' : 'Product deleted');
+      flashSaved(
+        tr(lang, {
+          en: 'Product deleted',
+          ru: 'Продукт удален',
+          uz: 'Mahsulot o‘chirildi',
+        })
+      );
     } catch (err) {
       setErrorNotice(
         err instanceof Error
           ? err.message
-          : isRu
-            ? 'Не удалось удалить продукт.'
-            : 'Could not delete product.'
+          : tr(lang, {
+              en: 'Could not delete product.',
+              ru: 'Не удалось удалить продукт.',
+              uz: 'Mahsulotni o‘chirib bo‘lmadi.',
+            })
       );
     }
   }
@@ -115,15 +142,27 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
         <div>
           <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700">
             <Package className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{isRu ? 'База знаний ассистента' : 'Assistant Knowledge Base'}</span>
+            <span>
+              {tr(lang, {
+                en: 'Assistant Knowledge Base',
+                ru: 'База знаний ассистента',
+                uz: 'Yordamchi bilimlar bazasi',
+              })}
+            </span>
           </div>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-            {isRu ? 'Продукты и услуги' : 'Products & Services'}
+            {tr(lang, {
+              en: 'Products & Services',
+              ru: 'Продукты и услуги',
+              uz: 'Mahsulotlar va xizmatlar',
+            })}
           </h1>
           <p className="mt-1 max-w-2xl text-sm text-slate-600">
-            {isRu
-              ? 'Запишите свои товары, тарифы, наличие и характеристики. Когда клиент спросит о товаре или цене, ассистент сам подставит точные данные в ответ.'
-              : 'Add your products, pricing, availability, and specs here. Whenever a customer asks about an item or price, the assistant automatically answers with these exact details.'}
+            {tr(lang, {
+              en: 'Add your products, pricing, availability, and specs here. Whenever a customer asks about an item or price, the assistant automatically answers with these exact details.',
+              ru: 'Запишите свои товары, тарифы, наличие и характеристики. Когда клиент спросит о товаре или цене, ассистент сам подставит точные данные в ответ.',
+              uz: 'Mahsulotlar, narxlar, mavjudlik va tavsiflarni shu yerga qo‘shing. Mijoz mahsulot yoki narx haqida so‘raganda, yordamchi shu aniq ma’lumotlar bilan javob yozadi.',
+            })}
           </p>
         </div>
 
@@ -142,14 +181,20 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                 name: '',
                 price: '',
                 availability: 'in_stock',
-                category: isRu ? 'Услуги' : 'Services',
+                category: tr(lang, { en: 'Services', ru: 'Услуги', uz: 'Xizmatlar' }),
                 description: '',
               })
             }
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{isRu ? 'Добавить продукт' : 'Add Product'}</span>
+            <span>
+              {tr(lang, {
+                en: 'Add Product',
+                ru: 'Добавить продукт',
+                uz: 'Mahsulot qo‘shish',
+              })}
+            </span>
           </button>
         </div>
       </div>
@@ -170,49 +215,65 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
         >
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-slate-900">
-              {isRu ? 'Карточка продукта' : 'Product Details'}
+              {tr(lang, {
+                en: 'Product Details',
+                ru: 'Карточка продукта',
+                uz: 'Mahsulot ma’lumotlari',
+              })}
             </h2>
             <button
               type="button"
               onClick={() => setEditing(null)}
               className="text-xs font-medium text-slate-500 hover:text-slate-900"
             >
-              {isRu ? 'Отмена' : 'Cancel'}
+              {tr(lang, { en: 'Cancel', ru: 'Отмена', uz: 'Bekor qilish' })}
             </button>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-6">
             <div className="sm:col-span-2">
               <label className="mb-1 block text-xs font-semibold text-slate-700">
-                {isRu ? 'Название товара / услуги' : 'Product / Service Name'}
+                {tr(lang, {
+                  en: 'Product / Service Name',
+                  ru: 'Название товара / услуги',
+                  uz: 'Mahsulot / Xizmat nomi',
+                })}
               </label>
               <input
                 required
                 maxLength={140}
                 value={editing.name ?? ''}
                 onChange={(e) => setEditing({ ...editing, name: e.target.value })}
-                placeholder={isRu ? 'Например: Тариф Pro' : 'e.g. Billing Portal Setup'}
+                placeholder={tr(lang, {
+                  en: 'e.g. Billing Portal Setup',
+                  ru: 'Например: Тариф Pro',
+                  uz: 'Masalan: Sayt yaratish paketi',
+                })}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
               />
             </div>
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">
-                {isRu ? 'Цена' : 'Price'}
+                {tr(lang, { en: 'Price', ru: 'Цена', uz: 'Narxi' })}
               </label>
               <input
                 required
                 maxLength={80}
                 value={editing.price ?? ''}
                 onChange={(e) => setEditing({ ...editing, price: e.target.value })}
-                placeholder={isRu ? '9 900 ₽ / $490' : '$490 / $99/mo'}
+                placeholder={tr(lang, {
+                  en: '$490 / $99/mo',
+                  ru: '9 900 ₽ / $490',
+                  uz: '$490 / 5 000 000 so‘m',
+                })}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold"
               />
             </div>
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">
-                {isRu ? 'Наличие' : 'Availability'}
+                {tr(lang, { en: 'Availability', ru: 'Наличие', uz: 'Mavjudligi' })}
               </label>
               <select
                 value={editing.availability ?? 'in_stock'}
@@ -233,21 +294,21 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">
-                {isRu ? 'Категория' : 'Category'}
+                {tr(lang, { en: 'Category', ru: 'Категория', uz: 'Toifa' })}
               </label>
               <input
                 required
                 maxLength={80}
                 value={editing.category ?? ''}
                 onChange={(e) => setEditing({ ...editing, category: e.target.value })}
-                placeholder={isRu ? 'Услуги' : 'Services'}
+                placeholder={tr(lang, { en: 'Services', ru: 'Услуги', uz: 'Xizmatlar' })}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
               />
             </div>
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">
-                {isRu ? 'Код (SKU)' : 'SKU / Code'}
+                {tr(lang, { en: 'SKU / Code', ru: 'Код (SKU)', uz: 'Kod (SKU)' })}
               </label>
               <input
                 required
@@ -261,9 +322,11 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
 
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700">
-              {isRu
-                ? 'Информация, характеристики, сроки и что включено'
-                : 'Product info, specs, delivery time & FAQ notes'}
+              {tr(lang, {
+                en: 'Product info, specs, delivery time & FAQ notes',
+                ru: 'Информация, характеристики, сроки и что включено',
+                uz: 'Mahsulot ma’lumotlari, muddati va shartlari',
+              })}
             </label>
             <textarea
               required
@@ -271,11 +334,11 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
               rows={3}
               value={editing.description ?? ''}
               onChange={(e) => setEditing({ ...editing, description: e.target.value })}
-              placeholder={
-                isRu
-                  ? 'Опишите комплектацию, сроки доставки/выполнения, гарантию и ответы на частые вопросы клиентов...'
-                  : 'Describe what is included, turnaround/shipping time, specs, warranty, or key details for customer replies...'
-              }
+              placeholder={tr(lang, {
+                en: 'Describe what is included, turnaround/shipping time, specs, warranty, or key details for customer replies...',
+                ru: 'Опишите комплектацию, сроки доставки/выполнения, гарантию и ответы на частые вопросы клиентов...',
+                uz: 'Ichiga nimalar kirishi, bajarish/yetkazish muddati, kafolat va mijozlar tez-tez so‘raydigan tafsilotlarni yozing...',
+              })}
               className="w-full rounded-lg border border-slate-200 p-3 text-sm"
             />
           </div>
@@ -287,18 +350,13 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
               className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
             >
               {saving
-                ? isRu
-                  ? 'Сохранение...'
-                  : 'Saving...'
-                : isRu
-                  ? 'Сохранить продукт'
-                  : 'Save Product'}
+                ? tr(lang, { en: 'Saving...', ru: 'Сохранение...', uz: 'Saqlanmoqda...' })
+                : tr(lang, { en: 'Save Product', ru: 'Сохранить продукт', uz: 'Mahsulotni saqlash' })}
             </button>
           </div>
         </form>
       )}
 
-      {/* Search bar */}
       {products.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="relative w-full max-w-sm">
@@ -310,37 +368,71 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={
-                isRu ? 'Поиск по товарам, ценам или описанию...' : 'Search products, prices, or info...'
-              }
+              placeholder={tr(lang, {
+                en: 'Search products, prices, or info...',
+                ru: 'Поиск по товарам, ценам или описанию...',
+                uz: 'Mahsulot, narx yoki tavsifdan qidirish...',
+              })}
               className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
             />
           </div>
           <span className="text-xs text-slate-500 tabular-nums">
-            {isRu
-              ? `Показано: ${filteredProducts.length} из ${products.length}`
-              : `Showing ${filteredProducts.length} of ${products.length}`}
+            {tr(lang, {
+              en: `Showing ${filteredProducts.length} of ${products.length}`,
+              ru: `Показано: ${filteredProducts.length} из ${products.length}`,
+              uz: `Ko‘rsatilmoqda: ${filteredProducts.length} / ${products.length}`,
+            })}
           </span>
         </div>
       )}
 
-      {/* Product cards */}
       {filteredProducts.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-200 bg-white p-10 text-center">
           <p className="text-sm font-semibold text-slate-900">
             {products.length === 0
-              ? isRu
-                ? 'У вас пока нет добавленных продуктов'
-                : 'No products added yet'
-              : isRu
-                ? 'Ничего не найдено по вашему запросу'
-                : 'No products match your search'}
+              ? tr(lang, {
+                  en: 'No products added yet',
+                  ru: 'У вас пока нет добавленных продуктов',
+                  uz: 'Hali mahsulotlar qo‘shilmagan',
+                })
+              : tr(lang, {
+                  en: 'No products match your search',
+                  ru: 'Ничего не найдено по вашему запросу',
+                  uz: 'Qidiruvingiz bo‘yicha hech narsa topilmadi',
+                })}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            {isRu
-              ? 'Добавьте товары или услуги, чтобы ассистент мог сам отвечать клиентам о ценах и наличии.'
-              : 'Add your products or services so the assistant can answer pricing and spec questions automatically.'}
+            {tr(lang, {
+              en: 'Add your products or services so the assistant can answer pricing and spec questions automatically.',
+              ru: 'Добавьте товары или услуги, чтобы ассистент мог сам отвечать клиентам о ценах и наличии.',
+              uz: 'Yordamchi narxlar va mavjudlik haqida javob berishi uchun mahsulot yoki xizmatlaringizni qo‘shing.',
+            })}
           </p>
+          {products.length === 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setEditing({
+                  product_id: 'PROD-1',
+                  name: '',
+                  price: '',
+                  availability: 'in_stock',
+                  category: tr(lang, { en: 'Services', ru: 'Услуги', uz: 'Xizmatlar' }),
+                  description: '',
+                })
+              }
+              className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {tr(lang, {
+                  en: 'Add First Product',
+                  ru: 'Добавить первый продукт',
+                  uz: 'Birinchi mahsulotni qo‘shish',
+                })}
+              </span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -364,11 +456,15 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                       onClick={() => setEditing(item)}
                       className="font-medium text-slate-600 hover:text-slate-900"
                     >
-                      {isRu ? 'Изменить' : 'Edit'}
+                      {tr(lang, { en: 'Edit', ru: 'Изменить', uz: 'Tahrirlash' })}
                     </button>
                     <button
                       type="button"
-                      aria-label={isRu ? `Удалить ${item.name}` : `Delete ${item.name}`}
+                      aria-label={tr(lang, {
+                        en: `Delete ${item.name}`,
+                        ru: `Удалить ${item.name}`,
+                        uz: `${item.name}ni o‘chirish`,
+                      })}
                       onClick={() => void handleDeleteProduct(item.product_id)}
                       className="text-slate-400 hover:text-red-600"
                     >

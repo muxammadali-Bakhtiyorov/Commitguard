@@ -15,217 +15,33 @@ import {
 } from 'firebase/firestore';
 import type {
   AppLang,
+  BusinessProfile,
   ChannelId,
   PmTask,
   PolicyDocument,
   ProductAvailability,
   ProductItem,
+  ProjectStatus,
 } from '../shared/types.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { tr } from './i18n.tsx';
 
 function daysFromNowIso(days: number): string {
   const d = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
   return d.toISOString().slice(0, 10);
 }
 
-export function getStarterRules(ownerName: string, lang: AppLang = 'en'): PolicyDocument[] {
-  const isRu = lang === 'ru';
-  const cleanOwner = ownerName.trim().slice(0, 120) || (isRu ? 'Владелец' : 'Owner');
-  const today = new Date().toISOString().slice(0, 10);
-
-  if (!isRu) {
-    return [
-      {
-        policy_id: 'RUSH-FEE',
-        title: 'Standard Rates & Rush Surcharge',
-        section_title: 'Rates & Rush Turnaround',
-        version: 'v1',
-        owner: cleanOwner,
-        effective_date: today,
-        category: 'rate_card',
-        content:
-          'Standard rate is $165/hr. Moving delivery earlier than scheduled (under 48 hours or weekend work) requires a +35% rush fee and manager approval. Never waive rush fees without approval.',
-      },
-      {
-        policy_id: 'REFUNDS',
-        title: 'Refund Window Rules',
-        section_title: 'Completed Milestones',
-        version: 'v1',
-        owner: cleanOwner,
-        effective_date: today,
-        category: 'refund',
-        content:
-          'Payments for completed and accepted milestones are non-refundable after 7 days. Retroactive refunds older than 14 days are prohibited.',
-      },
-      {
-        policy_id: 'UPTIME-SLA',
-        title: 'Uptime & Support SLA Limits',
-        section_title: 'Maximum Guarantee',
-        version: 'v1',
-        owner: cleanOwner,
-        effective_date: today,
-        category: 'sla',
-        content:
-          'Maximum uptime guarantee is 99.9% monthly (excluding scheduled maintenance). Never promise 100% uptime. P1 support response target is within 4 business hours.',
-      },
-      {
-        policy_id: 'SCOPE',
-        title: 'Scope & Revision Rounds',
-        section_title: 'Revisions',
-        version: 'v1',
-        owner: cleanOwner,
-        effective_date: today,
-        category: 'scope',
-        content:
-          'Each milestone includes 2 revision rounds within 5 business days. New out-of-scope features require a separate change order billed at $165/hr.',
-      },
-    ];
-  }
-
-  return [
-    {
-      policy_id: 'RUSH-FEE',
-      title: 'Стандартные ставки и срочность',
-      section_title: 'Ставки и доплата за срочность',
-      version: 'v1',
-      owner: cleanOwner,
-      effective_date: today,
-      category: 'rate_card',
-      content:
-        'Стандартная ставка — $165/ч. Перенос сдачи раньше графика (менее 48 часов или работа в выходные) требует доплаты +35% за срочность и согласования руководителя. Никогда не отменяйте доплату за срочность без одобрения.',
-    },
-    {
-      policy_id: 'REFUNDS',
-      title: 'Правила возврата средств',
-      section_title: 'Выполненные работы',
-      version: 'v1',
-      owner: cleanOwner,
-      effective_date: today,
-      category: 'refund',
-      content:
-        'Оплата за выполненные и принятые этапы не возвращается после 7 дней. Возврат задним числом позже 14 дней запрещен.',
-    },
-    {
-      policy_id: 'UPTIME-SLA',
-      title: 'Лимиты аптайма и поддержки',
-      section_title: 'Максимальная гарантия',
-      version: 'v1',
-      owner: cleanOwner,
-      effective_date: today,
-      category: 'sla',
-      content:
-        'Максимальная гарантия доступности (uptime) — 99.9% в месяц (без учета планового обслуживания). Никогда не обещайте 100% uptime. Время реакции поддержки P1 — до 4 рабочих часов.',
-    },
-    {
-      policy_id: 'SCOPE',
-      title: 'Объем работ и доработки',
-      section_title: 'Правки',
-      version: 'v1',
-      owner: cleanOwner,
-      effective_date: today,
-      category: 'scope',
-      content:
-        'В каждый этап включены 2 раунда правок в течение 5 рабочих дней. Новые функции вне договора оформляются отдельной задачей по ставке $165/ч.',
-    },
-  ];
-}
-
-export function getStarterSchedules(lang: AppLang = 'en'): PmTask[] {
-  const isRu = lang === 'ru';
-  const now = new Date().toISOString();
-  return [
-    {
-      task_id: 'PROJ-42',
-      provider: 'Jira',
-      title: isRu ? 'Биллинг-портал клиента v2' : 'Client Billing Portal v2',
-      assignee: isRu ? 'Команда разработки' : 'Delivery Team',
-      status: 'In Progress',
-      approved_due_date: daysFromNowIso(4),
-      last_synced_at: now,
-      stale: false,
-    },
-    {
-      task_id: 'ASANA-819',
-      provider: 'Asana',
-      title: isRu ? 'Аудит входа и безопасности' : 'Security & SSO Login Audit',
-      assignee: isRu ? 'Команда безопасности' : 'Security Team',
-      status: 'Scheduled',
-      approved_due_date: daysFromNowIso(7),
-      last_synced_at: now,
-      stale: false,
-    },
-  ];
-}
-
-export function getStarterProducts(lang: AppLang = 'en'): ProductItem[] {
-  const now = new Date().toISOString();
-  if (lang === 'ru') {
-    return [
-      {
-        product_id: 'PROD-PORTAL',
-        name: 'Пакет настройки биллинг-портала',
-        price: '$2,400 под ключ',
-        availability: 'in_stock',
-        category: 'Услуги',
-        description:
-          'Полная настройка оплаты, счетов и личного кабинета за 5 рабочих дней. Включает 2 раунда правок и интеграцию Stripe/эквайринга.',
-        updated_at: now,
-      },
-      {
-        product_id: 'PROD-AUDIT',
-        name: 'Аудит безопасности и SSO-входа',
-        price: '$950 разово',
-        availability: 'in_stock',
-        category: 'Аудит',
-        description:
-          'Проверка OAuth/SSO, прав доступа и утечек в течение 3 рабочих дней с отчетом по исправлению уязвимостей.',
-        updated_at: now,
-      },
-      {
-        product_id: 'PROD-SUPPORT',
-        name: 'Приоритетная поддержка Pro',
-        price: '$600 / мес',
-        availability: 'pre_order',
-        category: 'Подписка',
-        description:
-          'Ежемесячное сопровождение, реакция на критические сбои P1 до 4 рабочих часов и гарантия доступности 99.9%.',
-        updated_at: now,
-      },
-    ];
-  }
-
-  return [
-    {
-      product_id: 'PROD-PORTAL',
-      name: 'Client Billing Portal Setup',
-      price: '$2,400 flat',
-      availability: 'in_stock',
-      category: 'Services',
-      description:
-        'Full billing portal, invoicing, and client dashboard setup delivered in 5 business days. Includes 2 revision rounds and payment gateway integration.',
-      updated_at: now,
-    },
-    {
-      product_id: 'PROD-AUDIT',
-      name: 'Security & SSO Login Audit',
-      price: '$950 one-time',
-      availability: 'in_stock',
-      category: 'Audit',
-      description:
-        'Comprehensive OAuth/SSO, permissions, and data security review completed within 3 business days with a prioritized fix report.',
-      updated_at: now,
-    },
-    {
-      product_id: 'PROD-SUPPORT',
-      name: 'Priority Support Retainer',
-      price: '$600 / month',
-      availability: 'pre_order',
-      category: 'Subscription',
-      description:
-        'Monthly maintenance plan with 4-business-hour P1 response SLA and up to 99.9% uptime target.',
-      updated_at: now,
-    },
-  ];
+export function emptyBusinessProfile(): BusinessProfile {
+  return {
+    companyName: '',
+    tagline: '',
+    aboutText: '',
+    servicesOverview: '',
+    workingHours: '',
+    contactInfo: '',
+    toneNotes: '',
+    updatedAt: '',
+  };
 }
 
 export function sanitizeDocId(raw: string, fallbackPrefix = 'RULE'): string {
@@ -252,16 +68,13 @@ function normalizeCategory(value?: string): 'rate_card' | 'refund' | 'sla' | 'sc
   return 'scope';
 }
 
-function normalizeStatus(value?: string): 'In Progress' | 'Scheduled' | 'Blocked' | 'Review' {
-  if (
-    value === 'In Progress' ||
-    value === 'Scheduled' ||
-    value === 'Blocked' ||
-    value === 'Review'
-  ) {
+export function normalizeProjectStatus(value?: string): ProjectStatus {
+  if (value === 'Pending' || value === 'Working' || value === 'Done') {
     return value;
   }
-  return 'Scheduled';
+  if (value === 'Scheduled') return 'Pending';
+  if (value === 'In Progress' || value === 'Blocked' || value === 'Review') return 'Working';
+  return 'Pending';
 }
 
 function normalizeAvailability(value?: string): ProductAvailability {
@@ -293,28 +106,60 @@ function isPermissionDenied(error: unknown): boolean {
   return msg.includes('permission-denied') || msg.includes('missing or insufficient permissions');
 }
 
-function readLocalProducts(uid: string, lang: AppLang): ProductItem[] {
-  if (typeof window === 'undefined') return getStarterProducts(lang);
+function readLocalJson<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined') return fallback;
   try {
-    const raw = window.localStorage.getItem(`commitguard_products_${uid}`);
-    if (raw) {
-      const parsed = JSON.parse(raw) as ProductItem[];
-      if (Array.isArray(parsed)) return parsed;
-    }
-    const starter = getStarterProducts(lang);
-    window.localStorage.setItem(`commitguard_products_${uid}`, JSON.stringify(starter));
-    return starter;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
   } catch {
-    return getStarterProducts(lang);
+    return fallback;
   }
 }
 
-function writeLocalProducts(uid: string, products: ProductItem[]): void {
+function writeLocalJson<T>(key: string, value: T): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(`commitguard_products_${uid}`, JSON.stringify(products));
+    window.localStorage.setItem(key, JSON.stringify(value));
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+export function getGmailLinkedPreference(uid: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(`commitguard_gmail_linked_${uid}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setGmailLinkedPreference(uid: string, linked: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (linked) {
+      window.localStorage.setItem(`commitguard_gmail_linked_${uid}`, '1');
+      window.localStorage.setItem('commitguard_gmail_linked_last', '1');
+    } else {
+      window.localStorage.removeItem(`commitguard_gmail_linked_${uid}`);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function markUserGmailConnected(uid: string): Promise<void> {
+  setGmailLinkedPreference(uid, true);
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      gmailConnected: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (!isPermissionDenied(error)) {
+      console.warn('Could not persist gmailConnected flag to Firestore:', error);
+    }
   }
 }
 
@@ -325,11 +170,16 @@ export async function ensureUserWorkspace(
   policies: PolicyDocument[];
   tasks: PmTask[];
   products: ProductItem[];
+  businessProfile: BusinessProfile;
+  gmailLinked: boolean;
 }> {
-  const isRu = lang === 'ru';
   const uid = user.uid;
   const userPath = `users/${uid}`;
-  const fallbackOwner = isRu ? 'Владелец аккаунта' : 'Account Owner';
+  const fallbackOwner = tr(lang, {
+    en: 'Account Owner',
+    ru: 'Владелец аккаунта',
+    uz: 'Hisob egasi',
+  });
   const displayName = clampString(
     user.displayName || user.email?.split('@')[0] || fallbackOwner,
     120,
@@ -337,12 +187,13 @@ export async function ensureUserWorkspace(
   );
   const email = clampString(user.email || 'user@example.com', 200, 'user@example.com');
 
-  let userExists = false;
+  let gmailLinkedFromDb = false;
+
   try {
     const snap = await getDoc(doc(db, 'users', uid));
-    userExists = snap.exists();
-    if (userExists) {
+    if (snap.exists()) {
       const data = snap.data();
+      gmailLinkedFromDb = Boolean(data?.gmailConnected);
       if (!data || data.displayName !== displayName || data.email !== email) {
         await updateDoc(doc(db, 'users', uid), {
           displayName,
@@ -363,48 +214,12 @@ export async function ensureUserWorkspace(
     handleFirestoreError(error, OperationType.WRITE, userPath);
   }
 
-  // Seed starter rules and dates exactly once when user profile is newly created
-  if (!userExists) {
-    const starterRules = getStarterRules(displayName, lang);
-    for (const rule of starterRules) {
-      const ruleId = sanitizeDocId(rule.policy_id, 'RULE');
-      const rulePath = `users/${uid}/rules/${ruleId}`;
-      try {
-        await setDoc(doc(db, 'users', uid, 'rules', ruleId), {
-          ruleId,
-          ownerId: uid,
-          title: clampString(rule.title, 140, 'Rule'),
-          content: clampString(rule.content, 2000, 'Rule details'),
-          category: normalizeCategory(rule.category),
-          ownerName: displayName,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, rulePath);
-      }
-    }
-
-    const starterSchedules = getStarterSchedules(lang);
-    for (const task of starterSchedules) {
-      const scheduleId = sanitizeDocId(task.task_id, 'PROJ');
-      const schedulePath = `users/${uid}/schedules/${scheduleId}`;
-      try {
-        await setDoc(doc(db, 'users', uid, 'schedules', scheduleId), {
-          scheduleId,
-          ownerId: uid,
-          title: clampString(task.title, 160, 'Project'),
-          status: normalizeStatus(task.status),
-          approvedDueDate: toIsoDateOrFallback(task.approved_due_date),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.CREATE, schedulePath);
-      }
-    }
+  const gmailLinked = gmailLinkedFromDb || getGmailLinkedPreference(uid);
+  if (gmailLinked) {
+    setGmailLinkedPreference(uid, true);
   }
 
+  // Standard clean-slate workspace: NEVER auto-seed dummy rules, products, or projects on login.
   const [rulesSnap, schedulesSnap] = await Promise.all([
     (async () => {
       const rulesPath = `users/${uid}/rules`;
@@ -420,7 +235,7 @@ export async function ensureUserWorkspace(
       const schedulesPath = `users/${uid}/schedules`;
       try {
         return await getDocs(
-          query(collection(db, 'users', uid, 'schedules'), where('ownerId', '==', uid), limit(50))
+          query(collection(db, 'users', uid, 'schedules'), where('ownerId', '==', uid), limit(100))
         );
       } catch (error) {
         handleFirestoreError(error, OperationType.LIST, schedulesPath);
@@ -433,53 +248,57 @@ export async function ensureUserWorkspace(
     const productsSnap = await getDocs(
       query(collection(db, 'users', uid, 'products'), where('ownerId', '==', uid), limit(100))
     );
-    const seedFlagKey = `commitguard_products_seeded_${uid}`;
-    const alreadySeeded =
-      typeof window !== 'undefined' && window.localStorage.getItem(seedFlagKey) === '1';
-
-    if (productsSnap.empty && !alreadySeeded) {
-      const starterProducts = getStarterProducts(lang);
-      for (const item of starterProducts) {
-        const productId = sanitizeDocId(item.product_id, 'PROD');
-        await setDoc(doc(db, 'users', uid, 'products', productId), {
-          productId,
-          ownerId: uid,
-          name: clampString(item.name, 140, 'Product'),
-          price: clampString(item.price, 80, '$0'),
-          availability: normalizeAvailability(item.availability),
-          category: clampString(item.category, 80, 'General'),
-          description: clampString(item.description, 2000, 'Product details'),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      if (typeof window !== 'undefined') {
-        window.localStorage.setItem(seedFlagKey, '1');
-      }
-      products = starterProducts;
+    products = productsSnap.docs.map((d) => {
+      const data = d.data();
+      return {
+        product_id: String(data.productId || d.id),
+        name: String(data.name || ''),
+        price: String(data.price || ''),
+        availability: normalizeAvailability(data.availability),
+        category: String(
+          data.category || tr(lang, { en: 'General', ru: 'Общее', uz: 'Umumiy' })
+        ),
+        description: String(data.description || ''),
+        updated_at: formatTimestamp(data.updatedAt),
+      };
+    });
+  } catch (error) {
+    if (isPermissionDenied(error)) {
+      products = readLocalJson<ProductItem[]>(`commitguard_products_${uid}`, []);
     } else {
-      if (typeof window !== 'undefined') {
-        window.localStorage.setItem(seedFlagKey, '1');
-      }
-      products = productsSnap.docs.map((d) => {
-        const data = d.data();
-        return {
-          product_id: String(data.productId || d.id),
-          name: String(data.name || ''),
-          price: String(data.price || ''),
-          availability: normalizeAvailability(data.availability),
-          category: String(data.category || (isRu ? 'Общее' : 'General')),
-          description: String(data.description || ''),
-          updated_at: formatTimestamp(data.updatedAt),
-        };
-      });
+      handleFirestoreError(error, OperationType.LIST, `users/${uid}/products`);
+    }
+  }
+
+  let businessProfile = emptyBusinessProfile();
+  try {
+    const bizSnap = await getDoc(doc(db, 'users', uid, 'business', 'main'));
+    if (bizSnap.exists()) {
+      const data = bizSnap.data();
+      businessProfile = {
+        companyName: String(data.companyName || ''),
+        tagline: String(data.tagline || ''),
+        aboutText: String(data.aboutText || ''),
+        servicesOverview: String(data.servicesOverview || ''),
+        workingHours: String(data.workingHours || ''),
+        contactInfo: String(data.contactInfo || ''),
+        toneNotes: String(data.toneNotes || ''),
+        updatedAt: formatTimestamp(data.updatedAt),
+      };
+    } else {
+      businessProfile = readLocalJson<BusinessProfile>(
+        `commitguard_business_${uid}`,
+        emptyBusinessProfile()
+      );
     }
   } catch (error) {
     if (isPermissionDenied(error)) {
-      // Fallback safely if the user's live Firebase Console hasn't added the /products rule yet
-      products = readLocalProducts(uid, lang);
+      businessProfile = readLocalJson<BusinessProfile>(
+        `commitguard_business_${uid}`,
+        emptyBusinessProfile()
+      );
     } else {
-      handleFirestoreError(error, OperationType.LIST, `users/${uid}/products`);
+      handleFirestoreError(error, OperationType.GET, `users/${uid}/business/main`);
     }
   }
 
@@ -488,7 +307,11 @@ export async function ensureUserWorkspace(
     return {
       policy_id: String(data.ruleId || d.id),
       title: String(data.title || ''),
-      section_title: isRu ? 'Условия правила' : 'Policy Terms',
+      section_title: tr(lang, {
+        en: 'Policy Terms',
+        ru: 'Условия правила',
+        uz: 'Qoida shartlari',
+      }),
       version: 'v1',
       owner: String(data.ownerName || displayName),
       effective_date: formatTimestamp(data.updatedAt).slice(0, 10),
@@ -497,21 +320,89 @@ export async function ensureUserWorkspace(
     };
   });
 
-  const tasks: PmTask[] = schedulesSnap.docs.map((d) => {
+  const dbTasks: PmTask[] = schedulesSnap.docs.map((d) => {
     const data = d.data();
     return {
       task_id: String(data.scheduleId || d.id),
-      provider: String(data.scheduleId || '').startsWith('ASANA') ? 'Asana' : 'Jira',
+      provider: 'Workspace',
       title: String(data.title || ''),
+      clientName: data.clientName ? String(data.clientName) : '',
+      notes: data.notes ? String(data.notes) : '',
       assignee: displayName,
-      status: normalizeStatus(data.status),
+      status: normalizeProjectStatus(data.status),
       approved_due_date: String(data.approvedDueDate || daysFromNowIso(7)),
       last_synced_at: formatTimestamp(data.updatedAt),
       stale: false,
     };
   });
 
-  return { policies, tasks, products };
+  // Merge any locally stored projects if live Firestore rules blocked newer fields/statuses
+  const localTasks = readLocalJson<PmTask[]>(`commitguard_projects_${uid}`, []);
+  const taskMap = new Map<string, PmTask>();
+  for (const t of dbTasks) taskMap.set(t.task_id, t);
+  for (const lt of localTasks) taskMap.set(lt.task_id, lt);
+  const tasks = Array.from(taskMap.values());
+
+  return { policies, tasks, products, businessProfile, gmailLinked };
+}
+
+export async function saveBusinessProfile(
+  uid: string,
+  input: Partial<BusinessProfile>
+): Promise<BusinessProfile> {
+  const profileId = 'main';
+  const ref = doc(db, 'users', uid, 'business', profileId);
+  const path = `users/${uid}/business/${profileId}`;
+
+  const cleanProfile: BusinessProfile = {
+    companyName: clampString(input.companyName || '', 140, ''),
+    tagline: clampString(input.tagline || '', 240, ''),
+    aboutText: clampString(input.aboutText || '', 4000, ''),
+    servicesOverview: clampString(input.servicesOverview || '', 2000, ''),
+    workingHours: clampString(input.workingHours || '', 240, ''),
+    contactInfo: clampString(input.contactInfo || '', 400, ''),
+    toneNotes: clampString(input.toneNotes || '', 1000, ''),
+    updatedAt: new Date().toISOString(),
+  };
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        companyName: cleanProfile.companyName,
+        tagline: cleanProfile.tagline,
+        aboutText: cleanProfile.aboutText,
+        servicesOverview: cleanProfile.servicesOverview,
+        workingHours: cleanProfile.workingHours,
+        contactInfo: cleanProfile.contactInfo,
+        toneNotes: cleanProfile.toneNotes,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        profileId,
+        ownerId: uid,
+        companyName: cleanProfile.companyName,
+        tagline: cleanProfile.tagline,
+        aboutText: cleanProfile.aboutText,
+        servicesOverview: cleanProfile.servicesOverview,
+        workingHours: cleanProfile.workingHours,
+        contactInfo: cleanProfile.contactInfo,
+        toneNotes: cleanProfile.toneNotes,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    writeLocalJson(`commitguard_business_${uid}`, cleanProfile);
+  } catch (error) {
+    if (isPermissionDenied(error)) {
+      writeLocalJson(`commitguard_business_${uid}`, cleanProfile);
+      return cleanProfile;
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+
+  return cleanProfile;
 }
 
 export async function saveUserRule(
@@ -520,7 +411,6 @@ export async function saveUserRule(
   input: Partial<PolicyDocument>,
   lang: AppLang = 'en'
 ): Promise<PolicyDocument> {
-  const isRu = lang === 'ru';
   const ruleId = sanitizeDocId(input.policy_id || `RULE-${Date.now()}`, 'RULE');
   const ruleRef = doc(db, 'users', uid, 'rules', ruleId);
   const path = `users/${uid}/rules/${ruleId}`;
@@ -528,15 +418,15 @@ export async function saveUserRule(
   const title = clampString(
     input.title || '',
     140,
-    isRu ? 'Правило без названия' : 'Untitled Rule'
+    tr(lang, { en: 'Untitled Rule', ru: 'Правило без названия', uz: 'Nomsiz qoida' })
   );
   const content = clampString(
     input.content || '',
     2000,
-    isRu ? 'Условия правила' : 'Rule terms'
+    tr(lang, { en: 'Rule terms', ru: 'Условия правила', uz: 'Qoida shartlari' })
   );
   const category = normalizeCategory(input.category);
-  const fallbackOwner = isRu ? 'Владелец' : 'Owner';
+  const fallbackOwner = tr(lang, { en: 'Owner', ru: 'Владелец', uz: 'Egasi' });
   const cleanOwner = clampString(input.owner || ownerName || fallbackOwner, 120, fallbackOwner);
 
   try {
@@ -568,7 +458,11 @@ export async function saveUserRule(
   return {
     policy_id: ruleId,
     title,
-    section_title: isRu ? 'Условия правила' : 'Policy Terms',
+    section_title: tr(lang, {
+      en: 'Policy Terms',
+      ru: 'Условия правила',
+      uz: 'Qoida shartlari',
+    }),
     version: 'v1',
     owner: cleanOwner,
     effective_date: new Date().toISOString().slice(0, 10),
@@ -592,7 +486,6 @@ export async function saveUserProduct(
   input: Partial<ProductItem>,
   lang: AppLang = 'en'
 ): Promise<ProductItem> {
-  const isRu = lang === 'ru';
   const productId = sanitizeDocId(input.product_id || `PROD-${Date.now()}`, 'PROD');
   const productRef = doc(db, 'users', uid, 'products', productId);
   const path = `users/${uid}/products/${productId}`;
@@ -600,15 +493,27 @@ export async function saveUserProduct(
   const name = clampString(
     input.name || '',
     140,
-    isRu ? 'Товар без названия' : 'Untitled Product'
+    tr(lang, { en: 'Untitled Product', ru: 'Товар без названия', uz: 'Nomsiz mahsulot' })
   );
-  const price = clampString(input.price || '', 80, isRu ? 'По запросу' : 'Custom quote');
+  const price = clampString(
+    input.price || '',
+    80,
+    tr(lang, { en: 'Custom quote', ru: 'По запросу', uz: 'Kelishilgan narxda' })
+  );
   const availability = normalizeAvailability(input.availability);
-  const category = clampString(input.category || '', 80, isRu ? 'Услуги' : 'Services');
+  const category = clampString(
+    input.category || '',
+    80,
+    tr(lang, { en: 'Services', ru: 'Услуги', uz: 'Xizmatlar' })
+  );
   const description = clampString(
     input.description || '',
     2000,
-    isRu ? 'Описание товара или услуги' : 'Product or service details'
+    tr(lang, {
+      en: 'Product or service details',
+      ru: 'Описание товара или услуги',
+      uz: 'Mahsulot yoki xizmat tafsilotlari',
+    })
   );
 
   const savedItem: ProductItem = {
@@ -647,12 +552,12 @@ export async function saveUserProduct(
     }
   } catch (error) {
     if (isPermissionDenied(error)) {
-      const current = readLocalProducts(uid, lang);
+      const current = readLocalJson<ProductItem[]>(`commitguard_products_${uid}`, []);
       const exists = current.some((p) => p.product_id === productId);
       const next = exists
         ? current.map((p) => (p.product_id === productId ? savedItem : p))
         : [savedItem, ...current];
-      writeLocalProducts(uid, next);
+      writeLocalJson(`commitguard_products_${uid}`, next);
       return savedItem;
     }
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -661,20 +566,16 @@ export async function saveUserProduct(
   return savedItem;
 }
 
-export async function deleteUserProduct(
-  uid: string,
-  productId: string,
-  lang: AppLang = 'en'
-): Promise<void> {
+export async function deleteUserProduct(uid: string, productId: string): Promise<void> {
   const cleanId = sanitizeDocId(productId, 'PROD');
   const path = `users/${uid}/products/${cleanId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'products', cleanId));
   } catch (error) {
     if (isPermissionDenied(error)) {
-      const current = readLocalProducts(uid, lang);
-      writeLocalProducts(
-        uid,
+      const current = readLocalJson<ProductItem[]>(`commitguard_products_${uid}`, []);
+      writeLocalJson(
+        `commitguard_products_${uid}`,
         current.filter((p) => p.product_id !== cleanId)
       );
       return;
@@ -683,30 +584,109 @@ export async function deleteUserProduct(
   }
 }
 
-export async function updateUserScheduleDate(
+export async function saveUserProject(
   uid: string,
-  task: PmTask,
-  nextDate: string
+  ownerName: string,
+  input: Partial<PmTask>,
+  lang: AppLang = 'en'
 ): Promise<PmTask> {
-  const scheduleId = sanitizeDocId(task.task_id, 'PROJ');
-  const approvedDueDate = toIsoDateOrFallback(nextDate);
+  const scheduleId = sanitizeDocId(
+    input.task_id || `PROJ-${Date.now().toString(36).toUpperCase()}`,
+    'PROJ'
+  );
+  const ref = doc(db, 'users', uid, 'schedules', scheduleId);
   const path = `users/${uid}/schedules/${scheduleId}`;
-  try {
-    await updateDoc(doc(db, 'users', uid, 'schedules', scheduleId), {
-      title: clampString(task.title, 160, 'Project'),
-      status: normalizeStatus(task.status),
-      approvedDueDate,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
-  return {
-    ...task,
+
+  const title = clampString(
+    input.title || '',
+    160,
+    tr(lang, { en: 'Untitled Project', ru: 'Проект без названия', uz: 'Nomsiz loyiha' })
+  );
+  const status = normalizeProjectStatus(input.status);
+  const approvedDueDate = toIsoDateOrFallback(input.approved_due_date || daysFromNowIso(7));
+  const clientName = clampString(input.clientName || '', 160, '');
+  const notes = clampString(input.notes || '', 2000, '');
+
+  const savedTask: PmTask = {
+    task_id: scheduleId,
+    provider: 'Workspace',
+    title,
+    clientName,
+    notes,
+    assignee: ownerName,
+    status,
     approved_due_date: approvedDueDate,
     last_synced_at: new Date().toISOString(),
     stale: false,
   };
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        title,
+        status,
+        approvedDueDate,
+        clientName,
+        notes,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        scheduleId,
+        ownerId: uid,
+        title,
+        status,
+        approvedDueDate,
+        clientName,
+        notes,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    // Keep local cache synced cleanly if present
+    const local = readLocalJson<PmTask[]>(`commitguard_projects_${uid}`, []);
+    if (local.some((t) => t.task_id === scheduleId)) {
+      writeLocalJson(
+        `commitguard_projects_${uid}`,
+        local.filter((t) => t.task_id !== scheduleId)
+      );
+    }
+  } catch (error) {
+    if (isPermissionDenied(error)) {
+      const current = readLocalJson<PmTask[]>(`commitguard_projects_${uid}`, []);
+      const exists = current.some((t) => t.task_id === scheduleId);
+      const next = exists
+        ? current.map((t) => (t.task_id === scheduleId ? savedTask : t))
+        : [savedTask, ...current];
+      writeLocalJson(`commitguard_projects_${uid}`, next);
+      return savedTask;
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+
+  return savedTask;
+}
+
+export async function deleteUserProject(uid: string, taskId: string): Promise<void> {
+  const scheduleId = sanitizeDocId(taskId, 'PROJ');
+  const path = `users/${uid}/schedules/${scheduleId}`;
+
+  const local = readLocalJson<PmTask[]>(`commitguard_projects_${uid}`, []);
+  if (local.some((t) => t.task_id === scheduleId)) {
+    writeLocalJson(
+      `commitguard_projects_${uid}`,
+      local.filter((t) => t.task_id !== scheduleId)
+    );
+  }
+
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'schedules', scheduleId));
+  } catch (error) {
+    if (!isPermissionDenied(error)) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
+  }
 }
 
 export async function saveUserApprovalRecord(
@@ -719,14 +699,21 @@ export async function saveUserApprovalRecord(
   },
   lang: AppLang = 'en'
 ): Promise<void> {
-  const isRu = lang === 'ru';
   const approvalId = sanitizeDocId(
     `APR-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     'APR'
   );
   const path = `users/${uid}/approvals/${approvalId}`;
-  const defaultSubject = isRu ? 'Ответ клиенту' : 'Client reply';
-  const defaultReply = isRu ? 'Подтвержденный ответ' : 'Approved reply';
+  const defaultSubject = tr(lang, {
+    en: 'Client reply',
+    ru: 'Ответ клиенту',
+    uz: 'Mijozga javob',
+  });
+  const defaultReply = tr(lang, {
+    en: 'Approved reply',
+    ru: 'Подтвержденный ответ',
+    uz: 'Tasdiqlangan javob',
+  });
   try {
     await setDoc(doc(db, 'users', uid, 'approvals', approvalId), {
       approvalId,

@@ -38,7 +38,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'gmailConnected', 'createdAt', 'updatedAt'])
         && data.uid is string
         && data.uid == userId
         && data.uid == request.auth.uid
@@ -49,6 +49,42 @@ service cloud.firestore {
         && data.email is string
         && data.email.size() >= 3
         && data.email.size() <= 200
+        && (!('gmailConnected' in data) || data.gmailConnected is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBusinessProfile(data, userId, profileId) {
+      return data.keys().hasAll(['profileId', 'ownerId', 'companyName', 'aboutText', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'profileId',
+          'ownerId',
+          'companyName',
+          'tagline',
+          'aboutText',
+          'servicesOverview',
+          'workingHours',
+          'contactInfo',
+          'toneNotes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.profileId is string
+        && data.profileId == profileId
+        && isValidSubId(data.profileId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.companyName is string
+        && data.companyName.size() <= 140
+        && (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 240))
+        && data.aboutText is string
+        && data.aboutText.size() <= 4000
+        && (!('servicesOverview' in data) || (data.servicesOverview is string && data.servicesOverview.size() <= 2000))
+        && (!('workingHours' in data) || (data.workingHours is string && data.workingHours.size() <= 240))
+        && (!('contactInfo' in data) || (data.contactInfo is string && data.contactInfo.size() <= 400))
+        && (!('toneNotes' in data) || (data.toneNotes is string && data.toneNotes.size() <= 1000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -79,7 +115,17 @@ service cloud.firestore {
 
     function isValidSchedule(data, userId, scheduleId) {
       return data.keys().hasAll(['scheduleId', 'ownerId', 'title', 'status', 'approvedDueDate', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['scheduleId', 'ownerId', 'title', 'status', 'approvedDueDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'scheduleId',
+          'ownerId',
+          'title',
+          'status',
+          'approvedDueDate',
+          'clientName',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
         && data.scheduleId is string
         && data.scheduleId == scheduleId
         && isValidSubId(data.scheduleId)
@@ -90,10 +136,12 @@ service cloud.firestore {
         && data.title is string
         && data.title.size() >= 1
         && data.title.size() <= 160
-        && data.status in ['In Progress', 'Scheduled', 'Blocked', 'Review']
+        && data.status in ['Pending', 'Working', 'Done', 'In Progress', 'Scheduled', 'Blocked', 'Review']
         && data.approvedDueDate is string
         && data.approvedDueDate.size() == 10
         && data.approvedDueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 160))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -158,11 +206,42 @@ service cloud.firestore {
       allow update: if isValidId(userId)
         && isVerifiedOwner(userId)
         && isValidUserProfile(incoming(), userId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'gmailConnected', 'updatedAt'])
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
       allow delete: if false;
+
+      match /business/{profileId} {
+        allow get: if isValidId(userId) && isValidSubId(profileId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(profileId)
+          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidBusinessProfile(incoming(), userId, profileId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidSubId(profileId)
+          && isVerifiedOwner(userId)
+          && isValidBusinessProfile(incoming(), userId, profileId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'companyName',
+            'tagline',
+            'aboutText',
+            'servicesOverview',
+            'workingHours',
+            'contactInfo',
+            'toneNotes',
+            'updatedAt'
+          ])
+          && incoming().profileId == existing().profileId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(profileId) && isVerifiedOwner(userId);
+      }
 
       match /rules/{ruleId} {
         allow get: if isValidId(userId) && isValidSubId(ruleId) && isVerifiedOwner(userId);
@@ -200,7 +279,7 @@ service cloud.firestore {
           && isValidSubId(scheduleId)
           && isVerifiedOwner(userId)
           && isValidSchedule(incoming(), userId, scheduleId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'approvedDueDate', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'approvedDueDate', 'clientName', 'notes', 'updatedAt'])
           && incoming().scheduleId == existing().scheduleId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt

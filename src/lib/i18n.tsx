@@ -7,11 +7,15 @@ export function getSavedLang(): AppLang {
   if (typeof window === 'undefined') return 'en';
   try {
     const stored = window.localStorage.getItem(LANG_STORAGE_KEY);
-    if (stored === 'ru' || stored === 'en') return stored;
+    if (stored === 'ru' || stored === 'en' || stored === 'uz') return stored;
   } catch {
     // Ignore storage errors
   }
   return 'en';
+}
+
+export function tr<T>(lang: AppLang, copy: { en: T; ru: T; uz: T }): T {
+  return copy[lang] ?? copy.en;
 }
 
 interface I18nContextValue {
@@ -41,10 +45,11 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (typeof document === 'undefined') return;
     document.documentElement.lang = lang;
-    const desc =
-      lang === 'ru'
-        ? 'Надежный помощник для деловой переписки: без воды и опасных обещаний.'
-        : 'Zero-slop, commitment-safe business communication guardrail.';
+    const desc = tr(lang, {
+      en: 'Automation, but with human factor. Business reply assistant and commitment guardrail.',
+      ru: 'Автоматизация с человеческим фактором. Бизнес-ассистент для надежных ответов клиентам.',
+      uz: 'Avtomatlashtirish, lekin inson omili bilan. Mijozlarga ishonchli javob yozish biznes yordamchisi.',
+    });
     const metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) metaDesc.setAttribute('content', desc);
     const ogDesc = document.querySelector('meta[property="og:description"]');
@@ -64,33 +69,28 @@ export const LanguageToggle: React.FC = () => {
   return (
     <div
       role="group"
-      aria-label={lang === 'ru' ? 'Выбор языка' : 'Language selector'}
+      aria-label={tr(lang, {
+        en: 'Language selector',
+        ru: 'Выбор языка',
+        uz: 'Tilni tanlash',
+      })}
       className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 shrink-0"
     >
-      <button
-        type="button"
-        onClick={() => setLang('en')}
-        aria-pressed={lang === 'en'}
-        className={`rounded-md px-2 py-1 text-[11px] font-semibold tracking-wide transition-colors ${
-          lang === 'en'
-            ? 'bg-white text-slate-950 shadow-xs'
-            : 'text-slate-500 hover:text-slate-900'
-        }`}
-      >
-        EN
-      </button>
-      <button
-        type="button"
-        onClick={() => setLang('ru')}
-        aria-pressed={lang === 'ru'}
-        className={`rounded-md px-2 py-1 text-[11px] font-semibold tracking-wide transition-colors ${
-          lang === 'ru'
-            ? 'bg-white text-slate-950 shadow-xs'
-            : 'text-slate-500 hover:text-slate-900'
-        }`}
-      >
-        RU
-      </button>
+      {(['en', 'ru', 'uz'] as const).map((code) => (
+        <button
+          key={code}
+          type="button"
+          onClick={() => setLang(code)}
+          aria-pressed={lang === code}
+          className={`rounded-md px-2 py-1 text-[11px] font-semibold tracking-wide transition-colors uppercase ${
+            lang === code
+              ? 'bg-white text-slate-950 shadow-xs'
+              : 'text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          {code.toUpperCase()}
+        </button>
+      ))}
     </div>
   );
 };

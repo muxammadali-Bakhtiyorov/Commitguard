@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { ArrowRight, Check, Lock, ShieldAlert, Unlock } from 'lucide-react';
-import { useI18n } from '../lib/i18n.tsx';
+import { tr, useI18n } from '../lib/i18n.tsx';
 import type { AppLang } from '../shared/types.ts';
 
 interface LandingPageProps {
@@ -77,6 +77,33 @@ const HERO_CASES_BY_LANG: Record<AppLang, HeroDemoCase[]> = {
       lockedPromise: 'Подтвердить отказ по правилам · INV-884120',
     },
   ],
+  uz: [
+    {
+      id: 'rush',
+      label: 'Juma shoshilinch buyurtma',
+      channel: 'Email',
+      incoming:
+        '"Taqdimot oldinga surildi — bizga To‘lov portalini juma kuni ertalabgacha shoshilinch to‘lovsiz topshiring."',
+      unsafeDraft:
+        'Ajoyib savol! Biz mamnuniyat bilan loyihangizni juma kuni hech qanday qo‘shimcha to‘lovsiz topshiramiz.',
+      ruleCaught: 'Shoshilinchlik qoidasini buzadi · Oddiy muddat seshanba ($165/soat)',
+      safeDraft:
+        'Juma kuni uchun shoshilinch to‘lovni bekor qila olmaymiz. Oddiy topshirish seshanba kuni $165/soat stavkada; juma kuni esa +35% shoshilinch to‘lov tasdiqlangandan so‘ng mumkin.',
+      lockedPromise: 'Seshanba muddatini tasdiqlash · $165/soat',
+    },
+    {
+      id: 'refund',
+      label: '90 kunlik qaytarish',
+      channel: 'Xabar',
+      incoming: '"Moliyaviy direktorimiz 90 kun oldingi INV-884120 hisob-fakturasi uchun to‘liq pul qaytarishni so‘ramoqda."',
+      unsafeDraft:
+        'Albatta! Xavotir olmang, 90 kunlik to‘liq qaytarishni hoziroq rasmiylashtiramiz.',
+      ruleCaught: 'Qaytarish qoidasini buzadi · Tugallangan ish 14 kundan keyin qaytarilmaydi',
+      safeDraft:
+        'INV-884120 bo‘yicha pulni qaytara olmaymiz, chunki yakunlangan bosqichlar 14 kundan keyin qaytarilmaydi. Kelgusi ishlar uchun kredit variantlarini ko‘rib chiqishimiz mumkin.',
+      lockedPromise: 'Qoida bo‘yicha rad javobini tasdiqlash · INV-884120',
+    },
+  ],
 };
 
 const SLOP_COPY: Record<
@@ -99,6 +126,14 @@ const SLOP_COPY: Record<
     beforeStats: '22 слова · Штампы ИИ',
     afterStats: '14 слов · Чисто',
   },
+  uz: {
+    before:
+      'Ajoyib savol! Umid qilamanki, ushbu xat sizni yaxshi kayfiyatda topadi. Oldinga qarab, biz sizning muddatingiz uchun mukammal va uzluksiz yechimni taqdim etishdan mamnunmiz.',
+    after:
+      'Topshirish seshanba kuniga $165/soat stavkada tasdiqlandi. Juma shoshilinch varianti kerak bo‘lsa, xabar bering.',
+    beforeStats: '22 ta so‘z · AI qoliplari',
+    afterStats: '14 ta so‘z · Toza',
+  },
 };
 
 const EASE_OUT_EXPO: [number, number, number, number] = [0.16, 1, 0.3, 1];
@@ -109,7 +144,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   authError = null,
 }) => {
   const { lang } = useI18n();
-  const isRu = lang === 'ru';
 
   const [activeCaseId, setActiveCaseId] = useState<'rush' | 'refund'>('rush');
   const [stage, setStage] = useState<'scanning' | 'caught' | 'fixed'>('caught');
@@ -154,7 +188,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 transition={{ duration: 0.45, ease: EASE_OUT_EXPO }}
                 className="text-xs font-semibold tracking-wide text-blue-700"
               >
-                {isRu ? 'Умный бизнес-ассистент для клиентов' : 'Business Reply Assistant Agent'}
+                {tr(lang, {
+                  en: 'Automation, but with human factor',
+                  ru: 'Автоматизация с человеческим фактором',
+                  uz: 'Avtomatlashtirish, lekin inson omili bilan',
+                })}
               </motion.p>
 
               <motion.h1
@@ -163,9 +201,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 transition={{ duration: 0.6, delay: 0.06, ease: EASE_OUT_EXPO }}
                 className="mt-3 text-balance text-4xl font-bold tracking-tight text-slate-950 sm:text-5xl lg:text-[3.4rem] lg:leading-[1.08]"
               >
-                {isRu
-                  ? 'Отвечайте клиентам по вашим товарам и правилам за секунды.'
-                  : 'Stop sending replies that cost you money.'}
+                {tr(lang, {
+                  en: 'Stop sending replies that cost you money.',
+                  ru: 'Отвечайте клиентам по вашим правилам и без случайных обещаний.',
+                  uz: 'Mijozlarga biznesingiz qoidalari asosida xatosiz javob bering.',
+                })}
               </motion.h1>
 
               <motion.p
@@ -174,9 +214,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 transition={{ duration: 0.6, delay: 0.14, ease: EASE_OUT_EXPO }}
                 className="mt-5 max-w-xl text-base leading-relaxed text-slate-600 sm:text-lg"
               >
-                {isRu
-                  ? 'Добавьте свои продукты, цены, наличие и правила бизнеса. Когда клиент спрашивает о товаре или сроках, ассистент сам готовит точный и безопасный ответ.'
-                  : 'Save your products, pricing, availability, and business rules. Whenever a customer asks about an offer or timeline, the assistant drafts a verified reply in seconds.'}
+                {tr(lang, {
+                  en: 'Add your business profile, products, pricing, and rules. AI scans incoming Gmail threads and drafts accurate, rule-verified replies for your final human sign-off.',
+                  ru: 'Опишите ваш бизнес, продукты, цены и правила. ИИ сканирует входящие письма в Gmail и готовит точные черновики ответов — а финальное слово всегда остается за вами.',
+                  uz: 'Biznesingiz haqida ma’lumot, mahsulotlar, narxlar va qoidalarni kiriting. AI Gmail xatlarini skanerlab aniq qoralama tayyorlaydi — yakuniy tasdiq esa har doim sizda qoladi.',
+                })}
               </motion.p>
 
               <motion.div
@@ -193,12 +235,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 >
                   <span>
                     {signingIn
-                      ? isRu
-                        ? 'Открытие...'
-                        : 'Opening Workspace...'
-                      : isRu
-                        ? 'Начать безопасную переписку'
-                        : 'Start Writing Safe Replies'}
+                      ? tr(lang, {
+                          en: 'Opening Workspace...',
+                          ru: 'Открытие...',
+                          uz: 'Ish maydoni ochilmoqda...',
+                        })
+                      : tr(lang, {
+                          en: 'Start Writing Safe Replies',
+                          ru: 'Начать безопасную переписку',
+                          uz: 'Xavfsiz javoblarni boshlash',
+                        })}
                   </span>
                   <ArrowRight
                     className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
@@ -210,7 +256,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   href="#how-it-works"
                   className="text-sm font-medium text-slate-600 underline-offset-4 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
                 >
-                  {isRu ? 'Посмотреть, как это работает' : 'See how it catches mistakes'}
+                  {tr(lang, {
+                    en: 'See how it catches mistakes',
+                    ru: 'Посмотреть, как это работает',
+                    uz: 'Xatolarni qanday ushlashini ko‘ring',
+                  })}
                 </a>
               </motion.div>
 
@@ -229,13 +279,29 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 transition={{ duration: 0.6, delay: 0.34 }}
                 className="mt-10 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-slate-200 pt-6 text-xs text-slate-500"
               >
-                <span>{isRu ? 'Каталог продуктов и цен' : 'Your product & price catalog'}</span>
-                <span aria-hidden="true">·</span>
                 <span>
-                  {isRu ? 'Автоответы в почте и чатах' : 'Gmail & quick chat replies'}
+                  {tr(lang, {
+                    en: 'Business profile & catalog',
+                    ru: 'Профиль бизнеса и каталог',
+                    uz: 'Biznes profili va katalog',
+                  })}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{isRu ? 'Никаких случайных скидок' : 'Zero unapproved discounts'}</span>
+                <span>
+                  {tr(lang, {
+                    en: 'AI inbox scan as drafts',
+                    ru: 'ИИ-сканер писем в черновики',
+                    uz: 'AI xat skaneri qoralama sifatida',
+                  })}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {tr(lang, {
+                    en: 'Human approval & project tracking',
+                    ru: 'Контроль человеком и проекты',
+                    uz: 'Inson nazorati va loyihalar',
+                  })}
+                </span>
               </motion.div>
             </div>
 
@@ -277,7 +343,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3.5">
                   <div className="text-[11px] font-medium text-slate-400">
-                    {isRu ? 'Запрос клиента' : 'Client asked'}
+                    {tr(lang, {
+                      en: 'Client asked',
+                      ru: 'Запрос клиента',
+                      uz: 'Mijoz so‘rovi',
+                    })}
                   </div>
                   <p className="mt-1 text-xs leading-relaxed text-slate-200 sm:text-sm">
                     {activeCase.incoming}
@@ -309,16 +379,24 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                             <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>
                               {stage === 'scanning'
-                                ? isRu
-                                  ? 'Проверка по вашим правилам...'
-                                  : 'Checking against your rules...'
-                                : isRu
-                                  ? 'Заблокировано до отправки'
-                                  : 'Blocked before sending'}
+                                ? tr(lang, {
+                                    en: 'Checking against your rules...',
+                                    ru: 'Проверка по вашим правилам...',
+                                    uz: 'Qoidalaringiz bo‘yicha tekshirilmoqda...',
+                                  })
+                                : tr(lang, {
+                                    en: 'Blocked before sending',
+                                    ru: 'Заблокировано до отправки',
+                                    uz: 'Yuborishdan oldin to‘xtatildi',
+                                  })}
                             </span>
                           </span>
                           <span className="font-mono text-[11px] text-slate-400">
-                            {isRu ? 'Черновик остановлен' : 'AI draft caught'}
+                            {tr(lang, {
+                              en: 'AI draft caught',
+                              ru: 'Черновик остановлен',
+                              uz: 'Qoralama ushlandi',
+                            })}
                           </span>
                         </div>
 
@@ -352,10 +430,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       >
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-semibold text-emerald-400">
-                            {isRu ? 'Безопасный ответ готов' : 'Rule-safe reply ready'}
+                            {tr(lang, {
+                              en: 'Rule-safe reply ready',
+                              ru: 'Безопасный ответ готов',
+                              uz: 'Qoidaga mos javob tayyor',
+                            })}
                           </span>
                           <span className="font-mono text-[11px] text-slate-400">
-                            {isRu ? 'Без воды · По правилам' : 'No filler · Rule verified'}
+                            {tr(lang, {
+                              en: 'No filler · Rule verified',
+                              ru: 'Без воды · По правилам',
+                              uz: 'Qisqa · Qoida tasdiqlangan',
+                            })}
                           </span>
                         </div>
 
@@ -405,12 +491,24 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     {promiseLocked ? (
                       <>
                         <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{isRu ? 'Отметьте галочку' : 'Click box to unlock'}</span>
+                        <span>
+                          {tr(lang, {
+                            en: 'Click box to unlock',
+                            ru: 'Отметьте галочку',
+                            uz: 'Ochish uchun belgilang',
+                          })}
+                        </span>
                       </>
                     ) : (
                       <>
                         <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{isRu ? 'Попробовать' : 'Try it live'}</span>
+                        <span>
+                          {tr(lang, {
+                            en: 'Try it live',
+                            ru: 'Попробовать',
+                            uz: 'Jonli sinab ko‘rish',
+                          })}
+                        </span>
                       </>
                     )}
                   </button>
@@ -431,14 +529,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           className="mb-12 max-w-2xl"
         >
           <h2 className="text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl text-balance">
-            {isRu
-              ? 'Чтобы один поспешный ответ не нарушил условия договора.'
-              : 'Built so one hurried reply never breaks a contract.'}
+            {tr(lang, {
+              en: 'Built so one hurried reply never breaks a contract.',
+              ru: 'Чтобы один поспешный ответ не нарушил условия договора.',
+              uz: 'Shoshilinch bitta javob shartnoma shartlarini buzmasligi uchun yaratilgan.',
+            })}
           </h2>
           <p className="mt-3 text-base text-slate-600">
-            {isRu
-              ? 'Обычные чат-боты соглашаются на всё ради вежливости. CommitGuard держит ваши реальные условия.'
-              : 'Generic chatbots say yes to make clients happy. CommitGuard holds your actual terms.'}
+            {tr(lang, {
+              en: 'Generic chatbots say yes to make clients happy. CommitGuard holds your actual terms—automation, but with human factor.',
+              ru: 'Обычные чат-боты соглашаются на всё ради вежливости. CommitGuard держит ваши реальные условия: автоматизация с человеческим фактором.',
+              uz: 'Oddiy botlar mijozni xursand qilish uchun hamma narsaga rozi bo‘ladi. CommitGuard sizning haqiqiy shartlaringizni himoya qiladi.',
+            })}
           </p>
         </motion.div>
 
@@ -452,41 +554,63 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           >
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="text-xl font-bold text-slate-950">
-                {isRu ? '01. Ловит случайные обещания' : '01. Catches accidental promises'}
+                {tr(lang, {
+                  en: '01. Catches accidental promises',
+                  ru: '01. Ловит случайные обещания',
+                  uz: '01. Tasodifiy va’dalarni ushlaydi',
+                })}
               </h3>
               <span className="font-mono text-xs text-slate-500 tabular-nums">
-                {isRu ? 'До 97% обнаружения нарушений' : 'Up to 97% contradiction catch rate'}
+                {tr(lang, {
+                  en: 'Grounded in your business data',
+                  ru: 'На основе ваших данных',
+                  uz: 'Biznesingiz ma’lumotlariga asoslangan',
+                })}
               </span>
             </div>
             <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
-              {isRu
-                ? 'Каждая дата, ставка, срок возврата и гарантия проверяются по вашим правилам. Несогласованные условия блокируют отправку до вашего подтверждения.'
-                : 'Every date, hourly rate, refund term, and uptime number is checked against your saved rules. Anything unapproved locks sending until you confirm it.'}
+              {tr(lang, {
+                en: 'Every date, hourly rate, refund term, and company detail is checked against your saved profile and rules. Anything unapproved locks sending until you confirm it.',
+                ru: 'Каждая дата, ставка, срок возврата и факт о компании проверяются по вашему профилю и правилам. Несогласованные условия блокируют отправку до вашего подтверждения.',
+                uz: 'Har bir sana, narx, qaytarish sharti va kompaniya ma’lumoti sizning profilingiz hamda qoidalaringiz bilan tekshiriladi. Tasdiqlanmagan va’dalar ruxsat berilmaguncha qulflanadi.',
+              })}
             </p>
 
             <div className="mt-6 grid grid-cols-1 gap-3 border-t border-slate-100 pt-5 sm:grid-cols-3">
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
                 <div className="text-xs font-medium text-slate-500">
-                  {isRu ? 'Срочность' : 'Rush Fees'}
+                  {tr(lang, { en: 'About Business', ru: 'О бизнесе', uz: 'Biznes haqida' })}
                 </div>
                 <div className="mt-1 text-sm font-semibold text-slate-900">
-                  {isRu ? 'Блокирует отмену доплат' : 'Blocks free rush waivers'}
+                  {tr(lang, {
+                    en: 'Reads your story & hours',
+                    ru: 'Знает профиль и график',
+                    uz: 'Profil va ish vaqtini biladi',
+                  })}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
                 <div className="text-xs font-medium text-slate-500">
-                  {isRu ? 'Окно возврата' : 'Refund Windows'}
+                  {tr(lang, { en: 'AI Drafts', ru: 'Черновики ИИ', uz: 'AI qoralamalar' })}
                 </div>
                 <div className="mt-1 text-sm font-semibold text-slate-900">
-                  {isRu ? 'Останавливает возвраты не в срок' : 'Stops past-deadline refunds'}
+                  {tr(lang, {
+                    en: 'Scans inbox for your review',
+                    ru: 'Готовит на вашу проверку',
+                    uz: 'Tasdiq uchun tayyorlaydi',
+                  })}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
                 <div className="text-xs font-medium text-slate-500">
-                  {isRu ? 'Даты сдачи' : 'Delivery Dates'}
+                  {tr(lang, { en: 'Projects', ru: 'Проекты', uz: 'Loyihalar' })}
                 </div>
                 <div className="mt-1 text-sm font-semibold text-slate-900">
-                  {isRu ? 'Опирается на ваш график' : 'Uses your real schedule'}
+                  {tr(lang, {
+                    en: 'Pending, Working, or Done',
+                    ru: 'Ожидает, В работе, Готово',
+                    uz: 'Kutilmoqda, Jarayonda, Bajarildi',
+                  })}
                 </div>
               </div>
             </div>
@@ -502,7 +626,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <div>
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xl font-bold text-slate-950">
-                  {isRu ? '02. Без воды от ИИ' : '02. Zero AI filler'}
+                  {tr(lang, {
+                    en: '02. Zero AI filler',
+                    ru: '02. Без воды от ИИ',
+                    uz: '02. AI keraksiz so‘zlarisiz',
+                  })}
                 </h3>
                 <button
                   type="button"
@@ -510,18 +638,24 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0"
                 >
                   {slopClean
-                    ? isRu
-                      ? 'Показать оригинал'
-                      : 'Show original'
-                    : isRu
-                      ? 'Убрать штампы'
-                      : 'Strip filler'}
+                    ? tr(lang, {
+                        en: 'Show original',
+                        ru: 'Показать оригинал',
+                        uz: 'Aslini ko‘rish',
+                      })
+                    : tr(lang, {
+                        en: 'Strip filler',
+                        ru: 'Убрать штампы',
+                        uz: 'Qolipni tozalash',
+                      })}
                 </button>
               </div>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                {isRu
-                  ? 'Мгновенно удаляет пустые вступления и канцелярит, оставляя четкий и краткий ответ.'
-                  : 'Strips hollow openers and buzzwords in under a millisecond, keeping answers direct and brief.'}
+                {tr(lang, {
+                  en: 'Strips hollow openers and buzzwords in under a millisecond, keeping answers direct and brief.',
+                  ru: 'Мгновенно удаляет пустые вступления и канцелярит, оставляя четкий и краткий ответ.',
+                  uz: 'Quruq kirish so‘zlari va sun’iy iboralarni bir soniyadan kam vaqtda tozalaydi, javobni aniq va lo‘nda saqlaydi.',
+                })}
               </p>
             </div>
 
@@ -554,31 +688,43 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <div>
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xl font-bold text-slate-950">
-                  {isRu ? '03. Приватность по умолчанию' : '03. Private by default'}
+                  {tr(lang, {
+                    en: '03. Private by default',
+                    ru: '03. Приватность по умолчанию',
+                    uz: '03. Odatiy maxfiylik',
+                  })}
                 </h3>
                 <button
                   type="button"
                   onClick={() => setPiiHidden((v) => !v)}
                   className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0"
                 >
-                  {piiHidden ? (isRu ? 'Показать' : 'Reveal') : isRu ? 'Скрыть' : 'Hide'}
+                  {piiHidden
+                    ? tr(lang, { en: 'Reveal', ru: 'Показать', uz: 'Ko‘rsatish' })
+                    : tr(lang, { en: 'Hide', ru: 'Скрыть', uz: 'Yashirish' })}
                 </button>
               </div>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                {isRu
-                  ? 'Почты клиентов, телефоны и номера счетов скрываются до обработки искусственным интеллектом.'
-                  : 'Client emails, phone numbers, and invoice codes are masked before AI drafting runs.'}
+                {tr(lang, {
+                  en: 'Client emails, phone numbers, and invoice codes are masked before AI drafting runs.',
+                  ru: 'Почты клиентов, телефоны и номера счетов скрываются до обработки искусственным интеллектом.',
+                  uz: 'Mijozlarning email, telefon va hisob-faktura kodlari AI qayta ishlashidan oldin avtomatik yashiriladi.',
+                })}
               </p>
             </div>
 
             <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-xs leading-relaxed text-slate-700">
               {piiHidden
-                ? isRu
-                  ? 'От <CLIENT_EMAIL_1> · <PHONE_1> по счету <INVOICE_ID_1>'
-                  : 'From <CLIENT_EMAIL_1> · <PHONE_1> regarding <INVOICE_ID_1>'
-                : isRu
-                  ? 'От elena@acme.ru · +7 999 555-01-92 по счету INV-2026091'
-                  : 'From claire@acme.com · 415-555-0192 regarding INV-2026091'}
+                ? tr(lang, {
+                    en: 'From <CLIENT_EMAIL_1> · <PHONE_1> regarding <INVOICE_ID_1>',
+                    ru: 'От <CLIENT_EMAIL_1> · <PHONE_1> по счету <INVOICE_ID_1>',
+                    uz: 'Kimdan <CLIENT_EMAIL_1> · <PHONE_1> hisob <INVOICE_ID_1>',
+                  })
+                : tr(lang, {
+                    en: 'From claire@acme.com · 415-555-0192 regarding INV-2026091',
+                    ru: 'От elena@acme.ru · +7 999 555-01-92 по счету INV-2026091',
+                    uz: 'Kimdan aziza@acme.uz · +998 90 555-01-92 hisob INV-2026091',
+                  })}
             </div>
           </motion.article>
 
@@ -591,41 +737,63 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           >
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="text-xl font-bold text-slate-950">
-                {isRu ? '04. Подключение к вашему Gmail' : '04. Connected to your Gmail inbox'}
+                {tr(lang, {
+                  en: '04. Connected to your Gmail inbox',
+                  ru: '04. Подключение к вашему Gmail',
+                  uz: '04. Gmail pochtangizga ulangan',
+                })}
               </h3>
               <button
                 type="button"
                 onClick={onSignIn}
                 className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0"
               >
-                {isRu ? 'Подключить Google-аккаунт' : 'Connect Google account'}
+                {tr(lang, {
+                  en: 'Connect Google account',
+                  ru: 'Подключить Google-аккаунт',
+                  uz: 'Google hisobni ulash',
+                })}
               </button>
             </div>
             <p className="mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
-              {isRu
-                ? 'Сортируйте входящие письма по важности, составляйте безопасные ответы и подтверждайте текст перед сохранением или отправкой в Gmail.'
-                : 'Read incoming client emails directly in your workspace, draft a rule-verified reply, and review everything before saving or sending through Gmail.'}
+              {tr(lang, {
+                en: 'Authorize Gmail once, let AI scan incoming messages to prepare drafts, review everything with human judgment, and convert accepted requests directly into Projects.',
+                ru: 'Разрешите доступ к Gmail один раз, позвольте ИИ сканировать входящие в черновики, проверьте ответы лично и добавляйте принятые задачи в Проекты.',
+                uz: 'Gmail ruxsatini bir marta bering, AI kiruvchi xatlarni skanerlab qoralama tayyorlasin, siz esa tasdiqlab, loyihalarga darhol qo‘shing.',
+              })}
             </p>
 
             <div className="mt-6 grid grid-cols-1 gap-4 border-t border-slate-100 pt-5 sm:grid-cols-2">
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
                 <div className="text-xs font-semibold text-slate-900">
-                  {isRu ? 'Умный выбор писем' : 'Direct Inbox Picker'}
+                  {tr(lang, {
+                    en: 'Clean Slate After Sign-In',
+                    ru: 'Чистое пространство после входа',
+                    uz: 'Kirgandan keyin toza ish maydoni',
+                  })}
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  {isRu
-                    ? 'Выберите любое письмо из входящих — тема, отправитель и контекст загрузятся автоматически.'
-                    : 'Pick any email in your inbox to load the thread, subject, and sender automatically.'}
+                  {tr(lang, {
+                    en: 'No clutter or pre-filled fake rules—start empty and add only your real business context.',
+                    ru: 'Никакого лишнего мусора после входа — начните с чистого листа и добавьте данные своего бизнеса.',
+                    uz: 'Kirganingizdan so‘ng ortiqcha soxta ma’lumotlar bo‘lmaydi — faqat o‘z biznesingiz ma’lumotlarini kiriting.',
+                  })}
                 </p>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
                 <div className="text-xs font-semibold text-slate-900">
-                  {isRu ? 'Ваши правила в аккаунте' : 'Persistent Account Rules'}
+                  {tr(lang, {
+                    en: 'Email-to-Project Flow',
+                    ru: 'Из письма в Проекты',
+                    uz: 'Xatdan Loyihaga o‘tish',
+                  })}
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                  {isRu
-                    ? 'Ставки, условия возврата и сроки сдачи сохраняются под вашим Google-профилем.'
-                    : 'Your prices, SLAs, and project deadlines stay saved under your Google login.'}
+                  {tr(lang, {
+                    en: 'After answering a client and accepting work, save it straight to Projects as Pending, Working, or Done.',
+                    ru: 'После ответа клиенту выберите, добавить ли задачу в Проекты со статусом Ожидает, В работе или Готово.',
+                    uz: 'Mijozga javob berib loyihani olgach, uni Kutilmoqda, Jarayonda yoki Bajarildi holati bilan Loyihalarga qo‘shing.',
+                  })}
                 </p>
               </div>
             </div>
@@ -644,14 +812,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             className="max-w-xl"
           >
             <h2 className="text-3xl font-bold tracking-tight text-white sm:text-4xl text-balance">
-              {isRu
-                ? 'Держите слово крепко. Отвечайте за секунды.'
-                : 'Keep your promises tight. Reply in seconds.'}
+              {tr(lang, {
+                en: 'Automation, but with human factor.',
+                ru: 'Автоматизация с человеческим фактором.',
+                uz: 'Avtomatlashtirish, lekin inson omili bilan.',
+              })}
             </h2>
             <p className="mt-3 text-sm leading-relaxed text-slate-300 sm:text-base">
-              {isRu
-                ? 'Войдите через Google, чтобы открыть рабочее пространство: ваши правила и почта всегда синхронизированы.'
-                : 'Sign in with Google to open your workspace directly—your rules and Gmail inbox stay synced to your account.'}
+              {tr(lang, {
+                en: 'Sign in with Google to open your clean workspace—your business info, products, rules, projects, and Gmail stay synced.',
+                ru: 'Войдите через Google, чтобы открыть рабочее пространство: ваш бизнес-профиль, правила, проекты и почта всегда под рукой.',
+                uz: 'Ish maydonini ochish uchun Google orqali kiring — biznes ma’lumotlaringiz, mahsulotlar, qoidalar, loyihalar va Gmail doim sinxron.',
+              })}
             </p>
           </motion.div>
 
@@ -670,12 +842,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             >
               <span>
                 {signingIn
-                  ? isRu
-                    ? 'Открытие...'
-                    : 'Opening Workspace...'
-                  : isRu
-                    ? 'Открыть генератор ответов'
-                    : 'Open Reply Drafter'}
+                  ? tr(lang, {
+                      en: 'Opening Workspace...',
+                      ru: 'Открытие...',
+                      uz: 'Ochilmoqda...',
+                    })
+                  : tr(lang, {
+                      en: 'Open Reply Drafter',
+                      ru: 'Открыть генератор ответов',
+                      uz: 'Javob ustaxonasini ochish',
+                    })}
               </span>
               <ArrowRight
                 className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
@@ -692,17 +868,27 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           <div className="flex flex-wrap items-center gap-4">
             <span className="font-semibold text-slate-900">CommitGuard</span>
             <span>
-              {isRu
-                ? 'Надежные ответы клиентам по вашим правилам и через Gmail'
-                : 'Safe client replies backed by your rules and Gmail'}
+              {tr(lang, {
+                en: 'Automation, but with human factor',
+                ru: 'Автоматизация с человеческим фактором',
+                uz: 'Avtomatlashtirish, lekin inson omili bilan',
+              })}
             </span>
           </div>
           <div className="flex items-center gap-4">
             <a href="/privacy" className="hover:text-slate-950 hover:underline underline-offset-4">
-              {isRu ? 'Политика конфиденциальности' : 'Privacy Policy'}
+              {tr(lang, {
+                en: 'Privacy Policy',
+                ru: 'Политика конфиденциальности',
+                uz: 'Maxfiylik siyosati',
+              })}
             </a>
             <a href="/terms" className="hover:text-slate-950 hover:underline underline-offset-4">
-              {isRu ? 'Условия использования' : 'Terms of Service'}
+              {tr(lang, {
+                en: 'Terms of Service',
+                ru: 'Условия использования',
+                uz: 'Foydalanish shartlari',
+              })}
             </a>
           </div>
         </div>

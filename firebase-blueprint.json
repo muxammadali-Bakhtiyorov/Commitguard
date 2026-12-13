@@ -21,6 +21,9 @@
           "minLength": 3,
           "maxLength": 200
         },
+        "gmailConnected": {
+          "type": "boolean"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -31,6 +34,69 @@
         }
       },
       "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "BusinessProfile": {
+      "title": "BusinessProfile",
+      "description": "User-authored business identity, services overview, hours, and communication notes used by AI drafting.",
+      "type": "object",
+      "properties": {
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 140
+        },
+        "tagline": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "aboutText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 4000
+        },
+        "servicesOverview": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "workingHours": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "contactInfo": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400
+        },
+        "toneNotes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["profileId", "ownerId", "companyName", "aboutText", "createdAt", "updatedAt"]
     },
     "BusinessRule": {
       "title": "BusinessRule",
@@ -81,7 +147,7 @@
     },
     "ProjectSchedule": {
       "title": "ProjectSchedule",
-      "description": "User-owned project delivery deadline for schedule grounding.",
+      "description": "User-owned project or client task with status (Pending, Working, Done) and optional due date.",
       "type": "object",
       "properties": {
         "scheduleId": {
@@ -103,13 +169,23 @@
         },
         "status": {
           "type": "string",
-          "enum": ["In Progress", "Scheduled", "Blocked", "Review"]
+          "enum": ["Pending", "Working", "Done", "In Progress", "Scheduled", "Blocked", "Review"]
         },
         "approvedDueDate": {
           "type": "string",
           "minLength": 10,
           "maxLength": 10,
           "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
         },
         "createdAt": {
           "type": "string",
@@ -222,13 +298,17 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user profile isolated by Firebase Auth UID."
     },
+    "/users/{userId}/business/{profileId}": {
+      "schema": { "$ref": "#/entities/BusinessProfile" },
+      "description": "User's business description, services overview, hours, and communication tone notes."
+    },
     "/users/{userId}/rules/{ruleId}": {
       "schema": { "$ref": "#/entities/BusinessRule" },
       "description": "User's persisted business rules and rate cards."
     },
     "/users/{userId}/schedules/{scheduleId}": {
       "schema": { "$ref": "#/entities/ProjectSchedule" },
-      "description": "User's persisted project delivery dates."
+      "description": "User's persisted projects and delivery deadlines."
     },
     "/users/{userId}/products/{productId}": {
       "schema": { "$ref": "#/entities/BusinessProduct" },

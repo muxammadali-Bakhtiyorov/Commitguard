@@ -1,5 +1,5 @@
 import React from 'react';
-import { useI18n } from '../lib/i18n.tsx';
+import { tr, useI18n } from '../lib/i18n.tsx';
 
 interface GoogleSignInButtonProps {
   onClick: () => void;
@@ -13,7 +13,13 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   label,
 }) => {
   const { lang } = useI18n();
-  const displayLabel = label ?? (lang === 'ru' ? 'Войти через Google' : 'Sign in with Google');
+  const displayLabel =
+    label ??
+    tr(lang, {
+      en: 'Sign in with Google',
+      ru: 'Войти через Google',
+      uz: 'Google orqali kirish',
+    });
   return (
     <button
       type="button"
