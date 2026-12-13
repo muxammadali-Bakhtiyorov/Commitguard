@@ -137,8 +137,8 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   }
 
   return (
-    <div className="mx-auto max-w-5xl px-6 py-8 space-y-8">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
+    <div className="mx-auto max-w-5xl space-y-6 px-4 py-5 sm:space-y-8 sm:px-6 sm:py-8">
+      <div className="flex flex-col gap-4 border-b border-slate-200 pb-4 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between sm:pb-5">
         <div>
           <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700">
             <Package className="h-3.5 w-3.5" aria-hidden="true" />
@@ -150,7 +150,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
               })}
             </span>
           </div>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+          <h1 className="mt-1 text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">
             {tr(lang, {
               en: 'Products & Services',
               ru: 'Продукты и услуги',
@@ -166,7 +166,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           {saveNotice && (
             <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -185,7 +185,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                 description: '',
               })
             }
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0 sm:min-h-0 sm:w-auto"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             <span>
@@ -211,7 +211,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
       {editing && (
         <form
           onSubmit={handleSaveProduct}
-          className="space-y-4 rounded-xl border border-slate-200 bg-white p-6"
+          className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-6"
         >
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-slate-900">
@@ -339,7 +339,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                 ru: 'Опишите комплектацию, сроки доставки/выполнения, гарантию и ответы на частые вопросы клиентов...',
                 uz: 'Ichiga nimalar kirishi, bajarish/yetkazish muddati, kafolat va mijozlar tez-tez so‘raydigan tafsilotlarni yozing...',
               })}
-              className="w-full rounded-lg border border-slate-200 p-3 text-sm"
+              className="w-full rounded-lg border border-slate-200 p-3 text-base sm:text-sm"
             />
           </div>
 
@@ -347,7 +347,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
             <button
               type="submit"
               disabled={saving}
-              className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              className="min-h-[44px] w-full rounded-lg bg-slate-950 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 sm:min-h-0 sm:w-auto sm:text-xs"
             >
               {saving
                 ? tr(lang, { en: 'Saving...', ru: 'Сохранение...', uz: 'Saqlanmoqda...' })
@@ -359,9 +359,9 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
 
       {products.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="relative w-full max-w-sm">
+          <div className="relative w-full sm:max-w-sm">
             <Search
-              className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400"
+              className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400 sm:top-2.5 sm:h-3.5 sm:w-3.5"
               aria-hidden="true"
             />
             <input
@@ -373,7 +373,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                 ru: 'Поиск по товарам, ценам или описанию...',
                 uz: 'Mahsulot, narx yoki tavsifdan qidirish...',
               })}
-              className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-base text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none sm:min-h-0 sm:text-xs"
             />
           </div>
           <span className="text-xs text-slate-500 tabular-nums">
@@ -450,11 +450,11 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                     <span>·</span>
                     <span className="truncate">{item.category}</span>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
                       onClick={() => setEditing(item)}
-                      className="font-medium text-slate-600 hover:text-slate-900"
+                      className="inline-flex min-h-[36px] items-center rounded-md px-2.5 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                     >
                       {tr(lang, { en: 'Edit', ru: 'Изменить', uz: 'Tahrirlash' })}
                     </button>
@@ -466,9 +466,9 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
                         uz: `${item.name}ni o‘chirish`,
                       })}
                       onClick={() => void handleDeleteProduct(item.product_id)}
-                      className="text-slate-400 hover:text-red-600"
+                      className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600"
                     >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
                     </button>
                   </div>
                 </div>

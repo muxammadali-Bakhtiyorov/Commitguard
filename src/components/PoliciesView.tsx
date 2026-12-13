@@ -138,7 +138,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   }
 
   return (
-    <div className="mx-auto max-w-5xl px-6 py-8 space-y-10">
+    <div className="mx-auto max-w-5xl space-y-8 px-4 py-5 sm:space-y-10 sm:px-6 sm:py-8">
       {saveNotice && (
         <div
           role="status"
@@ -160,7 +160,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
 
       {/* Section 1: About Our Business (AI Knowledge Source) */}
       <section>
-        <div className="mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
+        <div className="mb-4 flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-4 sm:mb-5 sm:pb-5">
           <div>
             <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700">
               <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -172,7 +172,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 })}
               </span>
             </div>
-            <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+            <h1 className="mt-1 text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">
               {tr(lang, {
                 en: 'About Your Business',
                 ru: 'О вашем бизнесе',
@@ -191,7 +191,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
 
         <form
           onSubmit={handleSaveBusiness}
-          className="space-y-4 rounded-xl border border-slate-200 bg-white p-6"
+          className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-6"
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
@@ -211,7 +211,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   ru: 'Например: Студия SilkRoad Digital',
                   uz: 'Masalan: SilkRoad Digital Studio',
                 })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 px-3 py-2 text-base text-slate-900 sm:min-h-0 sm:text-xs"
               />
             </div>
 
@@ -232,7 +232,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   ru: 'Например: Автоматизация с человеческим фактором',
                   uz: 'Masalan: Avtomatlashtirish, lekin inson omili bilan',
                 })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 px-3 py-2 text-base text-slate-900 sm:min-h-0 sm:text-xs"
               />
             </div>
           </div>
@@ -255,7 +255,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 ru: 'Расскажите ИИ всё, что нужно знать клиентам: ваши преимущества, как вы работаете, способы оплаты, город, гарантии...',
                 uz: 'AI bilishi kerak bo‘lgan hamma narsani yozing: afzalliklaringiz, ish jarayoni, to‘lov usullari, manzil, kafolatlar...',
               })}
-              className="w-full rounded-lg border border-slate-200 p-3 text-sm leading-relaxed text-slate-900"
+              className="w-full rounded-lg border border-slate-200 p-3 text-base leading-relaxed text-slate-900 sm:text-sm"
             />
           </div>
 
@@ -278,7 +278,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   ru: 'Какие услуги вы оказываете и как начинается новый проект?',
                   uz: 'Qanday xizmatlar ko‘rsatasiz va yangi loyihalar qanday boshlanadi?',
                 })}
-                className="w-full rounded-lg border border-slate-200 p-3 text-xs leading-relaxed text-slate-900"
+                className="w-full rounded-lg border border-slate-200 p-3 text-base leading-relaxed text-slate-900 sm:text-xs"
               />
             </div>
 
@@ -300,7 +300,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   ru: 'Например: Вежливо и по делу, предлагать созвон на 15 минут при неясной задаче.',
                   uz: 'Masalan: Xushmuomala va aniq, tafsilotlar noaniq bo‘lsa 15 daqiqalik qo‘ng‘iroq taklif qiling.',
                 })}
-                className="w-full rounded-lg border border-slate-200 p-3 text-xs leading-relaxed text-slate-900"
+                className="w-full rounded-lg border border-slate-200 p-3 text-base leading-relaxed text-slate-900 sm:text-xs"
               />
             </div>
           </div>
@@ -323,7 +323,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   ru: 'Пн–Пт, 09:00–18:00',
                   uz: 'Du–Ju, 09:00–18:00 (Toshkent vaqti)',
                 })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 px-3 py-2 text-base text-slate-900 sm:min-h-0 sm:text-xs"
               />
             </div>
 
@@ -344,7 +344,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   ru: 'Ташкент · hello@company.com',
                   uz: 'Toshkent · hello@company.uz · +998 90 ...',
                 })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
+                className="min-h-[42px] w-full rounded-lg border border-slate-200 px-3 py-2 text-base text-slate-900 sm:min-h-0 sm:text-xs"
               />
             </div>
           </div>
@@ -353,7 +353,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
             <button
               type="submit"
               disabled={savingBiz}
-              className="rounded-lg bg-slate-950 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60"
+              className="min-h-[44px] w-full rounded-lg bg-slate-950 px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60 sm:min-h-0 sm:w-auto sm:text-xs"
             >
               {savingBiz
                 ? tr(lang, { en: 'Saving...', ru: 'Сохранение...', uz: 'Saqlanmoqda...' })
@@ -407,7 +407,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                 owner: ownerName,
               })
             }
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0 sm:min-h-0 sm:w-auto"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             <span>
@@ -423,7 +423,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         {editing && (
           <form
             onSubmit={handleSaveRule}
-            className="mb-6 space-y-4 rounded-xl border border-slate-200 bg-white p-6"
+            className="mb-6 space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-6"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-slate-900">
@@ -611,11 +611,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     <span className="font-mono font-semibold text-slate-700">
                       {pol.policy_id}
                     </span>
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-1">
                       <button
                         type="button"
                         onClick={() => setEditing(pol)}
-                        className="font-medium text-slate-600 hover:text-slate-900"
+                        className="inline-flex min-h-[36px] items-center rounded-md px-2.5 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                       >
                         {tr(lang, { en: 'Edit', ru: 'Изменить', uz: 'Tahrirlash' })}
                       </button>
@@ -627,9 +627,9 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                           uz: `${pol.title}ni o‘chirish`,
                         })}
                         onClick={() => void handleDeleteRule(pol.policy_id)}
-                        className="text-slate-400 hover:text-red-600"
+                        className="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600"
                       >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
                       </button>
                     </div>
                   </div>

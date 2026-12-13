@@ -1,5 +1,8 @@
 import express from 'express';
-import { runCommitGuardPipeline } from './guardrailPipeline.ts';
+import {
+  runCommitGuardPipeline,
+  runCommitGuardPipelineStream,
+} from './guardrailPipeline.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
 import {
   auditLedgerStore,
@@ -50,13 +53,13 @@ app.get('/api/bootstrap', (req, res) => {
   });
 });
 
-// Stage 1-4 Guardrail Draft Endpoint
-app.post('/api/v1/draft', async (req, res) => {
-  const body = req.body as {
+function parseDraftBody(reqBody: unknown) {
+  const body = (reqBody ?? {}) as {
     channel?: ChannelId;
     mode?: 'balanced' | 'strict';
     tone?: ToneProfile;
     lang?: AppLang;
+    batch?: boolean;
     threadContext?: string;
     userIntent?: string;
     userId?: string;
@@ -69,38 +72,38 @@ app.post('/api/v1/draft', async (req, res) => {
   const lang = resolveLang(body.lang);
   const isRu = lang === 'ru';
   const isUz = lang === 'uz';
+  const threadContext = (body.threadContext ?? '').trim();
+  const rawIntent = (body.userIntent ?? '').trim();
 
-  try {
-    const threadContext = (body.threadContext ?? '').trim();
-    const rawIntent = (body.userIntent ?? '').trim();
-
-    if (!rawIntent && !threadContext) {
-      return res.status(400).json({
-        error: isRu
-          ? 'Вставьте вопрос клиента или напишите, что нужно ответить.'
-          : isUz
-            ? 'Mijoz savolini joylashtiring yoki nima javob berish kerakligini yozing.'
-            : 'Paste a customer question or describe what you want to reply.',
-      });
-    }
-
-    const userIntent =
-      rawIntent ||
-      (isRu
-        ? 'Ответь клиенту как бизнес-ассистент, используя профиль бизнеса, наш каталог продуктов, точные цены, наличие, описание и правила.'
-        : isUz
-          ? 'Mijozga biznes profili, mahsulotlar katalogi, aniq narxlar, mavjudlik, tavsif va qoidalar asosida foydali biznes yordamchisi sifatida to‘g‘ridan-to‘g‘ri javob bering.'
-          : 'Answer the customer directly as a helpful business assistant using our business profile, product catalog, exact prices, availability, specs, and saved rules.');
-
-    const channel: ChannelId = body.channel === 'message' ? 'message' : 'email';
-    const mode: 'balanced' | 'strict' = body.mode === 'strict' ? 'strict' : 'balanced';
-    const tone: ToneProfile = body.tone === 'direct' ? 'direct' : 'warm-firm';
-
-    const payload = await runCommitGuardPipeline({
-      channel,
-      mode,
-      tone,
+  if (!rawIntent && !threadContext) {
+    return {
+      ok: false as const,
       lang,
+      error: isRu
+        ? 'Вставьте вопрос клиента или напишите, что нужно ответить.'
+        : isUz
+          ? 'Mijoz savolini joylashtiring yoki nima javob berish kerakligini yozing.'
+          : 'Paste a customer question or describe what you want to reply.',
+    };
+  }
+
+  const userIntent =
+    rawIntent ||
+    (isRu
+      ? 'Ответь клиенту как бизнес-ассистент, используя профиль бизнеса, наш каталог продуктов, точные цены, наличие, описание и правила.'
+      : isUz
+        ? 'Mijozga biznes profili, mahsulotlar katalogi, aniq narxlar, mavjudlik, tavsif va qoidalar asosida foydali biznes yordamchisi sifatida to‘g‘ridan-to‘g‘ri javob bering.'
+        : 'Answer the customer directly as a helpful business assistant using our business profile, product catalog, exact prices, availability, specs, and saved rules.');
+
+  return {
+    ok: true as const,
+    lang,
+    params: {
+      channel: (body.channel === 'message' ? 'message' : 'email') as ChannelId,
+      mode: (body.mode === 'strict' ? 'strict' : 'balanced') as 'balanced' | 'strict',
+      tone: (body.tone === 'direct' ? 'direct' : 'warm-firm') as ToneProfile,
+      lang,
+      batch: Boolean(body.batch),
       threadContext,
       userIntent,
       userId: body.userId,
@@ -108,8 +111,22 @@ app.post('/api/v1/draft', async (req, res) => {
       policies: Array.isArray(body.policies) ? body.policies : undefined,
       tasks: Array.isArray(body.tasks) ? body.tasks : undefined,
       products: Array.isArray(body.products) ? body.products : undefined,
-    });
+    },
+  };
+}
 
+// Stage 1-4 Guardrail Draft Endpoint (Standard JSON)
+app.post('/api/v1/draft', async (req, res) => {
+  const parsed = parseDraftBody(req.body);
+  if (!parsed.ok) {
+    return res.status(400).json({ error: parsed.error });
+  }
+
+  const isRu = parsed.lang === 'ru';
+  const isUz = parsed.lang === 'uz';
+
+  try {
+    const payload = await runCommitGuardPipeline(parsed.params);
     return res.json(payload);
   } catch (err) {
     const message =
@@ -122,6 +139,59 @@ app.post('/api/v1/draft', async (req, res) => {
             : 'Failed to draft a safe reply.';
     console.error('[CommitGuard /api/v1/draft]', err);
     return res.status(500).json({ error: message });
+  }
+});
+
+// Stage 1-4 Guardrail Draft Endpoint (Live SSE Streaming)
+app.post('/api/v1/draft/stream', async (req, res) => {
+  const parsed = parseDraftBody(req.body);
+  if (!parsed.ok) {
+    return res.status(400).json({ error: parsed.error });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let closed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      closed = true;
+    }
+  });
+
+  function sendSse(event: string, data: unknown) {
+    if (closed || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    (res as unknown as { flush?: () => void }).flush?.();
+  }
+
+  const isRu = parsed.lang === 'ru';
+  const isUz = parsed.lang === 'uz';
+
+  try {
+    const payload = await runCommitGuardPipelineStream(parsed.params, {
+      onStage: (stageEvent) => sendSse('stage', stageEvent),
+      onPreview: (preview) => sendSse('preview', preview),
+    });
+    sendSse('done', payload);
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : isRu
+          ? 'Не удалось составить безопасный ответ.'
+          : isUz
+            ? 'Xavfsiz javob tayyorlab bo‘lmadi.'
+            : 'Failed to draft a safe reply.';
+    console.error('[CommitGuard /api/v1/draft/stream]', err);
+    sendSse('error', { error: message });
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
   }
 });
 

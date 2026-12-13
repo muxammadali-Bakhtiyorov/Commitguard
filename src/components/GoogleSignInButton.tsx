@@ -5,12 +5,14 @@ interface GoogleSignInButtonProps {
   onClick: () => void;
   disabled?: boolean;
   label?: string;
+  compactLabel?: string;
 }
 
 export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
   onClick,
   disabled = false,
   label,
+  compactLabel,
 }) => {
   const { lang } = useI18n();
   const displayLabel =
@@ -19,6 +21,13 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
       en: 'Sign in with Google',
       ru: 'Войти через Google',
       uz: 'Google orqali kirish',
+    });
+  const shortLabel =
+    compactLabel ??
+    tr(lang, {
+      en: 'Sign in',
+      ru: 'Войти',
+      uz: 'Kirish',
     });
   return (
     <button
@@ -56,7 +65,10 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
             <path fill="none" d="M0 0h48v48H0z" />
           </svg>
         </div>
-        <span className="gsi-material-button-contents">{displayLabel}</span>
+        <span className="gsi-material-button-contents">
+          <span className="sm:hidden">{shortLabel}</span>
+          <span className="hidden sm:inline">{displayLabel}</span>
+        </span>
       </div>
     </button>
   );

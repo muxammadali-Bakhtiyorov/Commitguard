@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { MotionConfig } from 'motion/react';
 import { LandingPage } from './components/LandingPage.tsx';
@@ -45,8 +45,10 @@ function AppContent() {
   const [authError, setAuthError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('email');
+  const [workbenchMode, setWorkbenchMode] = useState<'email' | 'message'>('email');
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const loadedUidRef = useRef<string | null>(null);
 
   const [policies, setPolicies] = useState<PolicyDocument[]>([]);
   const [tasks, setTasks] = useState<PmTask[]>([]);
@@ -76,12 +78,23 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
+    if (activeTab === 'email' || activeTab === 'message') {
+      setWorkbenchMode(activeTab);
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
     if (!authReady || !user) {
+      loadedUidRef.current = null;
       setPolicies([]);
       setTasks([]);
       setProducts([]);
       setBusinessProfile(emptyBusinessProfile());
       setGmailLinked(false);
+      return;
+    }
+
+    if (loadedUidRef.current === user.uid) {
       return;
     }
 
@@ -91,23 +104,15 @@ function AppContent() {
 
     async function loadWorkspace(signedInUser: User) {
       try {
-        const [workspace, bootstrapRes] = await Promise.all([
-          ensureUserWorkspace(signedInUser, lang),
-          fetch(`/api/bootstrap?lang=${lang}`).catch(() => null),
-        ]);
+        const workspace = await ensureUserWorkspace(signedInUser, lang);
         if (!active) return;
 
+        loadedUidRef.current = signedInUser.uid;
         setPolicies(workspace.policies);
         setTasks(workspace.tasks);
         setProducts(workspace.products);
         setBusinessProfile(workspace.businessProfile);
         setGmailLinked(workspace.gmailLinked);
-
-        if (bootstrapRes && bootstrapRes.ok) {
-          const data = (await bootstrapRes.json()) as BootstrapPayload;
-          if (!active) return;
-          setScenarios(data.goldenScenarios ?? []);
-        }
       } catch (err) {
         if (active) {
           setWorkspaceError(
@@ -126,6 +131,28 @@ function AppContent() {
     }
 
     void loadWorkspace(user);
+    return () => {
+      active = false;
+    };
+  }, [authReady, user?.uid]);
+
+  useEffect(() => {
+    if (!authReady || !user) {
+      setScenarios([]);
+      return;
+    }
+
+    let active = true;
+    fetch(`/api/bootstrap?lang=${lang}`)
+      .then((res) => (res.ok ? (res.json() as Promise<BootstrapPayload>) : null))
+      .then((data) => {
+        if (!active || !data) return;
+        setScenarios(data.goldenScenarios ?? []);
+      })
+      .catch(() => {
+        // Ignore scenario fetch failures
+      });
+
     return () => {
       active = false;
     };
@@ -244,7 +271,7 @@ function AppContent() {
         />
 
         {authError && user && (
-          <div className="mx-auto max-w-6xl px-6 pt-4">
+          <div className="mx-auto max-w-6xl px-4 pt-4 sm:px-6">
             <div
               role="alert"
               className="flex items-center justify-between gap-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800"
@@ -262,7 +289,7 @@ function AppContent() {
         )}
 
         {!authReady ? (
-          <main className="mx-auto max-w-5xl px-6 py-12">
+          <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6 sm:py-12">
             <div className="h-64 animate-pulse rounded-xl border border-slate-200 bg-white" />
           </main>
         ) : !user ? (
@@ -274,18 +301,18 @@ function AppContent() {
             />
           </main>
         ) : workspaceLoading ? (
-          <main className="mx-auto max-w-5xl px-6 py-12">
+          <main className="mx-auto max-w-5xl px-4 py-8 pb-24 sm:px-6 sm:py-12 md:pb-12">
             <div className="h-64 animate-pulse rounded-xl border border-slate-200 bg-white" />
           </main>
         ) : workspaceError ? (
-          <main className="mx-auto max-w-5xl px-6 py-12">
+          <main className="mx-auto max-w-5xl px-4 py-8 pb-24 sm:px-6 sm:py-12 md:pb-12">
             <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-sm text-red-800">
               {workspaceError}
             </div>
           </main>
         ) : (
-          <main>
-            {activeTab === 'rules' ? (
+          <main className="pb-20 md:pb-0">
+            {activeTab === 'rules' && (
               <PoliciesView
                 user={user}
                 businessProfile={businessProfile}
@@ -293,21 +320,24 @@ function AppContent() {
                 onBusinessProfileUpdated={setBusinessProfile}
                 onPoliciesUpdated={setPolicies}
               />
-            ) : activeTab === 'projects' ? (
+            )}
+            {activeTab === 'projects' && (
               <ProjectsView
                 user={user}
                 tasks={tasks}
                 onTasksUpdated={setTasks}
               />
-            ) : activeTab === 'products' ? (
+            )}
+            {activeTab === 'products' && (
               <ProductsView
                 user={user}
                 products={products}
                 onProductsUpdated={setProducts}
               />
-            ) : (
+            )}
+            <div className={activeTab === 'email' || activeTab === 'message' ? '' : 'hidden'}>
               <WorkbenchView
-                workspaceMode={activeTab}
+                workspaceMode={workbenchMode}
                 user={user}
                 gmailAccessToken={gmailAccessToken}
                 gmailLinked={gmailLinked}
@@ -324,7 +354,7 @@ function AppContent() {
                 onAddProject={handleAddProjectFromWorkbench}
                 onNavigateTab={setActiveTab}
               />
-            )}
+            </div>
           </main>
         )}
       </div>

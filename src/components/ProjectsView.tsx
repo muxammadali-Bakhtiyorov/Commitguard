@@ -171,8 +171,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
   }
 
   return (
-    <div className="mx-auto max-w-5xl px-6 py-8 space-y-8">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
+    <div className="mx-auto max-w-5xl space-y-6 px-4 py-5 sm:space-y-8 sm:px-6 sm:py-8">
+      <div className="flex flex-col gap-4 border-b border-slate-200 pb-4 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between sm:pb-5">
         <div>
           <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700">
             <FolderKanban className="h-3.5 w-3.5" aria-hidden="true" />
@@ -184,7 +184,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
               })}
             </span>
           </div>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+          <h1 className="mt-1 text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">
             {tr(lang, { en: 'Projects', ru: 'Проекты', uz: 'Loyihalar' })}
           </h1>
           <p className="mt-1 max-w-2xl text-sm text-slate-600">
@@ -196,7 +196,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           {saveNotice && (
             <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -206,7 +206,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
           <button
             type="button"
             onClick={openNewProjectForm}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0 sm:min-h-0 sm:w-auto"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             <span>
@@ -232,7 +232,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
       {editing && (
         <form
           onSubmit={handleSaveProject}
-          className="space-y-4 rounded-xl border border-slate-200 bg-white p-6"
+          className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-6"
         >
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-slate-900">
@@ -356,7 +356,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                 ru: 'Договоренности, этапы или заметки по проекту...',
                 uz: 'Kelishilgan ishlar, bosqichlar yoki mijoz talablari...',
               })}
-              className="w-full rounded-lg border border-slate-200 p-3 text-sm"
+              className="w-full rounded-lg border border-slate-200 p-3 text-base sm:text-sm"
             />
           </div>
 
@@ -364,7 +364,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
             <button
               type="submit"
               disabled={saving}
-              className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              className="min-h-[44px] w-full rounded-lg bg-slate-950 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 sm:min-h-0 sm:w-auto sm:text-xs"
             >
               {saving
                 ? tr(lang, { en: 'Saving...', ru: 'Сохранение...', uz: 'Saqlanmoqda...' })
@@ -375,7 +375,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
       )}
 
       {tasks.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
           <div
             role="group"
             aria-label={tr(lang, {
@@ -383,7 +383,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
               ru: 'Фильтр проектов по статусу',
               uz: 'Loyihalarni holat bo‘yicha filtrlash',
             })}
-            className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
+            className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-slate-200 bg-slate-100 p-1"
           >
             {(
               [
@@ -400,7 +400,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setFilter(tab.id)}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                className={`min-h-[36px] rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums sm:min-h-0 ${
                   filter === tab.id
                     ? 'bg-white text-slate-950 shadow-xs'
                     : 'text-slate-600 hover:text-slate-950'
@@ -411,9 +411,9 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
             ))}
           </div>
 
-          <div className="relative w-full max-w-xs">
+          <div className="relative w-full sm:max-w-xs">
             <Search
-              className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400"
+              className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400 sm:top-2.5 sm:h-3.5 sm:w-3.5"
               aria-hidden="true"
             />
             <input
@@ -425,7 +425,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                 ru: 'Поиск по проектам или клиентам...',
                 uz: 'Loyiha yoki mijozni qidirish...',
               })}
-              className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-base text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none sm:min-h-0 sm:text-xs"
             />
           </div>
         </div>
@@ -512,7 +512,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <div className="grid grid-cols-2 items-center gap-2 shrink-0 sm:flex sm:flex-wrap sm:gap-2.5">
                   <select
                     aria-label={tr(lang, {
                       en: `Status for ${task.title}`,
@@ -531,7 +531,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                         })
                       )
                     }
-                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
+                    className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 sm:min-h-0"
                   >
                     <option value="Pending">{statusLabels.Pending}</option>
                     <option value="Working">{statusLabels.Working}</option>
@@ -559,7 +559,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                         );
                       }
                     }}
-                    className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-xs text-slate-900 tabular-nums"
+                    className="min-h-[40px] rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-xs text-slate-900 tabular-nums sm:min-h-0"
                   />
 
                   <button
@@ -581,7 +581,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                             })
                       )
                     }
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    className={`col-span-2 inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 sm:col-span-1 sm:min-h-0 ${
                       isDone
                         ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
                         : 'border-slate-200 bg-white text-slate-700 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800'
@@ -602,7 +602,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setEditing(task)}
-                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-950"
+                    className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-950 sm:min-h-0"
                   >
                     {tr(lang, { en: 'Edit', ru: 'Изменить', uz: 'Tahrirlash' })}
                   </button>
@@ -615,9 +615,9 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                       uz: `${task.title}ni o‘chirish`,
                     })}
                     onClick={() => void handleDeleteProject(task.task_id)}
-                    className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-400 hover:border-red-200 hover:text-red-600"
+                    className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-400 hover:border-red-200 hover:text-red-600 sm:min-h-0"
                   >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <Trash2 className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
                   </button>
                 </div>
               </div>

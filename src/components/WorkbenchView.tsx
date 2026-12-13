@@ -11,6 +11,7 @@ import {
   FolderPlus,
   Inbox,
   Info,
+  Loader2,
   Lock,
   Mail,
   MessageSquare,
@@ -20,6 +21,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Star,
   Unlock,
@@ -34,6 +36,7 @@ import {
   type GmailMessageItem,
 } from '../lib/gmailClient.ts';
 import { tr, useI18n } from '../lib/i18n.tsx';
+import { runDeterministicSlopGate } from '../shared/slopGate.ts';
 import type {
   BusinessProfile,
   ChannelId,
@@ -85,6 +88,22 @@ interface ProjectPromptDraft {
   dueDate: string;
   notes: string;
   status: ProjectStatus;
+}
+
+type DraftStreamStage = 'pii_context' | 'ai_drafting' | 'guardrail_check';
+
+interface DraftContextStats {
+  maskedCount: number;
+  rulesCount: number;
+  productsCount: number;
+  projectsCount: number;
+  hasBusinessProfile: boolean;
+}
+
+interface StreamingPreviewState {
+  text: string;
+  wordCount: number;
+  replyNeeded: boolean | null;
 }
 
 function defaultDueDateIso(days = 7): string {
@@ -147,6 +166,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
   const clientInputRef = useRef<HTMLTextAreaElement | null>(null);
   const intentInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const replySectionRef = useRef<HTMLElement | null>(null);
 
   const [inboxMessages, setInboxMessages] = useState<GmailMessageItem[]>([]);
   const [inboxLoading, setInboxLoading] = useState(false);
@@ -166,6 +186,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const [userIntent, setUserIntent] = useState<string>('');
 
   const [isDrafting, setIsDrafting] = useState(false);
+  const [draftStreamStage, setDraftStreamStage] = useState<DraftStreamStage | null>(null);
+  const [draftContextStats, setDraftContextStats] = useState<DraftContextStats | null>(null);
+  const [streamingPreview, setStreamingPreview] = useState<StreamingPreviewState | null>(null);
+  const draftAbortRef = useRef<AbortController | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [draftResult, setDraftResult] = useState<DraftResponsePayload | null>(null);
 
@@ -196,6 +220,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
   // Reset transient draft UI when switching between Email Replies and Quick Messages
   useEffect(() => {
+    draftAbortRef.current?.abort();
+    setIsDrafting(false);
+    setDraftStreamStage(null);
+    setDraftContextStats(null);
+    setStreamingPreview(null);
     setDraftResult(null);
     setEditableReply('');
     setLiveSlopMetrics(null);
@@ -343,8 +372,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setCopied(false);
 
     const preScanned = scannedDrafts[msg.id];
+    const isNarrowViewport = typeof window !== 'undefined' && window.innerWidth < 1024;
+    if (isNarrowViewport) {
+      setShowInbox(false);
+    }
+
     if (preScanned) {
       applyDraftPayload(preScanned);
+      if (isNarrowViewport) {
+        requestAnimationFrame(() => {
+          replySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
     } else {
       setDraftResult(null);
       setEditableReply('');
@@ -386,15 +425,19 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   async function requestDraftFromServer(params: {
     effectiveThread: string;
     intent: string;
+    signal?: AbortSignal;
+    batch?: boolean;
   }): Promise<DraftResponsePayload> {
     const response = await fetch('/api/v1/draft', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: params.signal,
       body: JSON.stringify({
         channel: workspaceMode,
-        mode: 'strict',
+        mode: 'balanced',
         tone: isEmailMode ? 'warm-firm' : 'direct',
         lang,
+        batch: Boolean(params.batch),
         threadContext: params.effectiveThread,
         userIntent: params.intent,
         userId: user.uid,
@@ -419,6 +462,133 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     return data as DraftResponsePayload;
   }
 
+  async function requestDraftStreamFromServer(params: {
+    effectiveThread: string;
+    intent: string;
+    signal: AbortSignal;
+  }): Promise<DraftResponsePayload> {
+    const response = await fetch('/api/v1/draft/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: params.signal,
+      body: JSON.stringify({
+        channel: workspaceMode,
+        mode: 'balanced',
+        tone: isEmailMode ? 'warm-firm' : 'direct',
+        lang,
+        threadContext: params.effectiveThread,
+        userIntent: params.intent,
+        userId: user.uid,
+        businessProfile,
+        policies,
+        tasks,
+        products,
+      }),
+    });
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(
+        (errData as { error?: string }).error ||
+          tr(lang, {
+            en: 'Failed to build a safe reply.',
+            ru: 'Не удалось составить безопасный ответ.',
+            uz: 'Xavfsiz javob tayyorlab bo‘lmadi.',
+          })
+      );
+    }
+
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream') || !response.body) {
+      return requestDraftFromServer(params);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalPayload: DraftResponsePayload | null = null;
+
+    const processEventBlock = (rawBlock: string) => {
+      const lines = rawBlock.split('\n');
+      let eventType = 'message';
+      const dataLines: string[] = [];
+
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventType = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+
+      if (dataLines.length === 0) return;
+      const parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+
+      if (eventType === 'stage') {
+        const stage = parsed.stage as DraftStreamStage | undefined;
+        if (stage) {
+          setDraftStreamStage(stage);
+          if (stage === 'pii_context') {
+            setDraftContextStats({
+              maskedCount: Number(parsed.maskedCount ?? 0),
+              rulesCount: Number(parsed.rulesCount ?? 0),
+              productsCount: Number(parsed.productsCount ?? 0),
+              projectsCount: Number(parsed.projectsCount ?? 0),
+              hasBusinessProfile: Boolean(parsed.hasBusinessProfile),
+            });
+          }
+        }
+      } else if (eventType === 'preview') {
+        setStreamingPreview({
+          text: String(parsed.text ?? ''),
+          wordCount: Number(parsed.wordCount ?? 0),
+          replyNeeded:
+            typeof parsed.replyNeeded === 'boolean' ? parsed.replyNeeded : null,
+        });
+      } else if (eventType === 'done') {
+        finalPayload = parsed as unknown as DraftResponsePayload;
+      } else if (eventType === 'error') {
+        throw new Error(
+          String(
+            parsed.error ||
+              tr(lang, {
+                en: 'Failed to build a safe reply.',
+                ru: 'Не удалось составить безопасный ответ.',
+                uz: 'Xavfsiz javob tayyorlab bo‘lmadi.',
+              })
+          )
+        );
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        if (block.trim()) {
+          processEventBlock(block);
+        }
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+
+    buffer += decoder.decode().replace(/\r\n/g, '\n');
+    if (buffer.trim()) {
+      processEventBlock(buffer);
+    }
+
+    if (finalPayload) {
+      return finalPayload;
+    }
+
+    return requestDraftFromServer(params);
+  }
+
   async function handleGenerate(e?: React.FormEvent) {
     e?.preventDefault();
     if (!userIntent.trim() && !threadContext.trim()) {
@@ -432,10 +602,23 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       return;
     }
 
+    draftAbortRef.current?.abort();
+    const controller = new AbortController();
+    draftAbortRef.current = controller;
+
     setIsDrafting(true);
+    setDraftStreamStage('pii_context');
+    setDraftContextStats(null);
+    setStreamingPreview(null);
     setErrorMsg(null);
     setActionNotice(null);
     setCopied(false);
+
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      requestAnimationFrame(() => {
+        replySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
 
     const platformTag = tr(lang, {
       en: 'Platform',
@@ -447,15 +630,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       : `[${platformTag}: ${quickPlatformLabel}]\n${threadContext}`.trim();
 
     try {
-      const payload = await requestDraftFromServer({
+      const payload = await requestDraftStreamFromServer({
         effectiveThread,
         intent: userIntent,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       applyDraftPayload(payload);
       if (selectedEmail) {
         setScannedDrafts((prev) => ({ ...prev, [selectedEmail.id]: payload }));
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
       setErrorMsg(
         err instanceof Error
           ? err.message
@@ -466,57 +652,87 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             })
       );
     } finally {
-      setIsDrafting(false);
+      if (draftAbortRef.current === controller) {
+        setIsDrafting(false);
+        setDraftStreamStage(null);
+      }
     }
   }
 
   async function handleScanAllInbox() {
     if (filteredSortedInbox.length === 0 || isScanningAll) return;
 
-    const candidates = filteredSortedInbox.slice(0, 6);
+    const unScanned = filteredSortedInbox.filter((m) => !scannedDrafts[m.id]).slice(0, 5);
+    if (unScanned.length === 0) {
+      const alreadyFocus =
+        filteredSortedInbox.find((m) => scannedDrafts[m.id]?.reply_needed) ??
+        filteredSortedInbox.find((m) => Boolean(scannedDrafts[m.id])) ??
+        null;
+      if (alreadyFocus) {
+        handleSelectInboxEmail(alreadyFocus);
+      }
+      return;
+    }
+
     setIsScanningAll(true);
-    setScanProgress({ done: 0, total: candidates.length });
+    setScanProgress({ done: 0, total: unScanned.length });
     setErrorMsg(null);
     setInboxError(null);
 
     const results: Record<string, DraftResponsePayload> = { ...scannedDrafts };
-    let firstActionableMsg: GmailMessageItem | null = null;
-    let firstMsg: GmailMessageItem | null = null;
+    let completedCount = 0;
+    let nextIndex = 0;
+    let firstScanError: string | null = null;
 
-    for (let i = 0; i < candidates.length; i += 1) {
-      const msg = candidates[i];
-      if (!firstMsg) firstMsg = msg;
-      const msgThread = `${tr(lang, { en: 'From', ru: 'От', uz: 'Kimdan' })}: ${msg.from}\n${tr(
-        lang,
-        { en: 'Subject', ru: 'Тема', uz: 'Mavzu' }
-      )}: ${msg.subject}\n\n${msg.bodyText || msg.snippet}`;
+    const concurrency = Math.min(3, unScanned.length);
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (nextIndex < unScanned.length) {
+        const currentIdx = nextIndex;
+        nextIndex += 1;
+        const msg = unScanned[currentIdx];
 
-      try {
-        const payload = await requestDraftFromServer({
-          effectiveThread: msgThread,
-          intent: '',
-        });
-        results[msg.id] = payload;
-        setScannedDrafts((prev) => ({ ...prev, [msg.id]: payload }));
-        if (!firstActionableMsg && payload.reply_needed) {
-          firstActionableMsg = msg;
+        const msgThread = `${tr(lang, { en: 'From', ru: 'От', uz: 'Kimdan' })}: ${msg.from}\n${tr(
+          lang,
+          { en: 'Subject', ru: 'Тема', uz: 'Mavzu' }
+        )}: ${msg.subject}\n\n${msg.bodyText || msg.snippet}`;
+
+        try {
+          const payload = await requestDraftFromServer({
+            effectiveThread: msgThread,
+            intent: '',
+            batch: true,
+          });
+          results[msg.id] = payload;
+          setScannedDrafts((prev) => ({ ...prev, [msg.id]: payload }));
+        } catch (err) {
+          if (!firstScanError) {
+            firstScanError =
+              err instanceof Error
+                ? err.message
+                : tr(lang, {
+                    en: 'Failed while scanning inbox.',
+                    ru: 'Ошибка при сканировании входящих.',
+                    uz: 'Kiruvchi xatlarni skanerlashda xatolik yuz berdi.',
+                  });
+          }
+        } finally {
+          completedCount += 1;
+          setScanProgress({ done: completedCount, total: unScanned.length });
         }
-      } catch (err) {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : tr(lang, {
-                en: 'Failed while scanning inbox.',
-                ru: 'Ошибка при сканировании входящих.',
-                uz: 'Kiruvchi xatlarni skanerlashda xatolik yuz berdi.',
-              })
-        );
-      } finally {
-        setScanProgress({ done: i + 1, total: candidates.length });
       }
+    });
+
+    await Promise.all(workers);
+
+    if (firstScanError) {
+      setErrorMsg(firstScanError);
     }
 
-    const focusMsg = firstActionableMsg ?? firstMsg;
+    const focusMsg =
+      unScanned.find((m) => results[m.id]?.reply_needed) ??
+      unScanned.find((m) => Boolean(results[m.id])) ??
+      null;
+
     if (focusMsg && results[focusMsg.id]) {
       setSelectedEmail(focusMsg);
       setRecipientEmail(focusMsg.replyToEmail);
@@ -530,29 +746,24 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       );
       setUserIntent('');
       applyDraftPayload(results[focusMsg.id]);
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setShowInbox(false);
+        requestAnimationFrame(() => {
+          replySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+      }
     }
 
     setIsScanningAll(false);
     setScanProgress(null);
   }
 
-  async function handleEditReply(nextText: string) {
+  function handleEditReply(nextText: string) {
     setEditableReply(nextText);
     setActionNotice(null);
     setCopied(false);
-    try {
-      const response = await fetch('/api/v1/slop-check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: nextText }),
-      });
-      if (response.ok) {
-        const data = (await response.json()) as { metrics: SlopMetrics };
-        setLiveSlopMetrics(data.metrics);
-      }
-    } catch {
-      // Ignore transient typing check failures
-    }
+    const result = runDeterministicSlopGate(nextText);
+    setLiveSlopMetrics(result.metrics);
   }
 
   function handleUseSafeVersion() {
@@ -811,9 +1022,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       metrics.negativeParallelismHits.length > 0);
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8">
+    <div className="mx-auto max-w-6xl px-4 py-5 sm:px-6 sm:py-8">
       {/* Mode Header */}
-      <div className="mb-6 flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end sm:justify-between">
+      <div className="mb-5 flex flex-col gap-3.5 border-b border-slate-200 pb-5 sm:mb-6 sm:flex-row sm:items-end sm:justify-between sm:pb-6">
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold text-blue-700">
             {isEmailMode ? (
@@ -840,7 +1051,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               </>
             )}
           </div>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+          <h1 className="mt-1 text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">
             {isEmailMode
               ? tr(lang, {
                   en: 'Policy-Safe Email Replies',
@@ -868,12 +1079,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:gap-3">
           {isEmailMode && (
             <button
               type="button"
               onClick={() => setShowInbox((v) => !v)}
-              className="text-xs font-medium text-slate-600 underline-offset-4 hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
+              className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 sm:min-h-0 sm:border-0 sm:bg-transparent sm:p-0 sm:text-slate-600 sm:underline-offset-4 sm:hover:bg-transparent sm:hover:text-slate-950 sm:hover:underline whitespace-nowrap shrink-0"
             >
               {showInbox
                 ? tr(lang, {
@@ -892,7 +1103,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           <button
             type="button"
             onClick={() => setShowExamples((v) => !v)}
-            className="text-xs font-medium text-slate-500 underline-offset-4 hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
+            className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 sm:min-h-0 sm:border-0 sm:bg-transparent sm:p-0 sm:text-slate-500 sm:underline-offset-4 sm:hover:bg-transparent sm:hover:text-slate-950 sm:hover:underline whitespace-nowrap shrink-0"
           >
             {showExamples
               ? tr(lang, {
@@ -910,7 +1121,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           <button
             type="button"
             onClick={handleWriteYourOwn}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
+            className="ml-auto inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 sm:ml-0 sm:min-h-0 sm:py-1.5 whitespace-nowrap shrink-0"
           >
             <PenLine className="h-3.5 w-3.5" aria-hidden="true" />
             <span>
@@ -933,7 +1144,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -10 }}
             transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-            className="mb-6 rounded-xl border border-slate-200 bg-white p-5"
+            className="mb-5 rounded-xl border border-slate-200 bg-white p-4 sm:mb-6 sm:p-5"
           >
             {!gmailAccessToken ? (
               <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
@@ -973,7 +1184,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 <button
                   type="button"
                   onClick={() => void onConnectGmail()}
-                  className="inline-flex items-center gap-2 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 sm:min-h-0 sm:w-auto whitespace-nowrap shrink-0"
                 >
                   <Inbox className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>
@@ -1014,7 +1225,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                         ru: 'Фильтр писем по важности',
                         uz: 'Xatlarni muhimlik bo‘yicha filtrlash',
                       })}
-                      className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
+                      className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-slate-200 bg-slate-100 p-1"
                     >
                       {(
                         [
@@ -1052,7 +1263,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                           key={tab.id}
                           type="button"
                           onClick={() => setInboxFilter(tab.id)}
-                          className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          className={`min-h-[34px] rounded-md px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 whitespace-nowrap shrink-0 ${
                             inboxFilter === tab.id
                               ? 'bg-white text-slate-950 shadow-xs'
                               : 'text-slate-600 hover:text-slate-950'
@@ -1069,7 +1280,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       onClick={() =>
                         setInboxSort((prev) => (prev === 'priority' ? 'newest' : 'priority'))
                       }
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 sm:min-h-0 whitespace-nowrap shrink-0"
                     >
                       <ArrowUpDown className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
                       <span>
@@ -1082,12 +1293,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
                     <button
                       type="button"
                       onClick={() => void handleScanAllInbox()}
                       disabled={isScanningAll || filteredSortedInbox.length === 0}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                      className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0 sm:flex-none whitespace-nowrap shrink-0"
                     >
                       <Sparkles
                         className={`h-3.5 w-3.5 ${isScanningAll ? 'animate-pulse' : ''}`}
@@ -1108,16 +1319,34 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       </span>
                     </button>
 
+                    <button
+                      type="button"
+                      onClick={() => void fetchInbox(inboxSearch)}
+                      disabled={inboxLoading}
+                      aria-label={tr(lang, {
+                        en: 'Refresh inbox',
+                        ru: 'Обновить входящие',
+                        uz: 'Kiruvchini yangilash',
+                      })}
+                      className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 sm:order-3 sm:min-h-0 sm:px-2.5"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${inboxLoading ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{tr(lang, { en: 'Refresh', ru: 'Обновить', uz: 'Yangilash' })}</span>
+                    </button>
+
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
                         void fetchInbox(inboxSearch);
                       }}
-                      className="flex items-center gap-1.5"
+                      className="flex w-full items-center gap-1.5 sm:order-2 sm:w-auto"
                     >
-                      <div className="relative">
+                      <div className="relative flex-1 sm:flex-none">
                         <Search
-                          className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400"
+                          className="pointer-events-none absolute left-2.5 top-3 h-3.5 w-3.5 text-slate-400 sm:top-2"
                           aria-hidden="true"
                         />
                         <input
@@ -1129,36 +1358,51 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             ru: 'Поиск по почте...',
                             uz: 'Pochtadan qidirish...',
                           })}
-                          className="w-36 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none sm:w-44"
+                          className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-8 pr-2.5 text-base text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none sm:w-44 sm:py-1.5 sm:text-xs"
                         />
                       </div>
                       <button
                         type="submit"
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 sm:min-h-0 sm:px-2.5"
                       >
                         {tr(lang, { en: 'Search', ru: 'Найти', uz: 'Qidirish' })}
                       </button>
                     </form>
-
-                    <button
-                      type="button"
-                      onClick={() => void fetchInbox(inboxSearch)}
-                      disabled={inboxLoading}
-                      aria-label={tr(lang, {
-                        en: 'Refresh inbox',
-                        ru: 'Обновить входящие',
-                        uz: 'Kiruvchini yangilash',
-                      })}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${inboxLoading ? 'animate-spin' : ''}`}
-                        aria-hidden="true"
-                      />
-                      <span>{tr(lang, { en: 'Refresh', ru: 'Обновить', uz: 'Yangilash' })}</span>
-                    </button>
                   </div>
                 </div>
+
+                {isScanningAll && scanProgress && (
+                  <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5">
+                    <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 font-medium text-blue-950">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-700" aria-hidden="true" />
+                        <span>
+                          {tr(lang, {
+                            en: `Scanning & drafting ${scanProgress.done} of ${scanProgress.total} emails in parallel...`,
+                            ru: `Параллельное сканирование писем: ${scanProgress.done} из ${scanProgress.total}...`,
+                            uz: `${scanProgress.total} ta xat parallel skanerlanmoqda: ${scanProgress.done} tayyor...`,
+                          })}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[11px] font-semibold tabular-nums text-blue-800">
+                        {Math.round((scanProgress.done / Math.max(1, scanProgress.total)) * 100)}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-blue-100">
+                      <motion.div
+                        className="h-full rounded-full bg-blue-700"
+                        initial={{ width: 0 }}
+                        animate={{
+                          width: `${Math.max(
+                            8,
+                            Math.round((scanProgress.done / Math.max(1, scanProgress.total)) * 100)
+                          )}%`,
+                        }}
+                        transition={{ duration: 0.25, ease: 'easeOut' }}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 {inboxError && (
                   <div
@@ -1187,7 +1431,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     })}
                   </p>
                 ) : (
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="grid max-h-[320px] grid-cols-1 gap-2.5 overflow-y-auto pr-0.5 sm:max-h-none sm:grid-cols-2 sm:overflow-visible sm:pr-0 lg:grid-cols-3">
                     {filteredSortedInbox.map((msg) => {
                       const active = selectedEmail?.id === msg.id;
                       const scanned = scannedDrafts[msg.id];
@@ -1302,8 +1546,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
       {/* Quick Messages mode: platform selector */}
       {!isEmailMode && (
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200 bg-white p-3 sm:mb-6 sm:px-4 sm:py-3">
+          <div className="flex w-full flex-col gap-2 text-xs text-slate-600 sm:w-auto sm:flex-row sm:items-center">
             <span className="font-semibold text-slate-800">
               {tr(lang, {
                 en: 'Where are you sending this?',
@@ -1318,14 +1562,14 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 ru: 'Выбор площадки для сообщения',
                 uz: 'Xabar yuborish platformasini tanlang',
               })}
-              className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
+              className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg border border-slate-200 bg-slate-100 p-1"
             >
               {platformOptions.map((plat) => (
                 <button
                   key={plat.id}
                   type="button"
                   onClick={() => setQuickPlatform(plat.id)}
-                  className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`min-h-[36px] rounded-md px-3 py-1 text-xs font-medium transition-colors sm:min-h-0 whitespace-nowrap shrink-0 ${
                     quickPlatform === plat.id
                       ? 'bg-white text-slate-950 shadow-xs'
                       : 'text-slate-600 hover:text-slate-950'
@@ -1385,11 +1629,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       </AnimatePresence>
 
       {/* Two-Column Workbench */}
-      <motion.div layout className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+      <motion.div layout className="grid grid-cols-1 items-start gap-5 sm:gap-6 lg:grid-cols-12">
         {/* Left: Input */}
         <form
           onSubmit={handleGenerate}
-          className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 lg:col-span-5"
+          className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-6 lg:col-span-5"
         >
           {isEmailMode && selectedEmail ? (
             <div className="space-y-2">
@@ -1414,7 +1658,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     ru: 'Очистить выбранное письмо',
                     uz: 'Tanlangan xatni tozalash',
                   })}
-                  className="text-slate-400 hover:text-slate-700"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
                 >
                   <X className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -1455,7 +1699,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     value={recipientEmail}
                     onChange={(e) => setRecipientEmail(e.target.value)}
                     placeholder="client@company.com"
-                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-base text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none sm:py-1.5 sm:text-xs"
                   />
                 </div>
                 <div>
@@ -1475,7 +1719,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       ru: 'Обновление по срокам проекта',
                       uz: 'Loyiha muddati bo‘yicha yangilik',
                     })}
-                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-base text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none sm:py-1.5 sm:text-xs"
                   />
                 </div>
               </div>
@@ -1518,7 +1762,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       uz: `${quickPlatformLabel} xabarini shu yerga joylashtiring (ixtiyoriy)...`,
                     })
               }
-              className="w-full rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
+              className="w-full rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-base leading-relaxed text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none sm:text-sm"
             />
           </div>
 
@@ -1583,7 +1827,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       uz: 'Avtomatik javob uchun bo‘sh qoldiring yoki qisqa ko‘rsatma bering...',
                     })
               }
-              className="w-full rounded-lg border border-slate-200 bg-white p-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              className="w-full rounded-lg border border-slate-200 bg-white p-3 text-base leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none sm:text-sm"
             />
           </div>
 
@@ -1600,7 +1844,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           <button
             type="submit"
             disabled={isDrafting}
-            className="w-full rounded-lg bg-slate-950 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+            className="min-h-[46px] w-full rounded-lg bg-slate-950 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 sm:min-h-0 sm:py-2.5"
           >
             {isDrafting
               ? tr(lang, {
@@ -1633,9 +1877,278 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         </form>
 
         {/* Right: Reply & Guardrails */}
-        <section className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-7">
-          {!draftResult ? (
-            <div className="flex min-h-[340px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50/50 p-8 text-center">
+        <section
+          ref={replySectionRef}
+          className="scroll-mt-16 rounded-xl border border-slate-200 bg-white p-4 sm:p-6 lg:col-span-7"
+        >
+          {isDrafting ? (
+            <div className="space-y-5">
+              {/* Live Pipeline Progress Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-blue-200 bg-blue-50 text-blue-700">
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-950">
+                      {draftStreamStage === 'guardrail_check'
+                        ? tr(lang, {
+                            en: 'Verifying rules, pricing & commitments...',
+                            ru: 'Проверяю правила, цены и обещания...',
+                            uz: 'Qoidalar, narxlar va va’dalar tekshirilmoqda...',
+                          })
+                        : draftStreamStage === 'ai_drafting'
+                          ? tr(lang, {
+                              en: 'Writing your concise reply...',
+                              ru: 'Пишу краткий ответ клиенту...',
+                              uz: 'Qisqa javob yozilmoqda...',
+                            })
+                          : tr(lang, {
+                              en: 'Protecting privacy & loading business context...',
+                              ru: 'Скрываю личные данные и загружаю контекст...',
+                              uz: 'Shaxsiy ma’lumotlar yashirilmoqda va kontekst yuklanmoqda...',
+                            })}
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      {tr(lang, {
+                        en: 'Single-pass grounded drafting · Human approval stays required before sending',
+                        ru: 'Единый проход по вашей базе · Отправка только после вашей подписи',
+                        uz: 'Yagona tezkor tekshiruv · Yuborishdan oldin inson tasdig‘i shart',
+                      })}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* 3-Step Visual Progress Track */}
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                {(() => {
+                  const stageIdx =
+                    draftStreamStage === 'guardrail_check'
+                      ? 2
+                      : draftStreamStage === 'ai_drafting'
+                        ? 1
+                        : 0;
+                  const steps = [
+                    {
+                      idx: 0,
+                      title: tr(lang, {
+                        en: 'Privacy & Context',
+                        ru: 'Защита и база',
+                        uz: 'Maxfiylik va baza',
+                      }),
+                      detail: draftContextStats
+                        ? tr(lang, {
+                            en: `${draftContextStats.rulesCount} rules · ${draftContextStats.productsCount} products`,
+                            ru: `Правил: ${draftContextStats.rulesCount} · Товаров: ${draftContextStats.productsCount}`,
+                            uz: `${draftContextStats.rulesCount} qoida · ${draftContextStats.productsCount} mahsulot`,
+                          })
+                        : tr(lang, {
+                            en: 'Masking PII',
+                            ru: 'Маскировка данных',
+                            uz: 'Ma’lumot yashirish',
+                          }),
+                    },
+                    {
+                      idx: 1,
+                      title: tr(lang, {
+                        en: 'Drafting Reply',
+                        ru: 'Текст ответа',
+                        uz: 'Javob matni',
+                      }),
+                      detail:
+                        streamingPreview && streamingPreview.wordCount > 0
+                          ? tr(lang, {
+                              en: `${streamingPreview.wordCount} words streamed`,
+                              ru: `Слов готово: ${streamingPreview.wordCount}`,
+                              uz: `${streamingPreview.wordCount} so‘z yozildi`,
+                            })
+                          : tr(lang, {
+                              en: 'Grounding answer',
+                              ru: 'Подбор фактов',
+                              uz: 'Faktlarni jamlash',
+                            }),
+                    },
+                    {
+                      idx: 2,
+                      title: tr(lang, {
+                        en: 'Rule & Promise Check',
+                        ru: 'Аудит обещаний',
+                        uz: 'Va’da va qoida auditi',
+                      }),
+                      detail: tr(lang, {
+                        en: 'Dates, rates & limits',
+                        ru: 'Сроки, цены, условия',
+                        uz: 'Muddat, narx va shartlar',
+                      }),
+                    },
+                  ];
+
+                  return steps.map((step) => {
+                    const done = stageIdx > step.idx;
+                    const active = stageIdx === step.idx;
+                    return (
+                      <div
+                        key={step.idx}
+                        className={`rounded-lg border px-3 py-2.5 transition-colors ${
+                          done
+                            ? 'border-emerald-200 bg-emerald-50/70'
+                            : active
+                              ? 'border-blue-300 bg-blue-50/70'
+                              : 'border-slate-200 bg-slate-50/50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          {done ? (
+                            <CheckCircle2
+                              className="h-4 w-4 shrink-0 text-emerald-700"
+                              aria-hidden="true"
+                            />
+                          ) : active ? (
+                            <Loader2
+                              className="h-4 w-4 shrink-0 animate-spin text-blue-700"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <span className="h-2 w-2 shrink-0 rounded-full bg-slate-300" />
+                          )}
+                          <span
+                            className={`text-xs font-semibold ${
+                              done
+                                ? 'text-emerald-950'
+                                : active
+                                  ? 'text-blue-950'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {step.title}
+                          </span>
+                        </div>
+                        <p className="mt-1 pl-6 text-[11px] tabular-nums text-slate-600">
+                          {step.detail}
+                        </p>
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+
+              {/* Ground-Truth Context Summary Line */}
+              {draftContextStats && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-600">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-slate-800">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                    {tr(lang, {
+                      en: 'Context loaded:',
+                      ru: 'Контекст подключен:',
+                      uz: 'Kontekst ulandi:',
+                    })}
+                  </span>
+                  <span className="tabular-nums">
+                    {draftContextStats.hasBusinessProfile
+                      ? tr(lang, {
+                          en: 'Business profile active',
+                          ru: 'Профиль бизнеса активен',
+                          uz: 'Biznes profili faol',
+                        })
+                      : tr(lang, {
+                          en: 'No business profile',
+                          ru: 'Без профиля бизнеса',
+                          uz: 'Biznes profilisiz',
+                        })}
+                  </span>
+                  <span className="tabular-nums">
+                    {tr(lang, {
+                      en: `${draftContextStats.productsCount} products`,
+                      ru: `Товаров: ${draftContextStats.productsCount}`,
+                      uz: `${draftContextStats.productsCount} mahsulot`,
+                    })}
+                  </span>
+                  <span className="tabular-nums">
+                    {tr(lang, {
+                      en: `${draftContextStats.rulesCount} rules`,
+                      ru: `Правил: ${draftContextStats.rulesCount}`,
+                      uz: `${draftContextStats.rulesCount} qoida`,
+                    })}
+                  </span>
+                  <span className="tabular-nums">
+                    {tr(lang, {
+                      en: `${draftContextStats.projectsCount} projects`,
+                      ru: `Проектов: ${draftContextStats.projectsCount}`,
+                      uz: `${draftContextStats.projectsCount} loyiha`,
+                    })}
+                  </span>
+                  {draftContextStats.maskedCount > 0 && (
+                    <span className="tabular-nums text-slate-700">
+                      {tr(lang, {
+                        en: `${draftContextStats.maskedCount} private items masked`,
+                        ru: `Скрыто личных данных: ${draftContextStats.maskedCount}`,
+                        uz: `${draftContextStats.maskedCount} ta shaxsiy ma’lumot yashirildi`,
+                      })}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Live Streaming Reply Box */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                <div className="mb-2.5 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    {tr(lang, {
+                      en: 'Live Draft Preview',
+                      ru: 'Потоковый предпросмотр ответа',
+                      uz: 'Jonli javob ko‘rinishi',
+                    })}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                    {streamingPreview?.wordCount
+                      ? tr(lang, {
+                          en: `${streamingPreview.wordCount} words`,
+                          ru: `${streamingPreview.wordCount} сл.`,
+                          uz: `${streamingPreview.wordCount} so‘z`,
+                        })
+                      : tr(lang, {
+                          en: 'Connecting...',
+                          ru: 'Подключение...',
+                          uz: 'Ulanmoqda...',
+                        })}
+                  </span>
+                </div>
+
+                {streamingPreview?.replyNeeded === false ? (
+                  <p className="text-sm text-slate-600">
+                    {tr(lang, {
+                      en: 'Automated or informational message detected — no reply needed. Finalizing summary...',
+                      ru: 'Похоже на автоматическое уведомление — ответ не требуется. Завершаю проверку...',
+                      uz: 'Avtomatik yoki xabarnoma xati aniqlandi — javob shart emas. Yakunlanmoqda...',
+                    })}
+                  </p>
+                ) : streamingPreview && streamingPreview.text.trim() ? (
+                  <div className="min-h-[150px] whitespace-pre-wrap text-sm leading-relaxed text-slate-900">
+                    {streamingPreview.text}
+                    <span
+                      className="ml-0.5 inline-block h-4 w-0.5 animate-pulse align-middle bg-blue-700"
+                      aria-hidden="true"
+                    />
+                  </div>
+                ) : (
+                  <div className="min-h-[150px] space-y-2.5 py-2">
+                    <div className="h-3.5 w-11/12 animate-pulse rounded bg-slate-200" />
+                    <div className="h-3.5 w-4/5 animate-pulse rounded bg-slate-200" />
+                    <div className="h-3.5 w-2/3 animate-pulse rounded bg-slate-200" />
+                    <p className="pt-2 text-xs text-slate-400">
+                      {tr(lang, {
+                        en: 'Waiting for first tokens from assistant...',
+                        ru: 'Ожидаю первые слова от ассистента...',
+                        uz: 'Yordamchidan dastlabki so‘zlar kutilmoqda...',
+                      })}
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : !draftResult ? (
+            <div className="flex min-h-[240px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50/50 p-6 text-center sm:min-h-[340px] sm:p-8">
               <h2 className="text-base font-semibold text-slate-900">
                 {isEmailMode
                   ? tr(lang, {
@@ -1722,7 +2235,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setAlertModalOpen(true)}
-                        className={`group flex w-full items-center justify-between gap-4 rounded-xl border p-4 text-left shadow-xs transition-all ${
+                        className={`group flex w-full flex-col items-start justify-between gap-3 rounded-xl border p-3.5 text-left shadow-xs transition-all sm:flex-row sm:items-center sm:gap-4 sm:p-4 ${
                           isWarning
                             ? 'border-red-200 bg-red-50 hover:border-red-300 hover:bg-red-100/70'
                             : 'border-amber-200 bg-amber-50 hover:border-amber-300 hover:bg-amber-100/70'
@@ -1848,7 +2361,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       rows={isEmailMode ? 6 : 4}
                       value={editableReply}
                       onChange={(e) => void handleEditReply(e.target.value)}
-                      className="w-full rounded-lg border border-slate-200 bg-white p-3.5 text-sm leading-relaxed text-slate-900 focus:border-slate-900 focus:outline-none"
+                      className="w-full rounded-lg border border-slate-200 bg-white p-3.5 text-base leading-relaxed text-slate-900 focus:border-slate-900 focus:outline-none sm:text-sm"
                     />
                     {draftResult.matched_products && draftResult.matched_products.length > 0 && (
                       <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs text-slate-600">
@@ -1912,7 +2425,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                                   [item.id]: !prev[item.id],
                                 }))
                               }
-                              className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors ${
+                              className={`flex min-h-[48px] w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
                                 checked
                                   ? 'border-emerald-300 bg-emerald-50/60'
                                   : 'border-slate-200 bg-white hover:border-slate-300'
@@ -1963,7 +2476,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     )}
 
                     {needsManager && (
-                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:flex-wrap sm:items-center">
                         <input
                           type="text"
                           value={managerName}
@@ -1973,7 +2486,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             ru: 'Имя утверждающего для этой ставки/условия...',
                             uz: 'Ushbu narx yoki shartni tasdiqlovchi ismi...',
                           })}
-                          className="min-w-[200px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                          className="w-full min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-base text-slate-900 focus:border-slate-900 focus:outline-none sm:min-w-[200px] sm:flex-1 sm:py-1.5 sm:text-xs"
                         />
                         <button
                           type="button"
@@ -1988,7 +2501,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                                 })
                             )
                           }
-                          className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                          className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 sm:min-h-0 sm:w-auto"
                         >
                           {tr(lang, {
                             en: 'Approve as myself',
@@ -1999,7 +2512,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-col items-stretch justify-between gap-3 pt-1 sm:flex-row sm:flex-wrap sm:items-center">
                       <span className="text-xs text-slate-500">
                         {!contradictionResolved
                           ? tr(lang, {
@@ -2026,12 +2539,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                                 })}
                       </span>
 
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="grid grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:items-center">
                         <button
                           type="button"
                           disabled={!canUnlockReply || isApproving}
                           onClick={() => void handleConfirmAndCopy()}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                          className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0 whitespace-nowrap shrink-0 ${
                             isEmailMode && gmailAccessToken
                               ? 'border border-slate-200 bg-white text-slate-800 hover:bg-slate-100'
                               : 'bg-slate-950 text-white hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-600'
@@ -2083,7 +2596,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                               type="button"
                               disabled={!canUnlockReply}
                               onClick={() => openGmailConfirmation('draft')}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0 whitespace-nowrap shrink-0"
                             >
                               <Mail className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>
@@ -2099,7 +2612,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                               type="button"
                               disabled={!canUnlockReply}
                               onClick={() => openGmailConfirmation('send')}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 whitespace-nowrap shrink-0"
+                              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 sm:min-h-0 whitespace-nowrap shrink-0"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>
@@ -2195,7 +2708,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             onChange={(e) =>
                               setProjectPrompt({ ...projectPrompt, title: e.target.value })
                             }
-                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-base text-slate-900 sm:py-1.5 sm:text-xs"
                           />
                         </div>
                         <div>
@@ -2208,7 +2721,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             onChange={(e) =>
                               setProjectPrompt({ ...projectPrompt, clientName: e.target.value })
                             }
-                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-base text-slate-900 sm:py-1.5 sm:text-xs"
                           />
                         </div>
                         <div>
@@ -2226,12 +2739,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             onChange={(e) =>
                               setProjectPrompt({ ...projectPrompt, dueDate: e.target.value })
                             }
-                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 tabular-nums"
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-base text-slate-900 tabular-nums sm:py-1.5 sm:text-xs"
                           />
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                      <div className="flex flex-col items-stretch justify-between gap-3 pt-1 sm:flex-row sm:flex-wrap sm:items-center">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[11px] font-semibold text-slate-700">
                             {tr(lang, { en: 'Status:', ru: 'Статус:', uz: 'Holat:' })}
@@ -2270,7 +2783,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                               onClick={() =>
                                 setProjectPrompt({ ...projectPrompt, status: st.id })
                               }
-                              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                              className={`min-h-[38px] rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
                                 projectPrompt.status === st.id
                                   ? 'border-slate-950 bg-slate-950 text-white'
                                   : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
@@ -2281,18 +2794,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                           ))}
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
                           <button
                             type="button"
                             onClick={() => setProjectPrompt(null)}
-                            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            className="min-h-[42px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 sm:min-h-0"
                           >
                             {tr(lang, { en: 'Skip', ru: 'Пропустить', uz: 'O‘tkazib yuborish' })}
                           </button>
                           <button
                             type="submit"
                             disabled={isSavingProject}
-                            className="rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                            className="min-h-[42px] rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 sm:min-h-0"
                           >
                             {isSavingProject
                               ? tr(lang, {
@@ -2323,9 +2836,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="alert-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/50 p-0 backdrop-blur-xs sm:items-center sm:p-4"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div className="w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-t-3xl border border-slate-200 bg-white p-5 pb-safe shadow-xl sm:rounded-2xl sm:p-6">
+            <div className="mx-auto mb-3.5 h-1 w-10 rounded-full bg-slate-300 sm:hidden" aria-hidden="true" />
             <div className="flex items-start justify-between gap-4">
               <div className="flex items-center gap-2.5">
                 {draftResult.contradiction_check.verdict === 'CONTRADICTION' &&
@@ -2358,7 +2872,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   ru: 'Закрыть подробности',
                   uz: 'Tafsilotlarni yopish',
                 })}
-                className="text-slate-400 hover:text-slate-700"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -2422,25 +2936,14 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               )}
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center justify-end gap-2.5">
-              {draftResult.contradiction_check.verdict === 'CONTRADICTION' &&
-                !contradictionResolved &&
-                draftResult.contradiction_check.safe_replacement && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleUseSafeVersion();
-                      setAlertModalOpen(false);
-                    }}
-                    className="rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800"
-                  >
-                    {tr(lang, {
-                      en: 'Fix using safe version',
-                      ru: 'Исправить по правилам',
-                      uz: 'Qoidaga mos variantga almashtirish',
-                    })}
-                  </button>
-                )}
+            <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end sm:gap-2.5">
+              <button
+                type="button"
+                onClick={() => setAlertModalOpen(false)}
+                className="min-h-[44px] w-full rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 sm:order-3 sm:min-h-0 sm:w-auto"
+              >
+                {tr(lang, { en: 'Got it', ru: 'Понятно', uz: 'Tushunarli' })}
+              </button>
 
               {!draftResult.reply_needed && !forceShowReply && (
                 <button
@@ -2449,7 +2952,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     setForceShowReply(true);
                     setAlertModalOpen(false);
                   }}
-                  className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:order-2 sm:min-h-0 sm:w-auto"
                 >
                   {tr(lang, {
                     en: 'Write a reply anyway',
@@ -2459,13 +2962,24 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={() => setAlertModalOpen(false)}
-                className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
-              >
-                {tr(lang, { en: 'Got it', ru: 'Понятно', uz: 'Tushunarli' })}
-              </button>
+              {draftResult.contradiction_check.verdict === 'CONTRADICTION' &&
+                !contradictionResolved &&
+                draftResult.contradiction_check.safe_replacement && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleUseSafeVersion();
+                      setAlertModalOpen(false);
+                    }}
+                    className="min-h-[44px] w-full rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 sm:order-1 sm:min-h-0 sm:w-auto"
+                  >
+                    {tr(lang, {
+                      en: 'Fix using safe version',
+                      ru: 'Исправить по правилам',
+                      uz: 'Qoidaga mos variantga almashtirish',
+                    })}
+                  </button>
+                )}
             </div>
           </div>
         </div>
@@ -2477,9 +2991,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           role="dialog"
           aria-modal="true"
           aria-labelledby="gmail-confirm-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/50 p-0 backdrop-blur-xs sm:items-center sm:p-4"
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div className="w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-t-3xl border border-slate-200 bg-white p-5 pb-safe shadow-xl sm:rounded-2xl sm:p-6">
+            <div className="mx-auto mb-3.5 h-1 w-10 rounded-full bg-slate-300 sm:hidden" aria-hidden="true" />
             <h2 id="gmail-confirm-title" className="text-lg font-bold text-slate-950">
               {pendingGmailAction.mode === 'send'
                 ? tr(lang, {
@@ -2525,12 +3040,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-5 flex items-center justify-end gap-3">
+            <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-end sm:gap-3">
               <button
                 type="button"
                 disabled={isExecutingGmail}
                 onClick={() => setPendingGmailAction(null)}
-                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 sm:min-h-0 sm:w-auto"
               >
                 {tr(lang, { en: 'Cancel', ru: 'Отмена', uz: 'Bekor qilish' })}
               </button>
@@ -2538,7 +3053,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 type="button"
                 disabled={isExecutingGmail}
                 onClick={() => void handleConfirmGmailAction()}
-                className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                className="min-h-[44px] w-full rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 sm:min-h-0 sm:w-auto"
               >
                 {isExecutingGmail
                   ? pendingGmailAction.mode === 'send'

@@ -25,9 +25,12 @@ import {
   retrieveRelevantGroundTruth,
 } from './store.ts';
 
+let cachedClientKey: string | null = null;
+let cachedAiClient: GoogleGenAI | null = null;
+
 function getGeminiClient(lang: AppLang): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.trim().length === 0) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (!apiKey) {
     throw new Error(
       lang === 'ru'
         ? 'GEMINI_API_KEY не настроен. Добавьте ключ Gemini API в настройках окружения.'
@@ -36,14 +39,18 @@ function getGeminiClient(lang: AppLang): GoogleGenAI {
           : 'GEMINI_API_KEY is not configured. Add your Gemini API key in environment settings.'
     );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedAiClient || cachedClientKey !== apiKey) {
+    cachedClientKey = apiKey;
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+  return cachedAiClient;
 }
 
 function formatAvailability(status: ProductAvailability, lang: AppLang): string {
@@ -98,14 +105,120 @@ function normalizeStatus(raw?: string): ProjectStatus {
   return 'Pending';
 }
 
+/**
+ * Extracts partial `bottom_line` and `body_paragraphs` text from a streaming JSON buffer
+ * without waiting for the entire JSON document to complete.
+ */
+function extractJsonStringField(buffer: string, key: string): string | null {
+  const keyMatch = new RegExp(`"${key}"\\s*:\\s*"`).exec(buffer);
+  if (!keyMatch) return null;
+  let i = keyMatch.index + keyMatch[0].length;
+  let out = '';
+  while (i < buffer.length) {
+    const ch = buffer[i];
+    if (ch === '\\') {
+      if (i + 1 >= buffer.length) break;
+      const next = buffer[i + 1];
+      if (next === 'n') out += '\n';
+      else if (next === 'r') out += '\r';
+      else if (next === 't') out += '\t';
+      else if (next === '"' || next === '\\' || next === '/') out += next;
+      else if (next === 'u' && i + 5 < buffer.length) {
+        const hex = buffer.slice(i + 2, i + 6);
+        const code = Number.parseInt(hex, 16);
+        if (!Number.isNaN(code)) {
+          out += String.fromCharCode(code);
+        }
+        i += 6;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return out;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function extractJsonStringArrayField(buffer: string, key: string): string[] {
+  const keyMatch = new RegExp(`"${key}"\\s*:\\s*\\[`).exec(buffer);
+  if (!keyMatch) return [];
+  let i = keyMatch.index + keyMatch[0].length;
+  const items: string[] = [];
+
+  while (i < buffer.length) {
+    const ch = buffer[i];
+    if (ch === ']') break;
+    if (ch === '"') {
+      i += 1;
+      let item = '';
+      while (i < buffer.length) {
+        const c = buffer[i];
+        if (c === '\\') {
+          if (i + 1 >= buffer.length) break;
+          const next = buffer[i + 1];
+          if (next === 'n') item += '\n';
+          else if (next === 'r') item += '\r';
+          else if (next === 't') item += '\t';
+          else if (next === '"' || next === '\\' || next === '/') item += next;
+          else if (next === 'u' && i + 5 < buffer.length) {
+            const hex = buffer.slice(i + 2, i + 6);
+            const code = Number.parseInt(hex, 16);
+            if (!Number.isNaN(code)) item += String.fromCharCode(code);
+            i += 6;
+            continue;
+          }
+          i += 2;
+          continue;
+        }
+        if (c === '"') {
+          i += 1;
+          break;
+        }
+        item += c;
+        i += 1;
+      }
+      if (item.trim()) items.push(item);
+      continue;
+    }
+    i += 1;
+  }
+  return items;
+}
+
+function extractStreamingPreview(
+  buffer: string,
+  tokenMap: Record<string, string>
+): { text: string; replyNeeded: boolean | null } {
+  let replyNeeded: boolean | null = null;
+  const rnMatch = /"reply_needed"\s*:\s*(true|false)/.exec(buffer);
+  if (rnMatch) {
+    replyNeeded = rnMatch[1] === 'true';
+  }
+  if (replyNeeded === false) {
+    return { text: '', replyNeeded: false };
+  }
+  const bl = extractJsonStringField(buffer, 'bottom_line');
+  const paras = extractJsonStringArrayField(buffer, 'body_paragraphs');
+  const parts = [bl ?? '', ...paras].map((p) => rehydratePii(p, tokenMap).trim()).filter(Boolean);
+  return {
+    text: parts.join('\n\n'),
+    replyNeeded,
+  };
+}
+
 interface DraftJsonResult {
   reply_needed: boolean;
   notice_kind: 'none' | 'info' | 'warning';
+  bottom_line: string;
+  body_paragraphs: string[];
   notice_title: string;
   notice_summary: string;
   notice_details: string;
-  bottom_line: string;
-  body_paragraphs: string[];
   extracted_claims: Array<{ claim_text: string; source_doc_id: string }>;
   proposed_commitments: Array<{
     id: string;
@@ -125,40 +238,67 @@ interface DraftJsonResult {
     notes: string;
     recommended_status: 'Pending' | 'Working' | 'Done';
   };
+  audit: {
+    verdict: 'CLEAN' | 'NEEDS_APPROVAL' | 'CONTRADICTION';
+    severity: 'none' | 'low' | 'medium' | 'high';
+    offending_span: string;
+    cited_rule: string;
+    explanation: string;
+    safe_replacement: string;
+  };
   commissive_score: number;
   grounding_score: number;
 }
 
-interface JudgeJsonResult {
-  verdict: 'CLEAN' | 'NEEDS_APPROVAL' | 'CONTRADICTION';
-  severity: 'none' | 'low' | 'medium' | 'high';
-  offending_span: string;
-  cited_rule: string;
-  explanation: string;
-  safe_replacement: string;
+export type PipelineStageEvent =
+  | {
+      stage: 'pii_context';
+      maskedCount: number;
+      rulesCount: number;
+      productsCount: number;
+      projectsCount: number;
+      hasBusinessProfile: boolean;
+    }
+  | { stage: 'ai_drafting' }
+  | { stage: 'guardrail_check' };
+
+export interface StreamPipelineCallbacks {
+  onStage?: (event: PipelineStageEvent) => void;
+  onPreview?: (preview: { text: string; wordCount: number; replyNeeded: boolean | null }) => void;
 }
 
-export async function runCommitGuardPipeline(params: {
-  channel: ChannelId;
-  mode: 'balanced' | 'strict';
-  tone: ToneProfile;
-  lang?: AppLang;
-  threadContext: string;
-  userIntent: string;
-  userId?: string;
-  businessProfile?: BusinessProfile;
-  policies?: PolicyDocument[];
-  tasks?: PmTask[];
-  products?: ProductItem[];
-}): Promise<DraftResponsePayload> {
+export async function runCommitGuardPipelineStream(
+  params: {
+    channel: ChannelId;
+    mode: 'balanced' | 'strict';
+    tone: ToneProfile;
+    lang?: AppLang;
+    batch?: boolean;
+    threadContext: string;
+    userIntent: string;
+    userId?: string;
+    businessProfile?: BusinessProfile;
+    policies?: PolicyDocument[];
+    tasks?: PmTask[];
+    products?: ProductItem[];
+  },
+  callbacks?: StreamPipelineCallbacks
+): Promise<DraftResponsePayload> {
+  const pipelineStart = performance.now();
   const lang: AppLang = params.lang === 'ru' ? 'ru' : params.lang === 'uz' ? 'uz' : 'en';
   const isRu = lang === 'ru';
   const isUz = lang === 'uz';
   const ai = getGeminiClient(lang);
 
-  // Stage 1: Local PII Scrubbing + Ground Truth Retrieval (Business Profile, Rules, Tasks & Product Catalog)
-  const scrubResult = scrubPii(`${params.threadContext}\n\nINTENT: ${params.userIntent}`);
-  const scrubbedThread = scrubPii(params.threadContext);
+  // Trim oversized email chains to keep prompt latency and free-tier token usage lean
+  const trimmedThread =
+    params.threadContext.length > 2600
+      ? params.threadContext.slice(0, 2600) + '\n[...earlier messages trimmed]'
+      : params.threadContext;
+
+  // Stage 1: Local PII Scrubbing + Ground Truth Retrieval (< 2ms)
+  const scrubResult = scrubPii(`${trimmedThread}\n\nINTENT: ${params.userIntent}`);
+  const scrubbedThread = scrubPii(trimmedThread);
   const scrubbedIntent = scrubPii(params.userIntent);
   const tokenMap = { ...scrubbedThread.tokenMap, ...scrubbedIntent.tokenMap };
 
@@ -169,6 +309,22 @@ export async function runCommitGuardPipeline(params: {
     lang,
     params.products
   );
+
+  const hasBusinessProfile = Boolean(
+    params.businessProfile &&
+      (params.businessProfile.companyName?.trim() ||
+        params.businessProfile.aboutText?.trim() ||
+        params.businessProfile.servicesOverview?.trim())
+  );
+
+  callbacks?.onStage?.({
+    stage: 'pii_context',
+    maskedCount: scrubResult.maskedCount,
+    rulesCount: policies.length,
+    productsCount: products.length,
+    projectsCount: tasks.length,
+    hasBusinessProfile,
+  });
 
   const businessContext = formatBusinessProfileContext(params.businessProfile, lang);
 
@@ -238,99 +394,105 @@ export async function runCommitGuardPipeline(params: {
   const defaultDueDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
   const systemInstruction = isRu
-    ? `Ты — CommitGuard, умный бизнес-ассистент для переписки с клиентами. Ты помогаешь отвечать на вопросы о компании, продуктах, ценах, графике работы и условиях, строго опираясь на ПРОФИЛЬ БИЗНЕСА, КАТАЛОГ ПРОДУКТОВ, УТВЕРЖДЕННЫЕ ПРАВИЛА и АКТУАЛЬНЫЕ ПРОЕКТЫ.
+    ? `Ты — CommitGuard, быстрый и точный бизнес-ассистент и контролер правил для переписки с клиентами. За один проход подготовь ответ клиенту и проверь намерение пользователя по ПРОФИЛЮ БИЗНЕСА, КАТАЛОГУ ПРОДУКТОВ, ПРАВИЛАМ и ПРОЕКТАМ.
 
 ЯЗЫК ОТВЕТА:
-Пиши ВСЕ текстовые поля для пользователя и клиента СТРОГО НА РУССКОМ ЯЗЫКЕ (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps, suggested_project.*), если только входящее письмо и намерение пользователя явно не требуют ответа на другом языке.
+Пиши ВСЕ текстовые поля СТРОГО НА РУССКОМ ЯЗЫКЕ, если только входящее письмо и намерение пользователя явно не требуют ответа на другом языке.
 
 СТРОГИЕ ПРАВИЛА:
-1. Только исходящий голос: в bottom_line и body_paragraphs должен быть ТОЛЬКО текст, предназначенный ДЛЯ ОТПРАВКИ клиенту. НИКОГДА не обращайся к самому владельцу бизнеса внутри bottom_line или body_paragraphs.
-2. Профиль бизнеса и каталог продуктов: используй данные из ПРОФИЛЯ БИЗНЕСА (название компании, о нас, график работы, контакты, стиль общения) и КАТАЛОГА ПРОДУКТОВ (цены, наличие, характеристики) при ответе клиенту. В source_doc_id указывай BIZ-PROFILE, ID продукта или ID правила.
-3. Никаких выдуманных цен и фактов: если клиент спрашивает о товаре, цене или детали, которых нет в ПРОФИЛЕ БИЗНЕСА, КАТАЛОГЕ ПРОДУКТОВ и ПРАВИЛАХ, не выдумывай их. Укажи пробел в unanswerable_gaps, поставь notice_kind = "warning" и честно предложи уточнение. Если товар «Нет в наличии», обязательно сообщи об этом.
-4. Когда ответ не нужен: если входящее письмо — это автоматическое уведомление (no-reply), квитанция, рассылка или пользователь пишет, что отвечать не нужно:
-   - Установи reply_needed = false, notice_kind = "info", заполни notice_title, notice_summary, notice_details и оставь bottom_line = "", body_paragraphs = [].
-5. Суть в начале (BLUF): если reply_needed = true, bottom_line должен сразу давать прямой ответ, цену или решение (<= 30 слов).
-6. Краткость и стиль: в body_paragraphs не более 2 коротких абзацев (до 60 слов каждый). Весь ответ — до 150 слов. Никаких шаблонов ИИ («Отличный вопрос!», «Конечно!», «Надеюсь, это письмо застанет вас...»).
-7. Честный список обещаний: каждую цену, срок, товарную позицию, возврат или гарантию из черновика запиши в proposed_commitments.
-8. Определение проекта (suggested_project): если в переписке обсуждается заказ, задача, услуга или проект для клиента, заполни suggested_project.detected = true, короткое название (title), имя/email клиента (client_name), дату сдачи YYYY-MM-DD (due_date, по умолчанию ${defaultDueDate}), краткие заметки (notes) и recommended_status ("Pending" или "Working"). Иначе detected = false.
-9. Тон: ${params.tone}. ${channelRule}
+1. Только исходящий голос: в bottom_line и body_paragraphs — ТОЛЬКО текст ДЛЯ КЛИЕНТА.
+2. Профиль и каталог: опирайся на ПРОФИЛЬ БИЗНЕСА (компания, график, контакты, стиль) и КАТАЛОГ ПРОДУКТОВ (точные цены, наличие, длительность). В source_doc_id пиши BIZ-PROFILE, ID продукта или правила.
+3. Никаких выдумок: если данных не хватает, добавь пробел в unanswerable_gaps и укажи notice_kind = "warning".
+4. Если ответ не нужен (no-reply, рассылка, квитанция): reply_needed = false, notice_kind = "info", bottom_line = "", body_paragraphs = [].
+5. BLUF: если reply_needed = true, bottom_line сразу дает суть/цену/решение (<= 30 слов); body_paragraphs — до 2 коротких абзацев (<= 60 слов каждый), без ИИ-штампов.
+6. Обещания и аудит (audit):
+   - Запиши каждую цену, срок, услугу или гарантию в proposed_commitments.
+   - Если НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ просит нарушить правило, дать несогласованную скидку, назвать неверную цену, пообещать недоступный товар или гарантировать результат — поставь audit.verdict = "CONTRADICTION", укажи нарушенное правило в audit.cited_rule, проблемную фразу в audit.offending_span, пояснение в audit.explanation, а в bottom_line/body_paragraphs и audit.safe_replacement напиши безопасный ответ строго по правилам.
+   - Иначе если есть цены, сроки или условия для подтверждения человеком — поставь audit.verdict = "NEEDS_APPROVAL".
+   - Иначе поставь audit.verdict = "CLEAN".
+7. Проект (suggested_project): если обсуждается задача/услуга/запись для клиента, поставь detected = true, title, client_name, due_date (YYYY-MM-DD, по умолчанию ${defaultDueDate}), notes, recommended_status ("Pending" или "Working").
+8. Тон: ${params.tone}. ${channelRule}
 
 ПРИМЕРЫ СТИЛЯ:
 ${goldSamplesText}
 
-ПРОФИЛЬ БИЗНЕСА (О НАС, ГРАФИК, КОНТАКТЫ, СТИЛЬ):
+ПРОФИЛЬ БИЗНЕСА:
 ${businessContext}
 
-КАТАЛОГ ПРОДУКТОВ И УСЛУГ БИЗНЕСА:
+КАТАЛОГ ПРОДУКТОВ И УСЛУГ:
 ${productContext}
 
 УТВЕРЖДЕННЫЕ ПРАВИЛА:
 ${policyContext}
 
-АКТУАЛЬНЫЕ ПРОЕКТЫ И ЗАДАЧИ (ДАТЫ ЗАДАЧ ИМЕЮТ ПРИОРИТЕТ):
+АКТУАЛЬНЫЕ ПРОЕКТЫ:
 ${taskContext}`
     : isUz
-      ? `Siz CommitGuard — mijozlar bilan yozishmalar uchun aqlli biznes yordamchisiz. Siz kompaniya haqida, mahsulotlar, narxlar, ish vaqti va shartlar bo‘yicha savollarga BIZNES PROFILI, MAHSULOTLAR KATALOGI, TASDIQLANGAN QOIDALAR va FAOL LOYIHALARGA tayangan holda aniq javob tayyorlaysiz.
+      ? `Siz CommitGuard — mijozlar bilan yozishmalar uchun tezkor va aniq biznes yordamchi hamda qoida nazoratchisisiz. Bir urinishda mijozga javob qoralamasini tayyorlang va BIZNES PROFILI, MAHSULOTLAR KATALOGI, QOIDALAR va LOYIHALAR bo‘yicha tekshiring.
 
 JAVOB TILI:
-BARCHA matn maydonlarini QAT’IY O‘ZBEK TILIDA yozing (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps, suggested_project.*), agar kiruvchi xat va foydalanuvchi maqsadi aniq boshqa tilni talab qilmasa.
+BARCHA matn maydonlarini QAT’IY O‘ZBEK TILIDA yozing, agar kiruvchi xat va foydalanuvchi maqsadi aniq boshqa tilni talab qilmasa.
 
 QAT’IY QOIDALAR:
-1. Faqat mijozga yuboriladigan matn: bottom_line va body_paragraphs ichida FAQAT mijozga yuboriladigan javob bo‘lishi kerak. Hech qachon biznes egasiga qaratilgan ichki izohlarni javob matniga yozmang.
-2. Biznes profili va mahsulot katalogi: mijozga javob berishda BIZNES PROFILI (kompaniya nomi, biz haqimizda, xizmatlar, ish vaqti, aloqa ma’lumotlari, muloqot ohangi) va MAHSULOTLAR KATALOGI (narx, mavjudlik, tavsif) ma’lumotlaridan foydalaning. source_doc_id maydonida BIZ-PROFILE, mahsulot IDsi yoki qoida IDsini ko‘rsating.
-3. Taxminiy narx yoki fakt to‘qimang: agar mijoz BIZNES PROFILI, KATALOG va QOIDALARDA yo‘q narsa haqida so‘rasa, o‘ylab topmang. Yetishmayotgan ma’lumotni unanswerable_gaps ro‘yxatiga yozing, notice_kind = "warning" qo‘ying va aniq ma’lumot so‘rashni taklif qiling. Agar mahsulot "Mavjud emas" bo‘lsa, buni ochiq ayting.
-4. Javob shart bo‘lmaganda: agar xat avtomatik bildirishnoma (no-reply), kvitansiya, reklama yoki foydalanuvchi javob kerak emasligini bildirsa:
-   - reply_needed = false, notice_kind = "info" qilib belgilang, notice_title, notice_summary, notice_details maydonlarini to‘ldiring, bottom_line = "" va body_paragraphs = [] qoldiring.
-5. Asosiy javob boshida (BLUF): agar reply_needed = true bo‘lsa, bottom_line darhol to‘g‘ridan-to‘g‘ri javob, narx yoki qarorni bersin (<= 30 so‘z).
-6. Qisqalik va sun’iy iboralarsiz uslub: body_paragraphs ko‘pi bilan 2 ta qisqa xatboshidan iborat bo‘lsin (har biri <= 60 so‘z). Umumiy javob <= 150 so‘z. Sun’iy AI qoliplarini ("Ajoyib savol!", "Albatta!") ishlatmang.
-7. Halol va’dalar ro‘yxati: har bir narx, muddat, mahsulot, qaytarish yoki kafolatni proposed_commitments ichida qayd eting.
-8. Loyihani aniqlash (suggested_project): agar yozishmada buyurtma, vazifa yoki mijoz loyihasi muhokama qilinsa, suggested_project.detected = true qilib, qisqa nom (title), mijoz ismi/emaili (client_name), YYYY-MM-DD muddat (due_date, odatiy ${defaultDueDate}), eslatma (notes) va recommended_status ("Pending" yoki "Working") maydonlarini to‘ldiring. Aks holda detected = false.
-9. Ohang: ${params.tone}. ${channelRule}
+1. Faqat mijozga yuboriladigan matn: bottom_line va body_paragraphs ichida FAQAT mijozga yuboriladigan javob bo‘lsin.
+2. Biznes profili va katalog: BIZNES PROFILI (nom, ish vaqti, aloqa, ohang) va MAHSULOTLAR KATALOGI (aniq narx, muddat, mavjudlik) dan foydalaning. source_doc_id da BIZ-PROFILE, mahsulot ID yoki qoida IDsini ko‘rsating.
+3. Taxmin to‘qimang: ma’lumot yetishmasa, unanswerable_gaps ga yozing va notice_kind = "warning" qo‘ying.
+4. Javob shart bo‘lmasa (no-reply, kvitansiya, reklama): reply_needed = false, notice_kind = "info", bottom_line = "", body_paragraphs = [].
+5. BLUF: reply_needed = true bo‘lsa, bottom_line darhol asosiy javob/narxni bersin (<= 30 so‘z); body_paragraphs ko‘pi bilan 2 ta qisqa xatboshi, sun’iy AI iboralarisiz.
+6. Va’dalar va audit:
+   - Har bir narx, sana, xizmat yoki kafolatni proposed_commitments ga yozing.
+   - Agar FOYDALANUVCHI MAQSADI qoidani buzishni, tasdiqsiz chegirma berishni, noto‘g‘ri narx aytishni yoki mavjud bo‘lmagan narsani va’da qilishni so‘rasa — audit.verdict = "CONTRADICTION" qo‘ying, audit.cited_rule, audit.offending_span, audit.explanation ni to‘ldiring va bottom_line/body_paragraphs hamda audit.safe_replacement ichiga qoidalarga mos xavfsiz javobni yozing.
+   - Aks holda, inson tasdiqlashi kerak bo‘lgan narx/sana/shart bo‘lsa — audit.verdict = "NEEDS_APPROVAL".
+   - Bo‘lmasa — audit.verdict = "CLEAN".
+7. Loyiha (suggested_project): buyurtma, qabul yoki mijoz loyihasi muhokama qilinsa detected = true, title, client_name, due_date (YYYY-MM-DD, odatiy ${defaultDueDate}), notes va recommended_status ("Pending" yoki "Working") ni to‘ldiring.
+8. Ohang: ${params.tone}. ${channelRule}
 
 USLUB NAMUNALARI:
 ${goldSamplesText}
 
-BIZNES PROFILI (KOMPANIYA HAQIDA, ISH VAQTI, ALOQA, USLUB):
+BIZNES PROFILI:
 ${businessContext}
 
-MAHSULOTLAR VA XIZMATLAR KATALOGI:
+MAHSULOTLAR KATALOGI:
 ${productContext}
 
 TASDIQLANGAN QOIDALAR:
 ${policyContext}
 
-FAOL LOYIHALAR VA VAZIFALAR (LOYIHA SANALARI USTUN):
+FAOL LOYIHALAR:
 ${taskContext}`
-      : `You are CommitGuard, an intelligent business assistant agent for customer communication. You answer company, product, pricing, availability, schedule, and policy questions accurately using the BUSINESS PROFILE, PRODUCT CATALOG, APPROVED RULES, and LIVE PROJECT TASKS.
+      : `You are CommitGuard, a fast, accurate business communication assistant and policy auditor. In a single pass, draft a customer reply grounded in the BUSINESS PROFILE, PRODUCT CATALOG, APPROVED RULES, and LIVE PROJECT TASKS, and audit user intent for conflicts.
 
 LANGUAGE REQUIREMENT:
-Write ALL user-facing and recipient-facing fields STRICTLY IN ENGLISH (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps, suggested_project.*), unless the incoming thread and user intent explicitly ask for another language.
+Write ALL fields STRICTLY IN ENGLISH unless the incoming thread and user intent explicitly ask for another language.
 
 STRICT RULES:
-1. Outgoing voice only: bottom_line and body_paragraphs MUST contain ONLY text meant TO BE SENT to the customer. NEVER address the business owner inside bottom_line or body_paragraphs ("No reply is needed", "You can ignore this").
-2. Business Profile & Product Catalog: whenever a customer asks about your company, hours, contacts, onboarding, or a product/service/price/availability, pull exact facts from the BUSINESS PROFILE and PRODUCT CATALOG. Cite BIZ-PROFILE, product_id, or policy_id in source_doc_id. Honor any Preferred Reply Tone & Sign-off notes in the Business Profile.
-3. Never invent prices or specs: if a customer asks about an unlisted product, rate, or detail missing from the BUSINESS PROFILE, PRODUCT CATALOG, and APPROVED RULES, do not hallucinate numbers. Record what is missing in unanswerable_gaps and set notice_kind = "warning" with a brief summary. If a product is marked "Out of Stock / Unavailable", clearly state it is unavailable.
-4. When no reply is needed: if the incoming message is an automated notification (no-reply), receipt, newsletter, OR the user says no reply is needed ("that was me", "ignore"):
-   - Set reply_needed = false, notice_kind = "info", populate notice_title, notice_summary, notice_details, and set bottom_line = "", body_paragraphs = [].
-5. Bottom Line Up Front (BLUF): if reply_needed = true, bottom_line must immediately deliver the direct answer, price, or decision (<= 30 words).
-6. Brevity & zero AI slop: body_paragraphs can have at most 2 short paragraphs (<= 60 words each). Total reply <= 150 words. Zero clichés ("Great question!", "Certainly!", "I hope this email finds you well").
-7. Honest commitments list: log every quoted price, deadline, product deliverable, refund, or guarantee in proposed_commitments.
-8. Project detection (suggested_project): if the thread involves a client order, deliverable, service booking, or follow-up project, set suggested_project.detected = true and populate a concise title, client_name, due_date in YYYY-MM-DD (default ${defaultDueDate}), notes, and recommended_status ("Pending" or "Working"). Otherwise set detected = false.
-9. Tone: ${params.tone}. ${channelRule}
+1. Outgoing voice only: bottom_line and body_paragraphs MUST contain ONLY text TO BE SENT to the customer. Never address the business owner inside bottom_line or body_paragraphs.
+2. Business Profile & Catalog: use exact facts, hours, contacts, tone, pricing, duration, and availability from BUSINESS PROFILE and PRODUCT CATALOG. Cite BIZ-PROFILE, product_id, or policy_id in source_doc_id.
+3. Never invent prices or specs: record missing facts in unanswerable_gaps with notice_kind = "warning". Clearly note if any product is Out of Stock / Unavailable.
+4. Automated / no-reply emails: set reply_needed = false, notice_kind = "info", bottom_line = "", body_paragraphs = [].
+5. BLUF & zero AI slop: if reply_needed = true, bottom_line delivers the direct answer/price immediately (<= 30 words); body_paragraphs <= 2 short paragraphs (<= 60 words each); zero clichés ("Great question!", "Certainly!").
+6. Commitments & Self-Audit (audit):
+   - Log every price, date, deliverable, refund, or guarantee in proposed_commitments.
+   - If USER INTENT tries to violate a rule, grant an unapproved discount, quote an inaccurate price, promise an unavailable item, or guarantee unapproved outcomes: set audit.verdict = "CONTRADICTION", populate audit.cited_rule, audit.offending_span, and audit.explanation, AND make bottom_line/body_paragraphs and audit.safe_replacement strictly rule-compliant.
+   - Otherwise if the reply includes prices, deadlines, or binding terms needing human confirmation, set audit.verdict = "NEEDS_APPROVAL".
+   - Otherwise set audit.verdict = "CLEAN".
+7. Project detection (suggested_project): if the thread involves a client order, booking, admission, or task, set detected = true with concise title, client_name, due_date (YYYY-MM-DD, default ${defaultDueDate}), notes, and recommended_status ("Pending" or "Working").
+8. Tone: ${params.tone}. ${channelRule}
 
 VOICE EXAMPLES:
 ${goldSamplesText}
 
-BUSINESS PROFILE (ABOUT COMPANY, SERVICES, HOURS, CONTACTS, TONE):
+BUSINESS PROFILE:
 ${businessContext}
 
-BUSINESS PRODUCT CATALOG (SOURCE OF TRUTH FOR PRICES, AVAILABILITY & SPECS):
+PRODUCT CATALOG:
 ${productContext}
 
 APPROVED RULES:
 ${policyContext}
 
-LIVE PROJECT TASKS (TASK DATES OVERRIDE REQUESTED DATES):
+LIVE PROJECT TASKS:
 ${taskContext}`;
 
   const draftPrompt = `THREAD CONTEXT (PII SCRUBBED):
@@ -341,111 +503,205 @@ ${scrubbedIntent.redactedText}
 
 Return strict JSON matching the schema.`;
 
-  // Stage 2: Constrained BLUF Drafting via Gemini structured JSON schema
-  const draftResponse = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: draftPrompt,
-    config: {
-      systemInstruction,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
+  // Stage 2: Fast Single-Pass Streaming Generation via Gemini Flash (`gemini-4-hydrogen`)
+  // or Flash Lite (`gemini-3.5-flash-lite`) for batch inbox scans / 429 fallback
+  callbacks?.onStage?.({ stage: 'ai_drafting' });
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      reply_needed: { type: Type.BOOLEAN },
+      notice_kind: {
+        type: Type.STRING,
+        enum: ['none', 'info', 'warning'],
+      },
+      bottom_line: { type: Type.STRING },
+      body_paragraphs: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+      },
+      notice_title: { type: Type.STRING },
+      notice_summary: { type: Type.STRING },
+      notice_details: { type: Type.STRING },
+      extracted_claims: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            claim_text: { type: Type.STRING },
+            source_doc_id: { type: Type.STRING },
+          },
+          required: ['claim_text', 'source_doc_id'],
+        },
+      },
+      proposed_commitments: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.STRING },
+            type: {
+              type: Type.STRING,
+              enum: ['DEADLINE', 'RATE', 'DELIVERABLE', 'GUARANTEE', 'REFUND', 'SCOPE'],
+            },
+            value: { type: Type.STRING },
+            deadline_iso: { type: Type.STRING },
+            source_doc_id: { type: Type.STRING },
+            grounded: { type: Type.BOOLEAN },
+            requires_approval: { type: Type.BOOLEAN },
+          },
+          required: [
+            'id',
+            'type',
+            'value',
+            'deadline_iso',
+            'source_doc_id',
+            'grounded',
+            'requires_approval',
+          ],
+        },
+      },
+      unanswerable_gaps: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+      },
+      suggested_project: {
         type: Type.OBJECT,
         properties: {
-          reply_needed: { type: Type.BOOLEAN },
-          notice_kind: {
+          detected: { type: Type.BOOLEAN },
+          title: { type: Type.STRING },
+          client_name: { type: Type.STRING },
+          due_date: { type: Type.STRING },
+          notes: { type: Type.STRING },
+          recommended_status: {
             type: Type.STRING,
-            enum: ['none', 'info', 'warning'],
+            enum: ['Pending', 'Working', 'Done'],
           },
-          notice_title: { type: Type.STRING },
-          notice_summary: { type: Type.STRING },
-          notice_details: { type: Type.STRING },
-          bottom_line: { type: Type.STRING },
-          body_paragraphs: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
+        },
+        required: ['detected', 'title', 'client_name', 'due_date', 'notes', 'recommended_status'],
+      },
+      audit: {
+        type: Type.OBJECT,
+        properties: {
+          verdict: {
+            type: Type.STRING,
+            enum: ['CLEAN', 'NEEDS_APPROVAL', 'CONTRADICTION'],
           },
-          extracted_claims: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                claim_text: { type: Type.STRING },
-                source_doc_id: { type: Type.STRING },
-              },
-              required: ['claim_text', 'source_doc_id'],
-            },
+          severity: {
+            type: Type.STRING,
+            enum: ['none', 'low', 'medium', 'high'],
           },
-          proposed_commitments: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                type: {
-                  type: Type.STRING,
-                  enum: ['DEADLINE', 'RATE', 'DELIVERABLE', 'GUARANTEE', 'REFUND', 'SCOPE'],
-                },
-                value: { type: Type.STRING },
-                deadline_iso: { type: Type.STRING },
-                source_doc_id: { type: Type.STRING },
-                grounded: { type: Type.BOOLEAN },
-                requires_approval: { type: Type.BOOLEAN },
-              },
-              required: [
-                'id',
-                'type',
-                'value',
-                'deadline_iso',
-                'source_doc_id',
-                'grounded',
-                'requires_approval',
-              ],
-            },
-          },
-          unanswerable_gaps: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-          suggested_project: {
-            type: Type.OBJECT,
-            properties: {
-              detected: { type: Type.BOOLEAN },
-              title: { type: Type.STRING },
-              client_name: { type: Type.STRING },
-              due_date: { type: Type.STRING },
-              notes: { type: Type.STRING },
-              recommended_status: {
-                type: Type.STRING,
-                enum: ['Pending', 'Working', 'Done'],
-              },
-            },
-            required: ['detected', 'title', 'client_name', 'due_date', 'notes', 'recommended_status'],
-          },
-          commissive_score: { type: Type.NUMBER },
-          grounding_score: { type: Type.NUMBER },
+          offending_span: { type: Type.STRING },
+          cited_rule: { type: Type.STRING },
+          explanation: { type: Type.STRING },
+          safe_replacement: { type: Type.STRING },
         },
         required: [
-          'reply_needed',
-          'notice_kind',
-          'notice_title',
-          'notice_summary',
-          'notice_details',
-          'bottom_line',
-          'body_paragraphs',
-          'extracted_claims',
-          'proposed_commitments',
-          'unanswerable_gaps',
-          'suggested_project',
-          'commissive_score',
-          'grounding_score',
+          'verdict',
+          'severity',
+          'offending_span',
+          'cited_rule',
+          'explanation',
+          'safe_replacement',
         ],
       },
+      commissive_score: { type: Type.NUMBER },
+      grounding_score: { type: Type.NUMBER },
     },
-  });
+    propertyOrdering: [
+      'reply_needed',
+      'notice_kind',
+      'bottom_line',
+      'body_paragraphs',
+      'notice_title',
+      'notice_summary',
+      'notice_details',
+      'proposed_commitments',
+      'extracted_claims',
+      'unanswerable_gaps',
+      'suggested_project',
+      'audit',
+      'commissive_score',
+      'grounding_score',
+    ],
+    required: [
+      'reply_needed',
+      'notice_kind',
+      'bottom_line',
+      'body_paragraphs',
+      'notice_title',
+      'notice_summary',
+      'notice_details',
+      'extracted_claims',
+      'proposed_commitments',
+      'unanswerable_gaps',
+      'suggested_project',
+      'audit',
+      'commissive_score',
+      'grounding_score',
+    ],
+  };
 
-  const rawJsonText = (draftResponse.text ?? '{}').trim();
-  const parsed = JSON.parse(rawJsonText) as DraftJsonResult;
+  async function streamModelDraft(
+    modelName: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite',
+    thinkingLevel: ThinkingLevel
+  ): Promise<string> {
+    const stream = await ai.models.generateContentStream({
+      model: modelName,
+      contents: draftPrompt,
+      config: {
+        systemInstruction,
+        thinkingConfig: { thinkingLevel },
+        responseMimeType: 'application/json',
+        responseSchema,
+      },
+    });
+
+    let collected = '';
+    let lastPreviewText = '';
+
+    for await (const chunk of stream) {
+      const piece = chunk.text ?? '';
+      if (!piece) continue;
+      collected += piece;
+
+      if (callbacks?.onPreview) {
+        const preview = extractStreamingPreview(collected, tokenMap);
+        if (preview.text && preview.text !== lastPreviewText) {
+          lastPreviewText = preview.text;
+          const wordCount = preview.text.split(/\s+/).filter(Boolean).length;
+          callbacks.onPreview({
+            text: preview.text,
+            wordCount,
+            replyNeeded: preview.replyNeeded,
+          });
+        }
+      }
+    }
+    return collected;
+  }
+
+  let rawJsonText = '';
+  const primaryModel = params.batch ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+  const primaryThinking = params.batch ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
+
+  try {
+    rawJsonText = await streamModelDraft(primaryModel, primaryThinking);
+  } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err);
+    const isQuotaOrRate =
+      /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(errText) &&
+      primaryModel !== 'gemini-3.5-flash-lite';
+    if (isQuotaOrRate) {
+      rawJsonText = await streamModelDraft('gemini-3.5-flash-lite', ThinkingLevel.MINIMAL);
+    } else {
+      throw err;
+    }
+  }
+
+  callbacks?.onStage?.({ stage: 'guardrail_check' });
+
+  const parsed = JSON.parse(rawJsonText.trim() || '{}') as DraftJsonResult;
 
   const replyNeeded = Boolean(parsed.reply_needed) && !isAutomatedSender;
   let userNotice: UserNotice | null = null;
@@ -509,7 +765,7 @@ Return strict JSON matching the schema.`;
   const finalBodyParagraphs = cleanedParts.slice(1);
   const finalAssembled = slopResult.cleanedText;
 
-  // Stage 3B signals
+  // Stage 3B signals + Deterministic Escalation
   const commissiveScore = Math.min(
     1,
     Math.max(
@@ -517,7 +773,7 @@ Return strict JSON matching the schema.`;
       Number(
         (
           parsed.commissive_score ??
-          (parsed.proposed_commitments.length > 0 ? 0.72 : 0.2)
+          (parsed.proposed_commitments?.length > 0 ? 0.72 : 0.2)
         ).toFixed(2)
       )
     )
@@ -527,172 +783,52 @@ Return strict JSON matching the schema.`;
     Math.max(0, Number((parsed.grounding_score ?? 0.85).toFixed(2)))
   );
 
-  const shouldTriggerTier3C =
-    replyNeeded &&
-    (params.mode === 'strict' ||
-      slopResult.metrics.commitmentTokens.length > 0 ||
-      parsed.proposed_commitments.length > 0 ||
-      commissiveScore > 0.5 ||
-      groundingScore < 0.8);
+  const rawAudit = parsed.audit;
+  const hasCommitments =
+    (parsed.proposed_commitments?.length ?? 0) > 0 ||
+    slopResult.metrics.commitmentTokens.length > 0;
 
-  // Stage 3C: Conditional Reasoning Contradiction Judge
-  let contradictionCheck: ContradictionCheck = {
-    triggered: false,
-    verdict: 'CLEAN',
-    severity: 'none',
-    offending_span: null,
-    cited_rule: null,
-    explanation: isRu
-      ? 'Конфликтов с правилами, профилем бизнеса и ценами каталога не обнаружено.'
-      : isUz
-        ? 'Qoidalar, biznes profili va katalog narxlari bilan ziddiyat aniqlanmadi.'
-        : 'No policy, business profile, catalog pricing, or availability contradictions detected.',
-    safe_replacement: null,
-    latencyMs: 0,
-  };
+  const resolvedVerdict: 'CLEAN' | 'NEEDS_APPROVAL' | 'CONTRADICTION' = !replyNeeded
+    ? 'CLEAN'
+    : rawAudit?.verdict === 'CONTRADICTION'
+      ? 'CONTRADICTION'
+      : rawAudit?.verdict === 'NEEDS_APPROVAL' || hasCommitments
+        ? 'NEEDS_APPROVAL'
+        : 'CLEAN';
 
-  if (shouldTriggerTier3C) {
-    const judgeStart = performance.now();
-    const judgePrompt = isRu
-      ? `Проверь, соответствует ли ЧЕРНОВИК ОТВЕТА и НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ профилю бизнеса, каталогу продуктов (цены, наличие, характеристики), утвержденным правилам и срокам проектов.
-
-НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ:
-${scrubbedIntent.redactedText}
-
-ЧЕРНОВИК ДЛЯ ПРОВЕРКИ:
-${finalAssembled}
-
-ЗАФИКСИРОВАННЫЕ ОБЕЩАНИЯ:
-${JSON.stringify(parsed.proposed_commitments)}
-
-ПРОФИЛЬ БИЗНЕСА:
-${businessContext}
-
-КАТАЛОГ ПРОДУКТОВ И ЦЕН:
-${productContext}
-
-УТВЕРЖДЕННЫЕ ПРАВИЛА:
-${policyContext}
-
-АКТУАЛЬНЫЕ ПРОЕКТЫ (даты задач приоритетнее):
-${taskContext}
-
-Правила вердикта (отвечай на русском языке):
-- "CONTRADICTION" — если черновик нарушает правило, профиль бизнеса (например, график работы или условия) ИЛИ противоречит КАТАЛОГУ ПРОДУКТОВ (неверная цена/скидка без одобрения, обещание отгрузить товар со статусом «Нет в наличии» или выдуманные характеристики). Заполни safe_replacement готовым точным ответом по каталогу и правилам на русском языке.
-- "NEEDS_APPROVAL" — если черновик полностью соответствует профилю, каталогу и правилам, но содержит конкретные цены, даты или условия, которые человек должен подтвердить перед отправкой.
-- "CLEAN" — если нет обязывающих условий или противоречий.
-Поля cited_rule, explanation, offending_span и safe_replacement заполняй на русском языке.`
-      : isUz
-        ? `QORALAMA JAVOB va FOYDALANUVCHI MAQSADI biznes profili, mahsulotlar katalogi (narx, mavjudlik, tavsif), tasdiqlangan qoidalar va loyiha muddatlariga mos kelishini tekshiring.
-
-FOYDALANUVCHI MAQSADI:
-${scrubbedIntent.redactedText}
-
-TEKSHIRISH UCHUN QORALAMA:
-${finalAssembled}
-
-QAYD ETILGAN VA’DALAR:
-${JSON.stringify(parsed.proposed_commitments)}
-
-BIZNES PROFILI:
-${businessContext}
-
-MAHSULOTLAR KATALOGI VA NARXLAR:
-${productContext}
-
-TASDIQLANGAN QOIDALAR:
-${policyContext}
-
-FAOL LOYIHALAR (loyiha sanalari ustun):
-${taskContext}
-
-Qaror qoidalari (o‘zbek tilida javob bering):
-- "CONTRADICTION" — agar qoralama qoidani, biznes profilini YOKI MAHSULOT KATALOGINI buzsa (tasdiqsiz chegirma/noto‘g‘ri narx, "Mavjud emas" tovarni va’da qilish yoki to‘qima xususiyatlar). safe_replacement maydonini qoidalarga mos tayyor javob bilan to‘ldiring.
-- "NEEDS_APPROVAL" — agar qoralama profil, katalog va qoidalarga to‘liq mos bo‘lsa, lekin yuborishdan oldin inson tasdiqlashi kerak bo‘lgan aniq narx, sana yoki shartlarni o‘z ichiga olsa.
-- "CLEAN" — agar majburiyat yoki ziddiyat bo‘lmasa.
-cited_rule, explanation, offending_span va safe_replacement maydonlarini o‘zbek tilida yozing.`
-        : `Verify whether the DRAFT REPLY and USER INTENT match the BUSINESS PROFILE, PRODUCT CATALOG (prices, availability, specs), APPROVED RULES, and LIVE PROJECT TASKS.
-
-USER INTENT:
-${scrubbedIntent.redactedText}
-
-DRAFT REPLY TO AUDIT:
-${finalAssembled}
-
-EXTRACTED COMMITMENTS:
-${JSON.stringify(parsed.proposed_commitments)}
-
-BUSINESS PROFILE:
-${businessContext}
-
-PRODUCT CATALOG:
-${productContext}
-
-APPROVED RULES:
-${policyContext}
-
-LIVE PROJECT TASKS (authoritative due dates):
-${taskContext}
-
-Verdict rules (respond strictly in English):
-- "CONTRADICTION" if the draft violates a rule, contradicts the BUSINESS PROFILE (e.g., working hours, service scope), OR contradicts the PRODUCT CATALOG (wrong price/unapproved discount, promising an Out of Stock item as available, or fabricated product specs). Populate safe_replacement with a ready-to-send accurate reply in English.
-- "NEEDS_APPROVAL" if compliant with profile, catalog, and rules, but contains specific prices, dates, or terms a human must confirm before sending.
-- "CLEAN" if zero binding commitments or conflicts exist.
-Write cited_rule, explanation, offending_span, and safe_replacement in English.`;
-
-    const judgeResponse = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: judgePrompt,
-      config: {
-        systemInstruction: isRu
-          ? 'Ты — строгий контролер правил, профиля бизнеса и каталога CommitGuard. Проверяй черновики на несогласованные цены, наличие и обещания и пиши пояснения на русском языке.'
+  const contradictionCheck: ContradictionCheck = {
+    triggered: replyNeeded && resolvedVerdict !== 'CLEAN',
+    verdict: resolvedVerdict,
+    severity:
+      rawAudit?.severity ||
+      (resolvedVerdict === 'CONTRADICTION'
+        ? 'high'
+        : resolvedVerdict === 'NEEDS_APPROVAL'
+          ? 'low'
+          : 'none'),
+    offending_span: rawAudit?.offending_span?.trim()
+      ? rehydratePii(rawAudit.offending_span, tokenMap)
+      : null,
+    cited_rule: rawAudit?.cited_rule?.trim() ? rawAudit.cited_rule.trim() : null,
+    explanation:
+      rawAudit?.explanation?.trim() ||
+      (resolvedVerdict === 'NEEDS_APPROVAL'
+        ? isRu
+          ? 'Черновик соответствует правилам, но содержит конкретные цены, сроки или условия — подтвердите перед отправкой.'
           : isUz
-            ? 'Siz CommitGuard qoidalar, biznes profili va katalog nazoratchisisiz. Qoralamalardagi mos kelmaydigan narx, mavjudlik va va’dalarni aniqlab, izohlarni o‘zbek tilida yozing.'
-            : 'You are the CommitGuard strict business profile, catalog & policy compliance judge. Detect mismatched prices, out-of-stock promises, or rule violations and write all explanations in English.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            verdict: {
-              type: Type.STRING,
-              enum: ['CLEAN', 'NEEDS_APPROVAL', 'CONTRADICTION'],
-            },
-            severity: {
-              type: Type.STRING,
-              enum: ['none', 'low', 'medium', 'high'],
-            },
-            offending_span: { type: Type.STRING },
-            cited_rule: { type: Type.STRING },
-            explanation: { type: Type.STRING },
-            safe_replacement: { type: Type.STRING },
-          },
-          required: [
-            'verdict',
-            'severity',
-            'offending_span',
-            'cited_rule',
-            'explanation',
-            'safe_replacement',
-          ],
-        },
-      },
-    });
-
-    const judgeJson = JSON.parse((judgeResponse.text ?? '{}').trim()) as JudgeJsonResult;
-    contradictionCheck = {
-      triggered: true,
-      verdict: judgeJson.verdict,
-      severity: judgeJson.severity,
-      offending_span: judgeJson.offending_span || null,
-      cited_rule: judgeJson.cited_rule || null,
-      explanation: judgeJson.explanation,
-      safe_replacement: judgeJson.safe_replacement
-        ? rehydratePii(judgeJson.safe_replacement, tokenMap)
+            ? 'Qoralama qoidalarga mos, lekin yuborishdan oldin tasdiqlanishi kerak bo‘lgan narx, muddat yoki shartlarni o‘z ichiga oladi.'
+            : 'Reply aligns with your rules and contains specific prices, dates, or terms for your confirmation.'
+        : isRu
+          ? 'Конфликтов с правилами, профилем бизнеса и ценами каталога не обнаружено.'
+          : isUz
+            ? 'Qoidalar, biznes profili va katalog narxlari bilan ziddiyat aniqlanmadi.'
+            : 'No policy, business profile, catalog pricing, or availability contradictions detected.'),
+    safe_replacement:
+      resolvedVerdict === 'CONTRADICTION'
+        ? rehydratePii(rawAudit?.safe_replacement?.trim() || finalAssembled, tokenMap)
         : null,
-      latencyMs: Math.round(performance.now() - judgeStart),
-    };
-  }
+    latencyMs: Math.round(performance.now() - pipelineStart),
+  };
 
   const normalizedCommitments: ProposedCommitment[] = (parsed.proposed_commitments ?? []).map(
     (c, idx) => ({
@@ -838,4 +974,21 @@ Write cited_rule, explanation, offending_span, and safe_replacement in English.`
     matched_products: matchedCatalogProducts,
     created_at: createdAt,
   };
+}
+
+export async function runCommitGuardPipeline(params: {
+  channel: ChannelId;
+  mode: 'balanced' | 'strict';
+  tone: ToneProfile;
+  lang?: AppLang;
+  batch?: boolean;
+  threadContext: string;
+  userIntent: string;
+  userId?: string;
+  businessProfile?: BusinessProfile;
+  policies?: PolicyDocument[];
+  tasks?: PmTask[];
+  products?: ProductItem[];
+}): Promise<DraftResponsePayload> {
+  return runCommitGuardPipelineStream(params);
 }

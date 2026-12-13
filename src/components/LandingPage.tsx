@@ -179,8 +179,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           }}
         />
 
-        <div className="relative mx-auto max-w-6xl px-6 pb-20 pt-16 lg:pb-28 lg:pt-24">
-          <div className="grid grid-cols-1 items-center gap-12 lg:grid-cols-12">
+        <div className="relative mx-auto max-w-6xl px-4 pb-12 pt-8 sm:px-6 sm:pb-20 sm:pt-16 lg:pb-28 lg:pt-24">
+          <div className="grid grid-cols-1 items-center gap-8 sm:gap-12 lg:grid-cols-12">
             <div className="lg:col-span-6">
               <motion.p
                 initial={{ opacity: 0, y: 12 }}
@@ -199,7 +199,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 initial={{ opacity: 0, y: 18 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.6, delay: 0.06, ease: EASE_OUT_EXPO }}
-                className="mt-3 text-balance text-4xl font-bold tracking-tight text-slate-950 sm:text-5xl lg:text-[3.4rem] lg:leading-[1.08]"
+                className="mt-2.5 text-balance text-[1.95rem] leading-[1.12] font-bold tracking-tight text-slate-950 sm:mt-3 sm:text-5xl lg:text-[3.4rem] lg:leading-[1.08]"
               >
                 {tr(lang, {
                   en: 'Stop sending replies that cost you money.',
@@ -212,7 +212,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 initial={{ opacity: 0, y: 16 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.6, delay: 0.14, ease: EASE_OUT_EXPO }}
-                className="mt-5 max-w-xl text-base leading-relaxed text-slate-600 sm:text-lg"
+                className="mt-4 max-w-xl text-[15px] leading-relaxed text-slate-600 sm:mt-5 sm:text-lg"
               >
                 {tr(lang, {
                   en: 'Add your business profile, products, pricing, and rules. AI scans incoming Gmail threads and drafts accurate, rule-verified replies for your final human sign-off.',
@@ -225,13 +225,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 initial={{ opacity: 0, y: 14 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.55, delay: 0.22, ease: EASE_OUT_EXPO }}
-                className="mt-8 flex flex-wrap items-center gap-5"
+                className="mt-6 flex flex-col items-stretch gap-3 sm:mt-8 sm:flex-row sm:flex-wrap sm:items-center sm:gap-5"
               >
                 <button
                   type="button"
                   onClick={onSignIn}
                   disabled={signingIn}
-                  className="group inline-flex items-center gap-2 rounded-lg bg-slate-950 px-6 py-3 text-sm font-semibold text-white transition-all hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0"
+                  className="group inline-flex min-h-[46px] items-center justify-center gap-2 rounded-lg bg-slate-950 px-6 py-3 text-sm font-semibold text-white transition-all hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
                   <span>
                     {signingIn
@@ -254,7 +254,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
                 <a
                   href="#how-it-works"
-                  className="text-sm font-medium text-slate-600 underline-offset-4 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[40px] items-center justify-center text-sm font-medium text-slate-600 underline-offset-4 transition-colors hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
                 >
                   {tr(lang, {
                     en: 'See how it catches mistakes',
@@ -311,9 +311,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               transition={{ duration: 0.7, delay: 0.16, ease: EASE_OUT_EXPO }}
               className="lg:col-span-6"
             >
-              <div className="rounded-2xl border border-slate-800 bg-slate-950 p-5 text-slate-100 shadow-2xl shadow-slate-950/15 sm:p-6">
-                <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
-                  <div className="flex items-center gap-1 rounded-lg bg-slate-900 p-1">
+              <div className="rounded-2xl border border-slate-800 bg-slate-950 p-4 text-slate-100 shadow-2xl shadow-slate-950/15 sm:p-6">
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-800 pb-3.5 sm:mb-5 sm:pb-4">
+                  <div className="flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-lg bg-slate-900 p-1">
                     {cases.map((item) => {
                       const active = activeCaseId === item.id;
                       return (
@@ -520,15 +520,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       </section>
 
       {/* Capabilities Asymmetric Bento Grid */}
-      <section id="how-it-works" className="mx-auto max-w-6xl px-6 py-20 lg:py-24">
+      <section id="how-it-works" className="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-20 lg:py-24">
         <motion.div
           initial={{ opacity: 0, y: 18 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: true, margin: '-80px' }}
           transition={{ duration: 0.55, ease: EASE_OUT_EXPO }}
-          className="mb-12 max-w-2xl"
+          className="mb-8 max-w-2xl sm:mb-12"
         >
-          <h2 className="text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl text-balance">
+          <h2 className="text-2xl font-bold tracking-tight text-slate-950 sm:text-4xl text-balance">
             {tr(lang, {
               en: 'Built so one hurried reply never breaks a contract.',
               ru: 'Чтобы один поспешный ответ не нарушил условия договора.',
@@ -544,13 +544,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </p>
         </motion.div>
 
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 sm:gap-6 lg:grid-cols-3">
           <motion.article
             initial={{ opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
             viewport={{ once: true, margin: '-60px' }}
             transition={{ duration: 0.55, ease: EASE_OUT_EXPO }}
-            className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-7 lg:col-span-2"
+            className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 sm:p-7 lg:col-span-2"
           >
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="text-xl font-bold text-slate-950">
@@ -803,7 +803,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
       {/* Conversion Band */}
       <section className="border-t border-slate-200 bg-slate-950 text-white">
-        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-8 px-6 py-20 lg:flex-row lg:items-center">
+        <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 py-14 sm:gap-8 sm:px-6 sm:py-20 lg:flex-row lg:items-center">
           <motion.div
             initial={{ opacity: 0, y: 16 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -811,7 +811,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             transition={{ duration: 0.55, ease: EASE_OUT_EXPO }}
             className="max-w-xl"
           >
-            <h2 className="text-3xl font-bold tracking-tight text-white sm:text-4xl text-balance">
+            <h2 className="text-2xl font-bold tracking-tight text-white sm:text-4xl text-balance">
               {tr(lang, {
                 en: 'Automation, but with human factor.',
                 ru: 'Автоматизация с человеческим фактором.',
@@ -832,13 +832,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             whileInView={{ opacity: 1, y: 0 }}
             viewport={{ once: true, margin: '-60px' }}
             transition={{ duration: 0.55, delay: 0.1, ease: EASE_OUT_EXPO }}
-            className="shrink-0"
+            className="w-full shrink-0 sm:w-auto"
           >
             <button
               type="button"
               onClick={onSignIn}
               disabled={signingIn}
-              className="group inline-flex items-center gap-2 rounded-lg bg-white px-6 py-3.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-slate-200 disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="group inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-lg bg-white px-6 py-3.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-slate-200 disabled:opacity-60 whitespace-nowrap shrink-0 sm:w-auto"
             >
               <span>
                 {signingIn
@@ -864,7 +864,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-6 text-xs text-slate-500">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 py-6 text-xs text-slate-500 sm:px-6">
           <div className="flex flex-wrap items-center gap-4">
             <span className="font-semibold text-slate-900">CommitGuard</span>
             <span>
