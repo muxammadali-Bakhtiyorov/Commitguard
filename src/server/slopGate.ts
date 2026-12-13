@@ -60,16 +60,19 @@ const FILLER_PHRASES = [
   'в конечном итоге',
   'не стесняйтесь обращаться',
   'спасибо за обращение',
+  'umid qilamanki, bu yordam beradi',
+  'murojaat qilganingiz uchun rahmat',
+  'murojaat qilishdan tortinmang',
 ];
 
 const OPENER_REGEX =
-  /^(?:great question!|absolutely!|certainly!|happy to help!|i'd be delighted to[^.!?]*[.!?]?|sure thing!|отличный вопрос!|конечно!|безусловно!|с удовольствием помогу!|буду рад помочь!)\s*/i;
+  /^(?:great question!|absolutely!|certainly!|happy to help!|i'd be delighted to[^.!?]*[.!?]?|sure thing!|отличный вопрос!|конечно!|безусловно!|с удовольствием помогу!|буду рад помочь!|ajoyib savol!|albatta!|shubhasiz!|mamnuniyat bilan yordam beraman!)\s*/i;
 
 const NEGATIVE_PARALLELISM_REGEX =
   /(?:\b(?:it's|it is|this is|that's)?\s*not\s+(?:just|only|merely)\s+[^.!?\n]+,\s*(?:it's|it is|but(?:\s+also)?)\s+[^.!?\n]+|это\s+не\s+просто\s+[^.!?\n]+,\s*(?:а|но\s+и)\s+[^.!?\n]+)/gi;
 
 const COMMITMENT_TOKEN_REGEX =
-  /(?:(?:\$|€|₽)\s*\d[\d,]*(?:\.\d{1,2})?|\d[\d\s,]*(?:руб(?:\.|лей)?|₽)|\b\d{1,3}(?:\.\d+)?%|(?:guarantee|guaranteed|promise|promised|refund|waive|waived|free|complimentary|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|tonight|eod|end of day|24\/7|100%|гарантир\p{L}*|обеща\p{L}*|возврат\p{L}*|бесплатно|понедельник|вторник|среда|среду|четверг|пятница|пятницу|суббота|субботу|воскресенье|завтра|сегодня))/giu;
+  /(?:(?:\$|€|₽)\s*\d[\d,]*(?:\.\d{1,2})?|\d[\d\s,]*(?:руб(?:\.|лей)?|₽|сум(?:\.|ов)?|so['’‘`]?m|uzs|млн|mln)|\b\d{1,3}(?:\.\d+)?%|(?:guarantee|guaranteed|promise|promised|refund|waive|waived|free|complimentary|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|tonight|eod|end of day|24\/7|100%|гарантир\p{L}*|обеща\p{L}*|возврат\p{L}*|бесплатно|понедельник|вторник|среда|среду|четверг|пятница|пятницу|суббота|субботу|воскресенье|завтра|сегодня|kafolat\p{L}*|va['’‘`]?da\p{L}*|qaytar\p{L}*|bepul|chegirma\p{L}*|dushanba|seshanba|chorshanba|payshanba|juma|shanba|yakshanba|ertaga|bugun))/giu;
 
 function countSyllables(word: string): number {
   const clean = word.toLowerCase().replace(/[^a-zа-яё]/g, '');
