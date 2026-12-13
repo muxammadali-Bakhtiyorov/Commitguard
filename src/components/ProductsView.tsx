@@ -114,7 +114,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({
   async function handleDeleteProduct(productId: string) {
     setErrorNotice(null);
     try {
-      await deleteUserProduct(user.uid, productId, lang);
+      await deleteUserProduct(user.uid, productId);
       onProductsUpdated(products.filter((p) => p.product_id !== productId));
       flashSaved(
         tr(lang, {

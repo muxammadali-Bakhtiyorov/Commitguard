@@ -14,10 +14,12 @@ import {
 } from './store.ts';
 import type {
   AppLang,
+  BusinessProfile,
   ChannelId,
   PmTask,
   PolicyDocument,
   ProductItem,
+  ProjectStatus,
   ToneProfile,
 } from '../shared/types.ts';
 
@@ -25,7 +27,9 @@ export const app = express();
 app.use(express.json({ limit: '1mb' }));
 
 function resolveLang(raw: unknown): AppLang {
-  return raw === 'ru' ? 'ru' : 'en';
+  if (raw === 'ru') return 'ru';
+  if (raw === 'uz') return 'uz';
+  return 'en';
 }
 
 // Health check
@@ -56,6 +60,7 @@ app.post('/api/v1/draft', async (req, res) => {
     threadContext?: string;
     userIntent?: string;
     userId?: string;
+    businessProfile?: BusinessProfile;
     policies?: PolicyDocument[];
     tasks?: PmTask[];
     products?: ProductItem[];
@@ -63,6 +68,7 @@ app.post('/api/v1/draft', async (req, res) => {
 
   const lang = resolveLang(body.lang);
   const isRu = lang === 'ru';
+  const isUz = lang === 'uz';
 
   try {
     const threadContext = (body.threadContext ?? '').trim();
@@ -72,15 +78,19 @@ app.post('/api/v1/draft', async (req, res) => {
       return res.status(400).json({
         error: isRu
           ? 'Вставьте вопрос клиента или напишите, что нужно ответить.'
-          : 'Paste a customer question or describe what you want to reply.',
+          : isUz
+            ? 'Mijoz savolini joylashtiring yoki nima javob berish kerakligini yozing.'
+            : 'Paste a customer question or describe what you want to reply.',
       });
     }
 
     const userIntent =
       rawIntent ||
       (isRu
-        ? 'Ответь клиенту как бизнес-ассистент, используя наш каталог продуктов, точные цены, наличие, описание и правила.'
-        : 'Answer the customer directly as a helpful business assistant using our product catalog, exact prices, availability, specs, and saved rules.');
+        ? 'Ответь клиенту как бизнес-ассистент, используя профиль бизнеса, наш каталог продуктов, точные цены, наличие, описание и правила.'
+        : isUz
+          ? 'Mijozga biznes profili, mahsulotlar katalogi, aniq narxlar, mavjudlik, tavsif va qoidalar asosida foydali biznes yordamchisi sifatida to‘g‘ridan-to‘g‘ri javob bering.'
+          : 'Answer the customer directly as a helpful business assistant using our business profile, product catalog, exact prices, availability, specs, and saved rules.');
 
     const channel: ChannelId = body.channel === 'message' ? 'message' : 'email';
     const mode: 'balanced' | 'strict' = body.mode === 'strict' ? 'strict' : 'balanced';
@@ -94,6 +104,7 @@ app.post('/api/v1/draft', async (req, res) => {
       threadContext,
       userIntent,
       userId: body.userId,
+      businessProfile: body.businessProfile,
       policies: Array.isArray(body.policies) ? body.policies : undefined,
       tasks: Array.isArray(body.tasks) ? body.tasks : undefined,
       products: Array.isArray(body.products) ? body.products : undefined,
@@ -106,7 +117,9 @@ app.post('/api/v1/draft', async (req, res) => {
         ? err.message
         : isRu
           ? 'Не удалось составить безопасный ответ.'
-          : 'Failed to draft a safe reply.';
+          : isUz
+            ? 'Xavfsiz javob tayyorlab bo‘lmadi.'
+            : 'Failed to draft a safe reply.';
     console.error('[CommitGuard /api/v1/draft]', err);
     return res.status(500).json({ error: message });
   }
@@ -222,7 +235,7 @@ app.post('/api/v1/webhooks/pm', (req, res) => {
   const { task_id, approved_due_date, status } = req.body as {
     task_id?: string;
     approved_due_date?: string;
-    status?: 'In Progress' | 'Scheduled' | 'Blocked' | 'Review';
+    status?: ProjectStatus | 'In Progress' | 'Scheduled' | 'Blocked' | 'Review';
   };
 
   const task = pmTasksStore.find((t) => t.task_id === task_id);
@@ -234,7 +247,13 @@ app.post('/api/v1/webhooks/pm', (req, res) => {
     task.approved_due_date = approved_due_date;
   }
   if (status) {
-    task.status = status;
+    if (status === 'Pending' || status === 'Working' || status === 'Done') {
+      task.status = status;
+    } else if (status === 'Scheduled') {
+      task.status = 'Pending';
+    } else {
+      task.status = 'Working';
+    }
   }
   task.last_synced_at = new Date().toISOString();
   task.stale = false;

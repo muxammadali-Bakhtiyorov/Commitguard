@@ -5,6 +5,7 @@ import { LandingPage } from './components/LandingPage.tsx';
 import { LegalPage } from './components/LegalPages.tsx';
 import { PoliciesView } from './components/PoliciesView.tsx';
 import { ProductsView } from './components/ProductsView.tsx';
+import { ProjectsView } from './components/ProjectsView.tsx';
 import { TopBar, type ActiveTab } from './components/TopBar.tsx';
 import { WorkbenchView } from './components/WorkbenchView.tsx';
 import {
@@ -14,9 +15,20 @@ import {
   initAuth,
   logout,
 } from './lib/firebase.ts';
-import { ensureUserWorkspace } from './lib/firestoreStore.ts';
-import { I18nProvider, useI18n } from './lib/i18n.tsx';
-import type { GoldenScenario, PmTask, PolicyDocument, ProductItem } from './shared/types.ts';
+import {
+  emptyBusinessProfile,
+  ensureUserWorkspace,
+  markUserGmailConnected,
+  saveUserProject,
+} from './lib/firestoreStore.ts';
+import { I18nProvider, tr, useI18n } from './lib/i18n.tsx';
+import type {
+  BusinessProfile,
+  GoldenScenario,
+  PmTask,
+  PolicyDocument,
+  ProductItem,
+} from './shared/types.ts';
 
 interface BootstrapPayload {
   goldenScenarios: GoldenScenario[];
@@ -24,11 +36,11 @@ interface BootstrapPayload {
 
 function AppContent() {
   const { lang } = useI18n();
-  const isRu = lang === 'ru';
 
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [gmailAccessToken, setGmailAccessToken] = useState<string | null>(null);
+  const [gmailLinked, setGmailLinked] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -39,6 +51,9 @@ function AppContent() {
   const [policies, setPolicies] = useState<PolicyDocument[]>([]);
   const [tasks, setTasks] = useState<PmTask[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
+  const [businessProfile, setBusinessProfile] = useState<BusinessProfile>(() =>
+    emptyBusinessProfile()
+  );
   const [scenarios, setScenarios] = useState<GoldenScenario[]>([]);
   const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(null);
   const [pathname, setPathname] = useState<string>(() =>
@@ -65,6 +80,8 @@ function AppContent() {
       setPolicies([]);
       setTasks([]);
       setProducts([]);
+      setBusinessProfile(emptyBusinessProfile());
+      setGmailLinked(false);
       return;
     }
 
@@ -83,6 +100,8 @@ function AppContent() {
         setPolicies(workspace.policies);
         setTasks(workspace.tasks);
         setProducts(workspace.products);
+        setBusinessProfile(workspace.businessProfile);
+        setGmailLinked(workspace.gmailLinked);
 
         if (bootstrapRes && bootstrapRes.ok) {
           const data = (await bootstrapRes.json()) as BootstrapPayload;
@@ -94,9 +113,11 @@ function AppContent() {
           setWorkspaceError(
             err instanceof Error
               ? err.message
-              : isRu
-                ? 'Не удалось загрузить рабочее пространство.'
-                : 'Could not load your saved workspace.'
+              : tr(lang, {
+                  en: 'Could not load your saved workspace.',
+                  ru: 'Не удалось загрузить рабочее пространство.',
+                  uz: 'Saqlangan ish maydonini yuklab bo‘lmadi.',
+                })
           );
         }
       } finally {
@@ -117,41 +138,52 @@ function AppContent() {
       const result = await googleSignIn();
       setUser(result.user);
       setGmailAccessToken(result.accessToken);
+      if (result.accessToken) {
+        setGmailLinked(true);
+        void markUserGmailConnected(result.user.uid);
+      }
       setActiveTab('email');
     } catch (err) {
       const message =
         err instanceof Error
           ? err.message
-          : isRu
-            ? 'Вход через Google отменен или завершился ошибкой.'
-            : 'Google sign-in was cancelled or failed.';
+          : tr(lang, {
+              en: 'Google sign-in was cancelled or failed.',
+              ru: 'Вход через Google отменен или завершился ошибкой.',
+              uz: 'Google orqali kirish bekor qilindi yoki xatolik yuz berdi.',
+            });
       setAuthError(message);
     } finally {
       setSigningIn(false);
     }
-  }, [isRu]);
+  }, [lang]);
 
   const handleConnectGmail = useCallback(async () => {
     setAuthError(null);
     try {
-      const result = await connectGmail(lang);
+      const result = await connectGmail(lang, { previouslyLinked: gmailLinked });
       setUser(result.user);
       setGmailAccessToken(result.accessToken);
+      setGmailLinked(true);
+      await markUserGmailConnected(result.user.uid);
     } catch (err) {
       const message =
         err instanceof Error
           ? err.message
-          : isRu
-            ? 'Не удалось подключить доступ к Gmail.'
-            : 'Could not connect Gmail permissions.';
+          : tr(lang, {
+              en: 'Could not connect Gmail permissions.',
+              ru: 'Не удалось подключить доступ к Gmail.',
+              uz: 'Gmail ruxsatlarini ulab bo‘lmadi.',
+            });
       setAuthError(message);
     }
-  }, [isRu, lang]);
+  }, [lang, gmailLinked]);
 
   const handleSignOut = useCallback(async () => {
     await logout();
     setUser(null);
     setGmailAccessToken(null);
+    setGmailLinked(false);
     setSelectedScenarioId(null);
   }, []);
 
@@ -159,6 +191,27 @@ function AppContent() {
     clearAccessToken();
     setGmailAccessToken(null);
   }, []);
+
+  const handleAddProjectFromWorkbench = useCallback(
+    async (input: Partial<PmTask>): Promise<PmTask> => {
+      if (!user) {
+        throw new Error('Not signed in');
+      }
+      const ownerName =
+        user.displayName ||
+        user.email?.split('@')[0] ||
+        tr(lang, { en: 'Account Owner', ru: 'Владелец аккаунта', uz: 'Hisob egasi' });
+      const saved = await saveUserProject(user.uid, ownerName, input, lang);
+      setTasks((prev) => {
+        const exists = prev.some((t) => t.task_id === saved.task_id);
+        return exists
+          ? prev.map((t) => (t.task_id === saved.task_id ? saved : t))
+          : [saved, ...prev];
+      });
+      return saved;
+    },
+    [user, lang]
+  );
 
   function handleSelectScenario(scenario: GoldenScenario) {
     setSelectedScenarioId(scenario.id);
@@ -202,7 +255,7 @@ function AppContent() {
                 onClick={() => setAuthError(null)}
                 className="font-semibold underline hover:text-red-950"
               >
-                {isRu ? 'Закрыть' : 'Dismiss'}
+                {tr(lang, { en: 'Dismiss', ru: 'Закрыть', uz: 'Yopish' })}
               </button>
             </div>
           </div>
@@ -235,9 +288,15 @@ function AppContent() {
             {activeTab === 'rules' ? (
               <PoliciesView
                 user={user}
+                businessProfile={businessProfile}
                 policies={policies}
-                tasks={tasks}
+                onBusinessProfileUpdated={setBusinessProfile}
                 onPoliciesUpdated={setPolicies}
+              />
+            ) : activeTab === 'projects' ? (
+              <ProjectsView
+                user={user}
+                tasks={tasks}
                 onTasksUpdated={setTasks}
               />
             ) : activeTab === 'products' ? (
@@ -251,8 +310,10 @@ function AppContent() {
                 workspaceMode={activeTab}
                 user={user}
                 gmailAccessToken={gmailAccessToken}
+                gmailLinked={gmailLinked}
                 onConnectGmail={handleConnectGmail}
                 onTokenExpired={handleTokenExpired}
+                businessProfile={businessProfile}
                 policies={policies}
                 tasks={tasks}
                 products={products}
@@ -260,6 +321,8 @@ function AppContent() {
                 selectedScenarioId={selectedScenarioId}
                 onSelectScenario={handleSelectScenario}
                 onClearScenario={() => setSelectedScenarioId(null)}
+                onAddProject={handleAddProjectFromWorkbench}
+                onNavigateTab={setActiveTab}
               />
             )}
           </main>

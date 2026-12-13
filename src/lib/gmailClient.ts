@@ -1,4 +1,5 @@
 import type { AppLang } from '../shared/types.ts';
+import { tr } from './i18n.tsx';
 
 export class GmailAuthError extends Error {
   constructor(
@@ -99,7 +100,6 @@ function scoreMessageImportance(
   },
   lang: AppLang = 'en'
 ): { priority: EmailPriorityLevel; score: number; reason: string | null } {
-  const isRu = lang === 'ru';
   const labels = params.labelIds;
   const unread = labels.includes('UNREAD');
   const important = labels.includes('IMPORTANT');
@@ -118,16 +118,16 @@ function scoreMessageImportance(
 
   if (starred) {
     score += 45;
-    reasons.push(isRu ? 'Со звездочкой' : 'Starred');
+    reasons.push(tr(lang, { en: 'Starred', ru: 'Со звездочкой', uz: 'Yulduzchali' }));
   }
   if (important) {
     score += 30;
-    reasons.push(isRu ? 'Отмечено важным' : 'Marked Important');
+    reasons.push(tr(lang, { en: 'Marked Important', ru: 'Отмечено важным', uz: 'Muhim belgilangan' }));
   }
   if (unread) {
     score += 20;
     if (!isPromoOrSocial && !isAutomated) {
-      reasons.push(isRu ? 'Непрочитанное' : 'Unread');
+      reasons.push(tr(lang, { en: 'Unread', ru: 'Непрочитанное', uz: 'O‘qilmagan' }));
     }
   }
 
@@ -139,7 +139,13 @@ function scoreMessageImportance(
   }
   if (keywordHits > 0) {
     score += Math.min(35, keywordHits * 15);
-    reasons.push(isRu ? 'Требует решения или условий' : 'Action / commitment signal');
+    reasons.push(
+      tr(lang, {
+        en: 'Action / commitment signal',
+        ru: 'Требует решения или условий',
+        uz: 'Qaror yoki shart talab qiladi',
+      })
+    );
   }
 
   if (isPromoOrSocial) {
@@ -252,7 +258,8 @@ function formatShortDate(dateHeader: string, lang: AppLang = 'en'): string {
   if (!dateHeader) return '';
   const parsed = new Date(dateHeader);
   if (Number.isNaN(parsed.getTime())) return dateHeader;
-  return parsed.toLocaleDateString(lang === 'ru' ? 'ru-RU' : 'en-US', {
+  const locale = lang === 'ru' ? 'ru-RU' : lang === 'uz' ? 'uz-UZ' : 'en-US';
+  return parsed.toLocaleDateString(locale, {
     month: 'short',
     day: 'numeric',
   });
@@ -306,9 +313,11 @@ async function gmailFetch<T>(
 
   if (res.status === 401 || res.status === 403) {
     throw new GmailAuthError(
-      lang === 'ru'
-        ? 'Доступ к Gmail истек. Подключите почту заново.'
-        : 'Gmail access expired. Please reconnect your mailbox.'
+      tr(lang, {
+        en: 'Gmail access expired. Please reconnect your mailbox.',
+        ru: 'Доступ к Gmail истек. Подключите почту заново.',
+        uz: 'Gmail ruxsati muddati tugadi. Pochtani qayta ulang.',
+      })
     );
   }
 
@@ -316,7 +325,11 @@ async function gmailFetch<T>(
   if (!res.ok) {
     const errMsg =
       (data as { error?: { message?: string } })?.error?.message ||
-      (lang === 'ru' ? 'Не удалось выполнить запрос к Gmail.' : 'Gmail request failed.');
+      tr(lang, {
+        en: 'Gmail request failed.',
+        ru: 'Не удалось выполнить запрос к Gmail.',
+        uz: 'Gmail so‘rovini bajarib bo‘lmadi.',
+      });
     throw new Error(errMsg);
   }
 
@@ -329,7 +342,6 @@ export async function listInboxMessages(
   maxResults = 18,
   lang: AppLang = 'en'
 ): Promise<GmailMessageItem[]> {
-  const isRu = lang === 'ru';
   const params = new URLSearchParams({
     labelIds: 'INBOX',
     maxResults: String(maxResults),
@@ -362,9 +374,17 @@ export async function listInboxMessages(
   return detailed.map((msg) => {
     const headers = msg.payload?.headers;
     const labels = msg.labelIds ?? [];
-    const from = getHeader(headers, 'From') || (isRu ? 'Неизвестный отправитель' : 'Unknown sender');
+    const from =
+      getHeader(headers, 'From') ||
+      tr(lang, {
+        en: 'Unknown sender',
+        ru: 'Неизвестный отправитель',
+        uz: 'Noma’lum yuboruvchi',
+      });
     const replyToHeader = getHeader(headers, 'Reply-To');
-    const subject = getHeader(headers, 'Subject') || (isRu ? '(Без темы)' : '(No subject)');
+    const subject =
+      getHeader(headers, 'Subject') ||
+      tr(lang, { en: '(No subject)', ru: '(Без темы)', uz: '(Mavzusiz)' });
     const date = formatShortDate(getHeader(headers, 'Date'), lang);
     const messageIdHeader = getHeader(headers, 'Message-ID');
     const bodyText = extractBodyFromPayload(msg.payload) || msg.snippet || '';

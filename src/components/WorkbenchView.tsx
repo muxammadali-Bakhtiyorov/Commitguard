@@ -3,10 +3,12 @@ import type { User } from 'firebase/auth';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowUpDown,
+  Building2,
   Check,
   CheckCircle2,
   ChevronRight,
   Copy,
+  FolderPlus,
   Inbox,
   Info,
   Lock,
@@ -18,6 +20,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Sparkles,
   Star,
   Unlock,
   X,
@@ -30,16 +33,19 @@ import {
   sendGmailReply,
   type GmailMessageItem,
 } from '../lib/gmailClient.ts';
-import { useI18n } from '../lib/i18n.tsx';
+import { tr, useI18n } from '../lib/i18n.tsx';
 import type {
+  BusinessProfile,
   ChannelId,
   DraftResponsePayload,
   GoldenScenario,
   PmTask,
   PolicyDocument,
   ProductItem,
+  ProjectStatus,
   SlopMetrics,
 } from '../shared/types.ts';
+import type { ActiveTab } from './TopBar.tsx';
 
 type InboxFilter = 'all' | 'high' | 'unread' | 'starred';
 type InboxSort = 'priority' | 'newest';
@@ -49,8 +55,10 @@ interface WorkbenchViewProps {
   workspaceMode: ChannelId;
   user: User;
   gmailAccessToken: string | null;
+  gmailLinked: boolean;
   onConnectGmail: () => Promise<void>;
   onTokenExpired: () => void;
+  businessProfile: BusinessProfile;
   policies: PolicyDocument[];
   tasks: PmTask[];
   products: ProductItem[];
@@ -58,6 +66,8 @@ interface WorkbenchViewProps {
   selectedScenarioId: string | null;
   onSelectScenario: (scenario: GoldenScenario) => void;
   onClearScenario: () => void;
+  onAddProject: (input: Partial<PmTask>) => Promise<PmTask>;
+  onNavigateTab: (tab: ActiveTab) => void;
 }
 
 interface PendingGmailAction {
@@ -69,12 +79,26 @@ interface PendingGmailAction {
   inReplyTo?: string;
 }
 
+interface ProjectPromptDraft {
+  title: string;
+  clientName: string;
+  dueDate: string;
+  notes: string;
+  status: ProjectStatus;
+}
+
+function defaultDueDateIso(days = 7): string {
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   workspaceMode,
   user,
   gmailAccessToken,
+  gmailLinked,
   onConnectGmail,
   onTokenExpired,
+  businessProfile,
   policies,
   tasks,
   products,
@@ -82,18 +106,33 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   selectedScenarioId,
   onSelectScenario,
   onClearScenario,
+  onAddProject,
+  onNavigateTab,
 }) => {
   const { lang } = useI18n();
-  const isRu = lang === 'ru';
   const isEmailMode = workspaceMode === 'email';
 
   const platformOptions: ReadonlyArray<{ id: QuickPlatformId; label: string }> = useMemo(
     () => [
       { id: 'whatsapp', label: 'WhatsApp / Telegram' },
-      { id: 'sms', label: isRu ? 'SMS / Сообщения' : 'SMS / Text' },
-      { id: 'social', label: isRu ? 'Соцсети / ЛС' : 'Social / DM' },
+      {
+        id: 'sms',
+        label: tr(lang, {
+          en: 'SMS / Text',
+          ru: 'SMS / Сообщения',
+          uz: 'SMS / Xabarlar',
+        }),
+      },
+      {
+        id: 'social',
+        label: tr(lang, {
+          en: 'Social / DM',
+          ru: 'Соцсети / ЛС',
+          uz: 'Ijtimoiy tarmoq / DM',
+        }),
+      },
     ],
-    [isRu]
+    [lang]
   );
 
   const [showInbox, setShowInbox] = useState(true);
@@ -114,6 +153,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const [inboxError, setInboxError] = useState<string | null>(null);
   const [inboxSearch, setInboxSearch] = useState('');
   const [selectedEmail, setSelectedEmail] = useState<GmailMessageItem | null>(null);
+
+  // Batch AI inbox scan state
+  const [scannedDrafts, setScannedDrafts] = useState<Record<string, DraftResponsePayload>>({});
+  const [isScanningAll, setIsScanningAll] = useState(false);
+  const [scanProgress, setScanProgress] = useState<{ done: number; total: number } | null>(null);
 
   const [recipientEmail, setRecipientEmail] = useState('');
   const [emailSubject, setEmailSubject] = useState('');
@@ -139,6 +183,17 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const [alertModalOpen, setAlertModalOpen] = useState(false);
   const [forceShowReply, setForceShowReply] = useState(false);
 
+  // Post-reply "Add to Projects?" prompt state
+  const [projectPrompt, setProjectPrompt] = useState<ProjectPromptDraft | null>(null);
+  const [isSavingProject, setIsSavingProject] = useState(false);
+  const [projectSavedNotice, setProjectSavedNotice] = useState<string | null>(null);
+
+  const hasBusinessContext = Boolean(
+    businessProfile.companyName.trim() ||
+      businessProfile.aboutText.trim() ||
+      businessProfile.servicesOverview.trim()
+  );
+
   // Reset transient draft UI when switching between Email Replies and Quick Messages
   useEffect(() => {
     setDraftResult(null);
@@ -150,6 +205,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setAlertModalOpen(false);
     setForceShowReply(false);
     setShowExamples(false);
+    setProjectPrompt(null);
+    setProjectSavedNotice(null);
     if (workspaceMode === 'email') {
       setShowInbox(true);
     } else {
@@ -173,16 +230,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           setInboxError(
             err instanceof Error
               ? err.message
-              : isRu
-                ? 'Не удалось загрузить входящие Gmail.'
-                : 'Failed to load Gmail inbox.'
+              : tr(lang, {
+                  en: 'Failed to load Gmail inbox.',
+                  ru: 'Не удалось загрузить входящие Gmail.',
+                  uz: 'Gmail kiruvchi xatlarini yuklab bo‘lmadi.',
+                })
           );
         }
       } finally {
         setInboxLoading(false);
       }
     },
-    [gmailAccessToken, onTokenExpired, lang, isRu]
+    [gmailAccessToken, onTokenExpired, lang]
   );
 
   useEffect(() => {
@@ -210,6 +269,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       setCopied(false);
       setAlertModalOpen(false);
       setForceShowReply(false);
+      setProjectPrompt(null);
+      setProjectSavedNotice(null);
     }
   }, [selectedScenarioId, scenarios]);
 
@@ -246,26 +307,56 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     return matching.length > 0 ? matching : scenarios;
   }, [scenarios, workspaceMode]);
 
+  function applyDraftPayload(payload: DraftResponsePayload) {
+    setDraftResult(payload);
+    setEditableReply(payload.assembled_reply);
+    setLiveSlopMetrics(payload.slop_metrics);
+    setContradictionResolved(payload.contradiction_check.verdict !== 'CONTRADICTION');
+    setAlertModalOpen(false);
+    setForceShowReply(false);
+    setProjectPrompt(null);
+    setProjectSavedNotice(null);
+
+    const initialChecks: Record<string, boolean> = {};
+    for (const item of payload.proposed_commitments) {
+      initialChecks[item.id] = false;
+    }
+    setCheckedPromises(initialChecks);
+    setManagerName('');
+  }
+
   function handleSelectInboxEmail(msg: GmailMessageItem) {
     onClearScenario();
     setSelectedEmail(msg);
     setRecipientEmail(msg.replyToEmail);
     setEmailSubject(msg.subject);
     setThreadContext(
-      `${isRu ? 'От' : 'From'}: ${msg.from}\n${isRu ? 'Тема' : 'Subject'}: ${msg.subject}\n\n${msg.bodyText || msg.snippet}`
+      `${tr(lang, { en: 'From', ru: 'От', uz: 'Kimdan' })}: ${msg.from}\n${tr(lang, {
+        en: 'Subject',
+        ru: 'Тема',
+        uz: 'Mavzu',
+      })}: ${msg.subject}\n\n${msg.bodyText || msg.snippet}`
     );
     setUserIntent('');
-    setDraftResult(null);
-    setEditableReply('');
-    setLiveSlopMetrics(null);
     setActionNotice(null);
     setErrorMsg(null);
     setCopied(false);
-    setAlertModalOpen(false);
-    setForceShowReply(false);
-    setTimeout(() => {
-      intentInputRef.current?.focus();
-    }, 140);
+
+    const preScanned = scannedDrafts[msg.id];
+    if (preScanned) {
+      applyDraftPayload(preScanned);
+    } else {
+      setDraftResult(null);
+      setEditableReply('');
+      setLiveSlopMetrics(null);
+      setAlertModalOpen(false);
+      setForceShowReply(false);
+      setProjectPrompt(null);
+      setProjectSavedNotice(null);
+      setTimeout(() => {
+        intentInputRef.current?.focus();
+      }, 140);
+    }
   }
 
   function handleWriteYourOwn() {
@@ -285,18 +376,58 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setCopied(false);
     setAlertModalOpen(false);
     setForceShowReply(false);
+    setProjectPrompt(null);
+    setProjectSavedNotice(null);
     setTimeout(() => {
       clientInputRef.current?.focus();
     }, 180);
+  }
+
+  async function requestDraftFromServer(params: {
+    effectiveThread: string;
+    intent: string;
+  }): Promise<DraftResponsePayload> {
+    const response = await fetch('/api/v1/draft', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: workspaceMode,
+        mode: 'strict',
+        tone: isEmailMode ? 'warm-firm' : 'direct',
+        lang,
+        threadContext: params.effectiveThread,
+        userIntent: params.intent,
+        userId: user.uid,
+        businessProfile,
+        policies,
+        tasks,
+        products,
+      }),
+    });
+
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(
+        data.error ||
+          tr(lang, {
+            en: 'Failed to build a safe reply.',
+            ru: 'Не удалось составить безопасный ответ.',
+            uz: 'Xavfsiz javob tayyorlab bo‘lmadi.',
+          })
+      );
+    }
+    return data as DraftResponsePayload;
   }
 
   async function handleGenerate(e?: React.FormEvent) {
     e?.preventDefault();
     if (!userIntent.trim() && !threadContext.trim()) {
       setErrorMsg(
-        isRu
-          ? 'Вставьте вопрос клиента или напишите, что вы хотите ответить.'
-          : 'Paste a client question or describe what you want to reply.'
+        tr(lang, {
+          en: 'Paste a client question or describe what you want to reply.',
+          ru: 'Вставьте вопрос клиента или напишите, что вы хотите ответить.',
+          uz: 'Mijoz savolini joylashtiring yoki nima javob berishni xohlayotganingizni yozing.',
+        })
       );
       return;
     }
@@ -306,61 +437,103 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setActionNotice(null);
     setCopied(false);
 
+    const platformTag = tr(lang, {
+      en: 'Platform',
+      ru: 'Площадка',
+      uz: 'Platforma',
+    });
     const effectiveThread = isEmailMode
       ? threadContext
-      : `[${isRu ? 'Площадка' : 'Platform'}: ${quickPlatformLabel}]\n${threadContext}`.trim();
+      : `[${platformTag}: ${quickPlatformLabel}]\n${threadContext}`.trim();
 
     try {
-      const response = await fetch('/api/v1/draft', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          channel: workspaceMode,
-          mode: 'strict',
-          tone: isEmailMode ? 'warm-firm' : 'direct',
-          lang,
-          threadContext: effectiveThread,
-          userIntent,
-          userId: user.uid,
-          policies,
-          tasks,
-          products,
-        }),
+      const payload = await requestDraftFromServer({
+        effectiveThread,
+        intent: userIntent,
       });
-
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(
-          data.error ||
-            (isRu ? 'Не удалось составить безопасный ответ.' : 'Failed to build a safe reply.')
-        );
+      applyDraftPayload(payload);
+      if (selectedEmail) {
+        setScannedDrafts((prev) => ({ ...prev, [selectedEmail.id]: payload }));
       }
-
-      const payload = data as DraftResponsePayload;
-      setDraftResult(payload);
-      setEditableReply(payload.assembled_reply);
-      setLiveSlopMetrics(payload.slop_metrics);
-      setContradictionResolved(payload.contradiction_check.verdict !== 'CONTRADICTION');
-      setAlertModalOpen(false);
-      setForceShowReply(false);
-
-      const initialChecks: Record<string, boolean> = {};
-      for (const item of payload.proposed_commitments) {
-        initialChecks[item.id] = false;
-      }
-      setCheckedPromises(initialChecks);
-      setManagerName('');
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : isRu
-            ? 'Не удалось связаться с сервером.'
-            : 'Unable to reach CommitGuard server.'
+          : tr(lang, {
+              en: 'Unable to reach CommitGuard server.',
+              ru: 'Не удалось связаться с сервером.',
+              uz: 'CommitGuard serveri bilan bog‘lanib bo‘lmadi.',
+            })
       );
     } finally {
       setIsDrafting(false);
     }
+  }
+
+  async function handleScanAllInbox() {
+    if (filteredSortedInbox.length === 0 || isScanningAll) return;
+
+    const candidates = filteredSortedInbox.slice(0, 6);
+    setIsScanningAll(true);
+    setScanProgress({ done: 0, total: candidates.length });
+    setErrorMsg(null);
+    setInboxError(null);
+
+    const results: Record<string, DraftResponsePayload> = { ...scannedDrafts };
+    let firstActionableMsg: GmailMessageItem | null = null;
+    let firstMsg: GmailMessageItem | null = null;
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const msg = candidates[i];
+      if (!firstMsg) firstMsg = msg;
+      const msgThread = `${tr(lang, { en: 'From', ru: 'От', uz: 'Kimdan' })}: ${msg.from}\n${tr(
+        lang,
+        { en: 'Subject', ru: 'Тема', uz: 'Mavzu' }
+      )}: ${msg.subject}\n\n${msg.bodyText || msg.snippet}`;
+
+      try {
+        const payload = await requestDraftFromServer({
+          effectiveThread: msgThread,
+          intent: '',
+        });
+        results[msg.id] = payload;
+        setScannedDrafts((prev) => ({ ...prev, [msg.id]: payload }));
+        if (!firstActionableMsg && payload.reply_needed) {
+          firstActionableMsg = msg;
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : tr(lang, {
+                en: 'Failed while scanning inbox.',
+                ru: 'Ошибка при сканировании входящих.',
+                uz: 'Kiruvchi xatlarni skanerlashda xatolik yuz berdi.',
+              })
+        );
+      } finally {
+        setScanProgress({ done: i + 1, total: candidates.length });
+      }
+    }
+
+    const focusMsg = firstActionableMsg ?? firstMsg;
+    if (focusMsg && results[focusMsg.id]) {
+      setSelectedEmail(focusMsg);
+      setRecipientEmail(focusMsg.replyToEmail);
+      setEmailSubject(focusMsg.subject);
+      setThreadContext(
+        `${tr(lang, { en: 'From', ru: 'От', uz: 'Kimdan' })}: ${focusMsg.from}\n${tr(lang, {
+          en: 'Subject',
+          ru: 'Тема',
+          uz: 'Mavzu',
+        })}: ${focusMsg.subject}\n\n${focusMsg.bodyText || focusMsg.snippet}`
+      );
+      setUserIntent('');
+      applyDraftPayload(results[focusMsg.id]);
+    }
+
+    setIsScanningAll(false);
+    setScanProgress(null);
   }
 
   async function handleEditReply(nextText: string) {
@@ -386,6 +559,34 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     if (!draftResult?.contradiction_check.safe_replacement) return;
     void handleEditReply(draftResult.contradiction_check.safe_replacement);
     setContradictionResolved(true);
+  }
+
+  function openPostReplyProjectPrompt() {
+    const suggested = draftResult?.suggested_project;
+    const fallbackTitle =
+      (selectedEmail?.subject || emailSubject || '').replace(/^re:\s*/i, '').trim() ||
+      tr(lang, {
+        en: 'Client project',
+        ru: 'Проект клиента',
+        uz: 'Mijoz loyihasi',
+      });
+    const fallbackClient =
+      selectedEmail?.from.replace(/<[^>]+>/g, '').trim() ||
+      selectedEmail?.replyToEmail ||
+      recipientEmail ||
+      '';
+
+    setProjectSavedNotice(null);
+    setProjectPrompt({
+      title: suggested?.title?.trim() || fallbackTitle,
+      clientName: suggested?.clientName?.trim() || fallbackClient,
+      dueDate: suggested?.dueDate || defaultDueDateIso(7),
+      notes:
+        suggested?.notes?.trim() ||
+        editableReply.split(/\n+/)[0]?.slice(0, 280) ||
+        '',
+      status: suggested?.recommendedStatus || 'Working',
+    });
   }
 
   const needsManager = useMemo(() => {
@@ -424,8 +625,14 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         {
           channel: workspaceMode,
           subject: isEmailMode
-            ? emailSubject || selectedEmail?.subject || (isRu ? 'Ответ на письмо' : 'Email reply')
-            : `${isRu ? 'Сообщение' : 'Quick Message'} (${quickPlatformLabel})`,
+            ? emailSubject ||
+              selectedEmail?.subject ||
+              tr(lang, { en: 'Email reply', ru: 'Ответ на письмо', uz: 'Email javobi' })
+            : `${tr(lang, {
+                en: 'Quick Message',
+                ru: 'Сообщение',
+                uz: 'Tezkor xabar',
+              })} (${quickPlatformLabel})`,
           replyText: editableReply,
           managerSigner: managerName.trim() || '',
         },
@@ -435,21 +642,28 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       setCopied(true);
       setActionNotice(
         isEmailMode
-          ? isRu
-            ? 'Ответ подтвержден и скопирован в буфер обмена.'
-            : 'Reply approved and copied to clipboard.'
-          : isRu
-            ? 'Сообщение подтверждено и скопировано в буфер обмена.'
-            : 'Message approved and copied to clipboard.'
+          ? tr(lang, {
+              en: 'Reply approved and copied to clipboard.',
+              ru: 'Ответ подтвержден и скопирован в буфер обмена.',
+              uz: 'Javob tasdiqlandi va buferga nusxalandi.',
+            })
+          : tr(lang, {
+              en: 'Message approved and copied to clipboard.',
+              ru: 'Сообщение подтверждено и скопировано в буфер обмена.',
+              uz: 'Xabar tasdiqlandi va buferga nusxalandi.',
+            })
       );
+      openPostReplyProjectPrompt();
       setTimeout(() => setCopied(false), 2500);
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : isRu
-            ? 'Не удалось подтвердить ответ.'
-            : 'Approval failed.'
+          : tr(lang, {
+              en: 'Approval failed.',
+              ru: 'Не удалось подтвердить ответ.',
+              uz: 'Tasdiqlash amalga oshmadi.',
+            })
       );
     } finally {
       setIsApproving(false);
@@ -461,16 +675,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     const to = (selectedEmail?.replyToEmail || recipientEmail).trim();
     if (!to) {
       setErrorMsg(
-        isRu
-          ? 'Укажите email получателя перед отправкой или сохранением в Gmail.'
-          : 'Enter a recipient email address before sending or saving to Gmail.'
+        tr(lang, {
+          en: 'Enter a recipient email address before sending or saving to Gmail.',
+          ru: 'Укажите email получателя перед отправкой или сохранением в Gmail.',
+          uz: 'Gmail orqali yuborish yoki saqlashdan oldin qabul qiluvchi emailini kiriting.',
+        })
       );
       return;
     }
     const rawSubject = (
       selectedEmail?.subject ||
       emailSubject ||
-      (isRu ? 'Ответ клиенту' : 'Client reply')
+      tr(lang, { en: 'Client reply', ru: 'Ответ клиенту', uz: 'Mijozga javob' })
     ).trim();
     const formattedSubject = /^re:/i.test(rawSubject) ? rawSubject : `Re: ${rawSubject}`;
     setErrorMsg(null);
@@ -492,16 +708,20 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       if (pendingGmailAction.mode === 'send') {
         await sendGmailReply(gmailAccessToken, pendingGmailAction, lang);
         setActionNotice(
-          isRu
-            ? `Письмо отправлено через Gmail на ${pendingGmailAction.to}.`
-            : `Email sent via Gmail to ${pendingGmailAction.to}.`
+          tr(lang, {
+            en: `Email sent via Gmail to ${pendingGmailAction.to}.`,
+            ru: `Письмо отправлено через Gmail на ${pendingGmailAction.to}.`,
+            uz: `Xat Gmail orqali ${pendingGmailAction.to} manziliga yuborildi.`,
+          })
         );
       } else {
         await createGmailDraft(gmailAccessToken, pendingGmailAction, lang);
         setActionNotice(
-          isRu
-            ? `Черновик сохранен в вашем Gmail для ${pendingGmailAction.to}.`
-            : `Draft saved in your Gmail account for ${pendingGmailAction.to}.`
+          tr(lang, {
+            en: `Draft saved in your Gmail account for ${pendingGmailAction.to}.`,
+            ru: `Черновик сохранен в вашем Gmail для ${pendingGmailAction.to}.`,
+            uz: `Qoralama Gmail hisobingizda ${pendingGmailAction.to} uchun saqlandi.`,
+          })
         );
       }
 
@@ -517,6 +737,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       );
 
       setPendingGmailAction(null);
+      openPostReplyProjectPrompt();
     } catch (err) {
       setPendingGmailAction(null);
       if (err instanceof GmailAuthError) {
@@ -526,13 +747,58 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : isRu
-              ? 'Не удалось выполнить действие в Gmail.'
-              : 'Gmail action failed.'
+            : tr(lang, {
+                en: 'Gmail action failed.',
+                ru: 'Не удалось выполнить действие в Gmail.',
+                uz: 'Gmail amalini bajarib bo‘lmadi.',
+              })
         );
       }
     } finally {
       setIsExecutingGmail(false);
+    }
+  }
+
+  async function handleSavePromptedProject(e: React.FormEvent) {
+    e.preventDefault();
+    if (!projectPrompt || !projectPrompt.title.trim()) return;
+    setIsSavingProject(true);
+    setErrorMsg(null);
+    try {
+      const saved = await onAddProject({
+        title: projectPrompt.title.trim(),
+        clientName: projectPrompt.clientName.trim(),
+        approved_due_date: projectPrompt.dueDate,
+        notes: projectPrompt.notes.trim(),
+        status: projectPrompt.status,
+      });
+      const statusText =
+        saved.status === 'Pending'
+          ? tr(lang, { en: 'Pending', ru: 'Ожидает', uz: 'Kutilmoqda' })
+          : saved.status === 'Working'
+            ? tr(lang, { en: 'Working', ru: 'В работе', uz: 'Jarayonda' })
+            : tr(lang, { en: 'Done', ru: 'Готово', uz: 'Bajarildi' });
+
+      setProjectSavedNotice(
+        tr(lang, {
+          en: `Added "${saved.title}" to Projects (${statusText}).`,
+          ru: `Проект «${saved.title}» добавлен в список (${statusText}).`,
+          uz: `«${saved.title}» Loyihalarga qo‘shildi (${statusText}).`,
+        })
+      );
+      setProjectPrompt(null);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : tr(lang, {
+              en: 'Could not save project.',
+              ru: 'Не удалось сохранить проект.',
+              uz: 'Loyihani saqlab bo‘lmadi.',
+            })
+      );
+    } finally {
+      setIsSavingProject(false);
     }
   }
 
@@ -553,36 +819,52 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             {isEmailMode ? (
               <>
                 <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{isRu ? 'Gmail и деловая переписка' : 'Gmail & Formal Email Replies'}</span>
+                <span>
+                  {tr(lang, {
+                    en: 'Gmail & Formal Email Replies',
+                    ru: 'Gmail и деловая переписка',
+                    uz: 'Gmail va rasmiy email javoblari',
+                  })}
+                </span>
               </>
             ) : (
               <>
                 <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>
-                  {isRu
-                    ? 'Генератор сообщений для мессенджеров и соцсетей'
-                    : 'Social & Messaging Generator'}
+                  {tr(lang, {
+                    en: 'Social & Messaging Generator',
+                    ru: 'Генератор сообщений для мессенджеров и соцсетей',
+                    uz: 'Messenjer va ijtimoiy tarmoqlar generatori',
+                  })}
                 </span>
               </>
             )}
           </div>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
             {isEmailMode
-              ? isRu
-                ? 'Безопасные ответы на письма'
-                : 'Policy-Safe Email Replies'
-              : isRu
-                ? 'Четкие быстрые сообщения'
-                : 'Clear Quick Messages'}
+              ? tr(lang, {
+                  en: 'Policy-Safe Email Replies',
+                  ru: 'Безопасные ответы на письма',
+                  uz: 'Qoidalarga mos email javoblari',
+                })
+              : tr(lang, {
+                  en: 'Clear Quick Messages',
+                  ru: 'Четкие быстрые сообщения',
+                  uz: 'Aniq tezkor xabarlar',
+                })}
           </h1>
           <p className="mt-1 text-sm text-slate-600">
             {isEmailMode
-              ? isRu
-                ? 'Сортируйте входящие по важности, выбирайте письмо и готовьте проверенный по правилам ответ для отправки через Gmail.'
-                : 'Triage your Gmail inbox by importance, pick a message, and draft a verified reply ready to send.'
-              : isRu
-                ? 'Создавайте короткие ответы до 70 слов для WhatsApp, Telegram, SMS или личных сообщений с проверкой по вашим правилам.'
-                : 'Draft crisp under-70-word replies for WhatsApp, Telegram, SMS, or social DMs checked against your rules.'}
+              ? tr(lang, {
+                  en: 'Let AI scan your inbox into drafts, verify every commitment against your business info and rules, and approve before sending.',
+                  ru: 'ИИ сканирует входящие в черновики, проверяет обещания по вашему профилю и правилам — а вы утверждаете ответ перед отправкой.',
+                  uz: 'AI kiruvchi xatlarni qoralama sifatida skanerlaydi, har bir va’dani biznes profili va qoidalaringiz bo‘yicha tekshiradi — yuborishdan oldin siz tasdiqlaysiz.',
+                })
+              : tr(lang, {
+                  en: 'Draft crisp under-70-word replies for WhatsApp, Telegram, SMS, or social DMs checked against your business info and rules.',
+                  ru: 'Создавайте короткие ответы до 70 слов для WhatsApp, Telegram, SMS или личных сообщений с проверкой по вашему профилю и правилам.',
+                  uz: 'WhatsApp, Telegram, SMS yoki ijtimoiy tarmoqlar uchun biznesingiz ma’lumoti va qoidalari bilan tekshirilgan 70 so‘zgacha qisqa javoblar yozing.',
+                })}
           </p>
         </div>
 
@@ -594,12 +876,16 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               className="text-xs font-medium text-slate-600 underline-offset-4 hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
             >
               {showInbox
-                ? isRu
-                  ? 'Скрыть входящие Gmail'
-                  : 'Hide Gmail Inbox'
-                : isRu
-                  ? 'Показать входящие Gmail'
-                  : 'Show Gmail Inbox'}
+                ? tr(lang, {
+                    en: 'Hide Gmail Inbox',
+                    ru: 'Скрыть входящие Gmail',
+                    uz: 'Gmail kiruvchini yashirish',
+                  })
+                : tr(lang, {
+                    en: 'Show Gmail Inbox',
+                    ru: 'Показать входящие Gmail',
+                    uz: 'Gmail kiruvchini ko‘rsatish',
+                  })}
             </button>
           )}
 
@@ -609,12 +895,16 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             className="text-xs font-medium text-slate-500 underline-offset-4 hover:text-slate-950 hover:underline whitespace-nowrap shrink-0"
           >
             {showExamples
-              ? isRu
-                ? 'Скрыть примеры'
-                : 'Hide examples'
-              : isRu
-                ? 'Попробовать пример'
-                : 'Try an example'}
+              ? tr(lang, {
+                  en: 'Hide examples',
+                  ru: 'Скрыть примеры',
+                  uz: 'Namunalarni yashirish',
+                })
+              : tr(lang, {
+                  en: 'Try an example',
+                  ru: 'Попробовать пример',
+                  uz: 'Namunani sinab ko‘rish',
+                })}
           </button>
 
           <button
@@ -623,12 +913,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
           >
             <PenLine className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{isRu ? 'Написать вручную' : 'Write Your Own'}</span>
+            <span>
+              {tr(lang, {
+                en: 'Write Your Own',
+                ru: 'Написать вручную',
+                uz: 'Qo‘lda yozish',
+              })}
+            </span>
           </button>
         </div>
       </div>
 
-      {/* Email mode only: Gmail Inbox with importance triage */}
+      {/* Email mode only: Gmail Inbox with AI Batch Scan & importance triage */}
       <AnimatePresence initial={false}>
         {isEmailMode && showInbox && (
           <motion.section
@@ -647,14 +943,30 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   </div>
                   <div>
                     <h2 className="text-sm font-semibold text-slate-900">
-                      {isRu
-                        ? 'Подключите входящие Gmail (необязательно)'
-                        : 'Connect Gmail Inbox (Optional)'}
+                      {gmailLinked
+                        ? tr(lang, {
+                            en: 'Gmail linked — click to open your inbox',
+                            ru: 'Gmail привязан — нажмите, чтобы открыть входящие',
+                            uz: 'Gmail ulangan — kiruvchi xatlarni ochish uchun bosing',
+                          })
+                        : tr(lang, {
+                            en: 'Connect Gmail Inbox (Optional)',
+                            ru: 'Подключите входящие Gmail (необязательно)',
+                            uz: 'Gmail pochtasini ulash (ixtiyoriy)',
+                          })}
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-600">
-                      {isRu
-                        ? 'Подключите Gmail, чтобы сортировать письма по важности и отвечать прямо здесь, или нажмите «Написать вручную», чтобы вставить письмо текстом.'
-                        : 'Connect Gmail to sort messages by importance and reply directly here, or click Write Your Own to paste any email.'}
+                      {gmailLinked
+                        ? tr(lang, {
+                            en: 'Your permission is already saved. Re-open your mailbox session without re-granting consent, or paste any email manually.',
+                            ru: 'Ваше разрешение уже сохранено. Откройте сессию почты без повторного запроса прав или вставьте письмо вручную.',
+                            uz: 'Ruxsatingiz allaqachon saqlangan. Qayta rozilik so‘ramasdan pochtani oching yoki xatni qo‘lda joylashtiring.',
+                          })
+                        : tr(lang, {
+                            en: 'Authorize Gmail once so AI can scan incoming messages into drafts for your review, or click Write Your Own to paste any email.',
+                            ru: 'Подключите Gmail один раз, чтобы ИИ сканировал письма в черновики на вашу проверку, или нажмите «Написать вручную».',
+                            uz: 'AI kiruvchi xatlarni tekshiruvingiz uchun qoralama qilib skanerlashi uchun Gmail’ni bir marta ulang yoki «Qo‘lda yozish»ni bosing.',
+                          })}
                     </p>
                   </div>
                 </div>
@@ -664,7 +976,19 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   className="inline-flex items-center gap-2 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 whitespace-nowrap shrink-0"
                 >
                   <Inbox className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{isRu ? 'Подключить Gmail' : 'Connect Gmail'}</span>
+                  <span>
+                    {gmailLinked
+                      ? tr(lang, {
+                          en: 'Open Saved Gmail',
+                          ru: 'Открыть Gmail',
+                          uz: 'Saqlangan Gmail’ni ochish',
+                        })
+                      : tr(lang, {
+                          en: 'Connect Gmail',
+                          ru: 'Подключить Gmail',
+                          uz: 'Gmail’ni ulash',
+                        })}
+                  </span>
                 </button>
               </div>
             ) : (
@@ -674,39 +998,53 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     <div className="flex items-center gap-2">
                       <Inbox className="h-4 w-4 text-slate-700" aria-hidden="true" />
                       <h2 className="text-sm font-semibold text-slate-900">
-                        {isRu ? 'Входящие Gmail' : 'Gmail Inbox'}
+                        {tr(lang, {
+                          en: 'Gmail Inbox',
+                          ru: 'Входящие Gmail',
+                          uz: 'Gmail kiruvchi',
+                        })}
                       </h2>
                     </div>
 
                     {/* 4 importance filter options */}
                     <div
                       role="group"
-                      aria-label={isRu ? 'Фильтр писем по важности' : 'Filter emails by importance'}
+                      aria-label={tr(lang, {
+                        en: 'Filter emails by importance',
+                        ru: 'Фильтр писем по важности',
+                        uz: 'Xatlarni muhimlik bo‘yicha filtrlash',
+                      })}
                       className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
                     >
                       {(
                         [
                           {
                             id: 'all',
-                            label: isRu ? `Все (${filterCounts.all})` : `All (${filterCounts.all})`,
+                            label: `${tr(lang, { en: 'All', ru: 'Все', uz: 'Barchasi' })} (${filterCounts.all})`,
                           },
                           {
                             id: 'high',
-                            label: isRu
-                              ? `Важные (${filterCounts.high})`
-                              : `High Priority (${filterCounts.high})`,
+                            label: `${tr(lang, {
+                              en: 'High Priority',
+                              ru: 'Важные',
+                              uz: 'Muhim',
+                            })} (${filterCounts.high})`,
                           },
                           {
                             id: 'unread',
-                            label: isRu
-                              ? `Непрочитанные (${filterCounts.unread})`
-                              : `Unread (${filterCounts.unread})`,
+                            label: `${tr(lang, {
+                              en: 'Unread',
+                              ru: 'Непрочитанные',
+                              uz: 'O‘qilmagan',
+                            })} (${filterCounts.unread})`,
                           },
                           {
                             id: 'starred',
-                            label: isRu
-                              ? `Со звездочкой (${filterCounts.starred})`
-                              : `Starred (${filterCounts.starred})`,
+                            label: `${tr(lang, {
+                              en: 'Starred',
+                              ru: 'Со звездочкой',
+                              uz: 'Yulduzchali',
+                            })} (${filterCounts.starred})`,
                           },
                         ] as const
                       ).map((tab) => (
@@ -735,14 +1073,41 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     >
                       <ArrowUpDown className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
                       <span>
-                        {isRu
-                          ? `Сортировка: ${inboxSort === 'priority' ? 'Сначала важные' : 'Сначала новые'}`
-                          : `Sort: ${inboxSort === 'priority' ? 'Priority First' : 'Newest First'}`}
+                        {tr(lang, {
+                          en: `Sort: ${inboxSort === 'priority' ? 'Priority First' : 'Newest First'}`,
+                          ru: `Сортировка: ${inboxSort === 'priority' ? 'Сначала важные' : 'Сначала новые'}`,
+                          uz: `Saralash: ${inboxSort === 'priority' ? 'Avval muhimlari' : 'Avval yangilari'}`,
+                        })}
                       </span>
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleScanAllInbox()}
+                      disabled={isScanningAll || filteredSortedInbox.length === 0}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles
+                        className={`h-3.5 w-3.5 ${isScanningAll ? 'animate-pulse' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {isScanningAll && scanProgress
+                          ? tr(lang, {
+                              en: `Scanning ${scanProgress.done}/${scanProgress.total}...`,
+                              ru: `Сканирование ${scanProgress.done}/${scanProgress.total}...`,
+                              uz: `Skanerlanmoqda ${scanProgress.done}/${scanProgress.total}...`,
+                            })
+                          : tr(lang, {
+                              en: 'AI Scan & Draft All',
+                              ru: 'ИИ-скан всех писем',
+                              uz: 'Hammasini AI skanerlash',
+                            })}
+                      </span>
+                    </button>
+
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
@@ -759,15 +1124,19 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                           type="text"
                           value={inboxSearch}
                           onChange={(e) => setInboxSearch(e.target.value)}
-                          placeholder={isRu ? 'Поиск по почте...' : 'Search inbox...'}
-                          className="w-40 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none sm:w-52"
+                          placeholder={tr(lang, {
+                            en: 'Search inbox...',
+                            ru: 'Поиск по почте...',
+                            uz: 'Pochtadan qidirish...',
+                          })}
+                          className="w-36 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none sm:w-44"
                         />
                       </div>
                       <button
                         type="submit"
                         className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                       >
-                        {isRu ? 'Найти' : 'Search'}
+                        {tr(lang, { en: 'Search', ru: 'Найти', uz: 'Qidirish' })}
                       </button>
                     </form>
 
@@ -775,14 +1144,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       type="button"
                       onClick={() => void fetchInbox(inboxSearch)}
                       disabled={inboxLoading}
-                      aria-label={isRu ? 'Обновить входящие' : 'Refresh inbox'}
+                      aria-label={tr(lang, {
+                        en: 'Refresh inbox',
+                        ru: 'Обновить входящие',
+                        uz: 'Kiruvchini yangilash',
+                      })}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`h-3.5 w-3.5 ${inboxLoading ? 'animate-spin' : ''}`}
                         aria-hidden="true"
                       />
-                      <span>{isRu ? 'Обновить' : 'Refresh'}</span>
+                      <span>{tr(lang, { en: 'Refresh', ru: 'Обновить', uz: 'Yangilash' })}</span>
                     </button>
                   </div>
                 </div>
@@ -807,14 +1180,17 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   </div>
                 ) : filteredSortedInbox.length === 0 ? (
                   <p className="py-4 text-center text-xs text-slate-500">
-                    {isRu
-                      ? 'Нет писем, подходящих под выбранный фильтр.'
-                      : 'No emails match this filter.'}
+                    {tr(lang, {
+                      en: 'No emails match this filter.',
+                      ru: 'Нет писем, подходящих под выбранный фильтр.',
+                      uz: 'Ushbu filtrga mos xatlar topilmadi.',
+                    })}
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                     {filteredSortedInbox.map((msg) => {
                       const active = selectedEmail?.id === msg.id;
+                      const scanned = scannedDrafts[msg.id];
                       return (
                         <button
                           key={msg.id}
@@ -865,16 +1241,53 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             >
                               {msg.snippet}
                             </p>
-                            {msg.priority === 'high' && (
-                              <div
-                                className={`pt-0.5 text-[10px] font-semibold ${
-                                  active ? 'text-amber-300' : 'text-amber-700'
-                                }`}
-                              >
-                                {isRu ? 'Важное' : 'High Priority'}
-                                {msg.priorityReason ? ` · ${msg.priorityReason}` : ''}
-                              </div>
-                            )}
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[10px] font-semibold">
+                              {msg.priority === 'high' && (
+                                <span className={active ? 'text-amber-300' : 'text-amber-700'}>
+                                  {tr(lang, {
+                                    en: 'High Priority',
+                                    ru: 'Важное',
+                                    uz: 'Muhim',
+                                  })}
+                                  {msg.priorityReason ? ` · ${msg.priorityReason}` : ''}
+                                </span>
+                              )}
+                              {scanned && (
+                                <span
+                                  className={
+                                    !scanned.reply_needed
+                                      ? active
+                                        ? 'text-slate-300'
+                                        : 'text-slate-500'
+                                      : scanned.contradiction_check.verdict === 'CONTRADICTION'
+                                        ? active
+                                          ? 'text-red-300'
+                                          : 'text-red-700'
+                                        : active
+                                          ? 'text-emerald-300'
+                                          : 'text-emerald-700'
+                                  }
+                                >
+                                  {!scanned.reply_needed
+                                    ? tr(lang, {
+                                        en: 'AI: No reply needed',
+                                        ru: 'ИИ: Ответ не нужен',
+                                        uz: 'AI: Javob shart emas',
+                                      })
+                                    : scanned.contradiction_check.verdict === 'CONTRADICTION'
+                                      ? tr(lang, {
+                                          en: 'AI Draft · Conflict caught',
+                                          ru: 'Черновик ИИ · Конфликт правил',
+                                          uz: 'AI qoralama · Qoida ziddiyati',
+                                        })
+                                      : tr(lang, {
+                                          en: 'AI Draft ready for review',
+                                          ru: 'Черновик ИИ готов к проверке',
+                                          uz: 'AI qoralama ko‘rib chiqishga tayyor',
+                                        })}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </button>
                       );
@@ -892,11 +1305,19 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
             <span className="font-semibold text-slate-800">
-              {isRu ? 'Куда вы отправляете сообщение?' : 'Where are you sending this?'}
+              {tr(lang, {
+                en: 'Where are you sending this?',
+                ru: 'Куда вы отправляете сообщение?',
+                uz: 'Xabarni qayerga yuboryapsiz?',
+              })}
             </span>
             <div
               role="group"
-              aria-label={isRu ? 'Выбор площадки для сообщения' : 'Select messaging platform'}
+              aria-label={tr(lang, {
+                en: 'Select messaging platform',
+                ru: 'Выбор площадки для сообщения',
+                uz: 'Xabar yuborish platformasini tanlang',
+              })}
               className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
             >
               {platformOptions.map((plat) => (
@@ -916,7 +1337,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             </div>
           </div>
           <span className="text-xs text-slate-500">
-            {isRu ? 'Формат: до 70 слов, без лишних приветствий' : 'Output: under 70 words, zero fluff'}
+            {tr(lang, {
+              en: 'Output: under 70 words, zero fluff',
+              ru: 'Формат: до 70 слов, без лишних приветствий',
+              uz: 'Hajm: 70 so‘zgacha, ortiqcha so‘zlarsiz',
+            })}
           </span>
         </div>
       )}
@@ -933,7 +1358,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3"
           >
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-              <span>{isRu ? 'Примеры сценариев:' : 'Example scenarios:'}</span>
+              <span>
+                {tr(lang, {
+                  en: 'Example scenarios:',
+                  ru: 'Примеры сценариев:',
+                  uz: 'Namuna stsenariylar:',
+                })}
+              </span>
               {visibleScenarios.map((sc) => (
                 <button
                   key={sc.id}
@@ -965,10 +1396,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
                 <div className="min-w-0">
                   <div className="truncate font-semibold text-slate-900">
-                    {isRu ? 'Кому' : 'To'}: {selectedEmail.replyToEmail}
+                    {tr(lang, { en: 'To', ru: 'Кому', uz: 'Kimga' })}: {selectedEmail.replyToEmail}
                   </div>
                   <div className="truncate text-slate-500">
-                    {isRu ? 'Тема' : 'Subject'}: {selectedEmail.subject}
+                    {tr(lang, { en: 'Subject', ru: 'Тема', uz: 'Mavzu' })}: {selectedEmail.subject}
                   </div>
                 </div>
                 <button
@@ -978,7 +1409,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     setRecipientEmail('');
                     setEmailSubject('');
                   }}
-                  aria-label={isRu ? 'Очистить выбранное письмо' : 'Clear selected email'}
+                  aria-label={tr(lang, {
+                    en: 'Clear selected email',
+                    ru: 'Очистить выбранное письмо',
+                    uz: 'Tanlangan xatni tozalash',
+                  })}
                   className="text-slate-400 hover:text-slate-700"
                 >
                   <X className="h-4 w-4" aria-hidden="true" />
@@ -990,9 +1425,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
                   <Info className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
                   <span>
-                    {isRu
-                      ? 'Автоматический адрес no-reply — обычно не принимает и не требует ответа.'
-                      : 'Automated no-reply address — usually does not accept or need replies.'}
+                    {tr(lang, {
+                      en: 'Automated no-reply address — usually does not accept or need replies.',
+                      ru: 'Автоматический адрес no-reply — обычно не принимает и не требует ответа.',
+                      uz: 'Avtomatik no-reply manzili — odatda javob qabul qilmaydi va javob talab etmaydi.',
+                    })}
                   </span>
                 </div>
               )}
@@ -1006,7 +1443,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     htmlFor="to-email"
                     className="mb-1 block text-xs font-semibold text-slate-700"
                   >
-                    {isRu ? 'Email получателя (для Gmail)' : 'Recipient Email (for Gmail)'}
+                    {tr(lang, {
+                      en: 'Recipient Email (for Gmail)',
+                      ru: 'Email получателя (для Gmail)',
+                      uz: 'Qabul qiluvchi emaili (Gmail uchun)',
+                    })}
                   </label>
                   <input
                     id="to-email"
@@ -1022,14 +1463,18 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     htmlFor="email-subject"
                     className="mb-1 block text-xs font-semibold text-slate-700"
                   >
-                    {isRu ? 'Тема письма' : 'Subject'}
+                    {tr(lang, { en: 'Subject', ru: 'Тема письма', uz: 'Mavzu' })}
                   </label>
                   <input
                     id="email-subject"
                     type="text"
                     value={emailSubject}
                     onChange={(e) => setEmailSubject(e.target.value)}
-                    placeholder={isRu ? 'Обновление по срокам проекта' : 'Project timeline update'}
+                    placeholder={tr(lang, {
+                      en: 'Project timeline update',
+                      ru: 'Обновление по срокам проекта',
+                      uz: 'Loyiha muddati bo‘yicha yangilik',
+                    })}
                     className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
                   />
                 </div>
@@ -1043,12 +1488,16 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               className="mb-1.5 block text-sm font-semibold text-slate-900"
             >
               {isEmailMode
-                ? isRu
-                  ? 'Что написал клиент в письме?'
-                  : 'What did the client email?'
-                : isRu
-                  ? 'Что вам написали?'
-                  : 'What did they message you?'}
+                ? tr(lang, {
+                    en: 'What did the client email?',
+                    ru: 'Что написал клиент в письме?',
+                    uz: 'Mijoz xatda nima yozdi?',
+                  })
+                : tr(lang, {
+                    en: 'What did they message you?',
+                    ru: 'Что вам написали?',
+                    uz: 'Sizga nima deb yozishdi?',
+                  })}
             </label>
             <textarea
               ref={clientInputRef}
@@ -1058,27 +1507,62 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               onChange={(e) => setThreadContext(e.target.value)}
               placeholder={
                 isEmailMode
-                  ? isRu
-                    ? 'Выберите письмо выше или вставьте его текст сюда...'
-                    : 'Pick an email above or paste their email here...'
-                  : isRu
-                    ? `Вставьте сообщение из ${quickPlatformLabel} сюда (необязательно)...`
-                    : `Paste the ${quickPlatformLabel} message here (optional)...`
+                  ? tr(lang, {
+                      en: 'Pick an email above or paste their email here...',
+                      ru: 'Выберите письмо выше или вставьте его текст сюда...',
+                      uz: 'Yuqoridan xatni tanlang yoki matnini shu yerga joylashtiring...',
+                    })
+                  : tr(lang, {
+                      en: `Paste the ${quickPlatformLabel} message here (optional)...`,
+                      ru: `Вставьте сообщение из ${quickPlatformLabel} сюда (необязательно)...`,
+                      uz: `${quickPlatformLabel} xabarini shu yerga joylashtiring (ixtiyoriy)...`,
+                    })
               }
               className="w-full rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-sm leading-relaxed text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
             />
           </div>
 
           <div>
-            <div className="mb-1.5 flex items-center justify-between gap-2">
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="your-intent" className="text-sm font-semibold text-slate-900">
-                {isRu ? 'Уточнение от вас (необязательно)' : 'Your goal or note (optional)'}
+                {tr(lang, {
+                  en: 'Your goal or note (optional)',
+                  ru: 'Уточнение от вас (необязательно)',
+                  uz: 'Sizning maqsadingiz yoki izohingiz (ixtiyoriy)',
+                })}
               </label>
-              <span className="text-[11px] font-medium text-blue-700">
-                {isRu
-                  ? `Продуктов в базе: ${products.length}`
-                  : `${products.length} catalog items active`}
-              </span>
+              <div className="flex items-center gap-2.5 text-[11px] font-medium">
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('rules')}
+                  className={`inline-flex items-center gap-1 hover:underline ${
+                    hasBusinessContext ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  <Building2 className="h-3 w-3" aria-hidden="true" />
+                  <span>
+                    {hasBusinessContext
+                      ? tr(lang, {
+                          en: 'Business info active',
+                          ru: 'Профиль бизнеса активен',
+                          uz: 'Biznes profili faol',
+                        })
+                      : tr(lang, {
+                          en: 'Add business info',
+                          ru: 'Заполнить о бизнесе',
+                          uz: 'Biznes haqida yozing',
+                        })}
+                  </span>
+                </button>
+                <span className="text-slate-300">·</span>
+                <span className="text-blue-700 tabular-nums">
+                  {tr(lang, {
+                    en: `${products.length} products`,
+                    ru: `Продуктов: ${products.length}`,
+                    uz: `Mahsulotlar: ${products.length}`,
+                  })}
+                </span>
+              </div>
             </div>
             <textarea
               ref={intentInputRef}
@@ -1088,12 +1572,16 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               onChange={(e) => setUserIntent(e.target.value)}
               placeholder={
                 isEmailMode
-                  ? isRu
-                    ? 'Оставьте пустым, чтобы ассистент сам ответил по вашим Продуктам и Правилам, или уточните (напр.: «Предложи тариф Pro»).'
-                    : 'Leave blank to let the assistant auto-answer from your Products & Rules, or add a note (e.g. "Say Tuesday works").'
-                  : isRu
-                    ? 'Оставьте пустым для автоответа по Продуктам и Правилам или уточните задачу...'
-                    : 'Leave blank to auto-answer from Products & Rules, or add a quick instruction...'
+                  ? tr(lang, {
+                      en: 'Leave blank to let AI auto-answer from your Business Profile, Products & Rules, or add a note (e.g. "Say Tuesday works").',
+                      ru: 'Оставьте пустым, чтобы ИИ сам ответил по Профилю бизнеса, Продуктам и Правилам, или уточните (напр.: «Предложи тариф Pro»).',
+                      uz: 'AI Biznes profili, Mahsulotlar va Qoidalaringiz asosida avtomatik javob tuzishi uchun bo‘sh qoldiring yoki izoh yozing.',
+                    })
+                  : tr(lang, {
+                      en: 'Leave blank to auto-answer from Business Profile, Products & Rules, or add a quick instruction...',
+                      ru: 'Оставьте пустым для автоответа по Профилю бизнеса, Продуктам и Правилам или уточните задачу...',
+                      uz: 'Avtomatik javob uchun bo‘sh qoldiring yoki qisqa ko‘rsatma bering...',
+                    })
               }
               className="w-full rounded-lg border border-slate-200 bg-white p-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
             />
@@ -1115,23 +1603,31 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             className="w-full rounded-lg bg-slate-950 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isDrafting
-              ? isRu
-                ? 'Подбираю товары и проверяю правила...'
-                : 'Checking products & rules...'
+              ? tr(lang, {
+                  en: 'Checking business info, products & rules...',
+                  ru: 'Проверяю профиль, товары и правила...',
+                  uz: 'Biznes profili, mahsulotlar va qoidalar tekshirilmoqda...',
+                })
               : isEmailMode
-                ? isRu
-                  ? 'Подготовить ответ ассистента'
-                  : 'Draft Assistant Reply'
-                : isRu
-                  ? 'Сформировать быстрый ответ'
-                  : 'Generate Assistant Message'}
+                ? tr(lang, {
+                    en: 'Draft Assistant Reply',
+                    ru: 'Подготовить ответ ассистента',
+                    uz: 'AI javob qoralamasini tayyorlash',
+                  })
+                : tr(lang, {
+                    en: 'Generate Assistant Message',
+                    ru: 'Сформировать быстрый ответ',
+                    uz: 'Tezkor AI javobini yaratish',
+                  })}
           </button>
 
           {draftResult && draftResult.pii_scrub.maskedCount > 0 && (
             <p className="text-xs text-slate-500">
-              {isRu
-                ? `Личные данные скрыты автоматически (замаскировано элементов: ${draftResult.pii_scrub.maskedCount} до обработки ИИ).`
-                : `Personal details protected automatically (${draftResult.pii_scrub.maskedCount} items masked before AI).`}
+              {tr(lang, {
+                en: `Personal details protected automatically (${draftResult.pii_scrub.maskedCount} items masked before AI).`,
+                ru: `Личные данные скрыты автоматически (замаскировано элементов: ${draftResult.pii_scrub.maskedCount} до обработки ИИ).`,
+                uz: `Shaxsiy ma’lumotlar avtomatik himoyalandi (AI dan oldin ${draftResult.pii_scrub.maskedCount} ta element yashirildi).`,
+              })}
             </p>
           )}
         </form>
@@ -1142,21 +1638,29 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             <div className="flex min-h-[340px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50/50 p-8 text-center">
               <h2 className="text-base font-semibold text-slate-900">
                 {isEmailMode
-                  ? isRu
-                    ? 'Здесь появится готовый ответ на письмо'
-                    : 'Your email reply appears here'
-                  : isRu
-                    ? 'Здесь появится готовое сообщение'
-                    : 'Your quick message appears here'}
+                  ? tr(lang, {
+                      en: 'Your email reply appears here',
+                      ru: 'Здесь появится готовый ответ на письмо',
+                      uz: 'Email javobingiz shu yerda ko‘rinadi',
+                    })
+                  : tr(lang, {
+                      en: 'Your quick message appears here',
+                      ru: 'Здесь появится готовое сообщение',
+                      uz: 'Tezkor xabaringiz shu yerda ko‘rinadi',
+                    })}
               </h2>
               <p className="mt-1.5 max-w-sm text-sm text-slate-500">
                 {isEmailMode
-                  ? isRu
-                    ? 'Мы делаем письма краткими и сверяем каждую дату, ставку и условие возврата с вашими правилами.'
-                    : 'We keep replies brief and check every date, rate, and refund against your rules.'
-                  : isRu
-                    ? 'Убираем штампы и укладываем ответ для мессенджера в 70 слов с защитой ваших цен и сроков.'
-                    : 'Zero fluff, under 70 words, formatted for chat and checked against your pricing and deadlines.'}
+                  ? tr(lang, {
+                      en: 'We keep replies brief and check every date, rate, and refund against your business profile and rules.',
+                      ru: 'Мы делаем письма краткими и сверяем каждую дату, ставку и условие возврата с профилем бизнеса и правилами.',
+                      uz: 'Javoblar qisqa bo‘ladi hamda har bir sana, narx va qaytarish sharti biznes profilingiz va qoidalaringiz bilan tekshiriladi.',
+                    })
+                  : tr(lang, {
+                      en: 'Zero fluff, under 70 words, formatted for chat and checked against your business info, pricing, and deadlines.',
+                      ru: 'Убираем штампы и укладываем ответ для мессенджера в 70 слов с защитой ваших цен и сроков.',
+                      uz: 'Sun’iy so‘zlarsiz, 70 so‘zgacha, chat uchun moslangan va narx hamda muddatlaringiz bilan tekshirilgan.',
+                    })}
               </p>
             </div>
           ) : (
@@ -1177,26 +1681,36 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     draftResult.unanswerable_gaps.length > 0;
 
                   const title = isRuleConflict
-                    ? isRu
-                      ? 'Внимание: нарушает ваши правила'
-                      : 'Warning: Breaks your rules'
+                    ? tr(lang, {
+                        en: 'Warning: Breaks your rules',
+                        ru: 'Внимание: нарушает ваши правила',
+                        uz: 'Diqqat: Qoidalaringizga zid',
+                      })
                     : draftResult.user_notice?.title ||
                       (draftResult.unanswerable_gaps.length > 0
-                        ? isRu
-                          ? 'Нужно уточнение: не хватает данных'
-                          : 'Action needed: Missing info'
-                        : isRu
-                          ? 'Ответ не требуется'
-                          : 'No reply needed');
+                        ? tr(lang, {
+                            en: 'Action needed: Missing info',
+                            ru: 'Нужно уточнение: не хватает данных',
+                            uz: 'Aniqlashtirish kerak: Ma’lumot yetarli emas',
+                          })
+                        : tr(lang, {
+                            en: 'No reply needed',
+                            ru: 'Ответ не требуется',
+                            uz: 'Javob shart emas',
+                          }));
 
                   const summary = isRuleConflict
-                    ? isRu
-                      ? 'Этот черновик противоречит одному из ваших сохраненных правил.'
-                      : 'This draft conflicts with one of your saved rules.'
+                    ? tr(lang, {
+                        en: 'This draft conflicts with one of your saved rules or business terms.',
+                        ru: 'Этот черновик противоречит одному из ваших правил или данных бизнеса.',
+                        uz: 'Ushbu qoralama saqlangan qoidalaringiz yoki biznes shartlaringizga zid.',
+                      })
                     : draftResult.user_notice?.summary ||
-                      (isRu
-                        ? 'Некоторые запрошенные условия не описаны в ваших правилах.'
-                        : 'Some requested terms are missing from your saved rules.');
+                      tr(lang, {
+                        en: 'Some requested terms are missing from your saved business info or rules.',
+                        ru: 'Некоторые запрошенные условия не описаны в вашем профиле или правилах.',
+                        uz: 'So‘ralgan ayrim shartlar biznes profilingiz yoki qoidalaringizda ko‘rsatilmagan.',
+                      });
 
                   return (
                     <motion.div
@@ -1251,7 +1765,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                               : 'bg-amber-800 text-white group-hover:bg-amber-900'
                           }`}
                         >
-                          <span>{isRu ? 'Подробнее' : 'Full info'}</span>
+                          <span>
+                            {tr(lang, {
+                              en: 'Full info',
+                              ru: 'Подробнее',
+                              uz: 'Batafsil',
+                            })}
+                          </span>
                           <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                         </span>
                       </button>
@@ -1262,19 +1782,29 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               {!draftResult.reply_needed && !forceShowReply ? (
                 <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center">
                   <p className="text-sm font-semibold text-slate-900">
-                    {isRu ? 'Исходящий ответ не создан' : 'No outgoing reply generated'}
+                    {tr(lang, {
+                      en: 'No outgoing reply generated',
+                      ru: 'Исходящий ответ не создан',
+                      uz: 'Javob xati yaratilmadi',
+                    })}
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    {isRu
-                      ? 'Ничего не будет отправлено. Нажмите на уведомление выше, чтобы прочитать подробности.'
-                      : 'Nothing needs to be sent. Click the alert above to read the full explanation.'}
+                    {tr(lang, {
+                      en: 'Nothing needs to be sent. Click the alert above to read the full explanation.',
+                      ru: 'Ничего не будет отправлено. Нажмите на уведомление выше, чтобы прочитать подробности.',
+                      uz: 'Hech narsa yuborish shart emas. To‘liq tushuntirishni o‘qish uchun yuqoridagi xabarni bosing.',
+                    })}
                   </p>
                   <button
                     type="button"
                     onClick={() => setForceShowReply(true)}
                     className="mt-4 rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
                   >
-                    {isRu ? 'Всё равно написать ответ' : 'Write a reply anyway'}
+                    {tr(lang, {
+                      en: 'Write a reply anyway',
+                      ru: 'Всё равно написать ответ',
+                      uz: 'Baribir javob yozish',
+                    })}
                   </button>
                 </div>
               ) : (
@@ -1286,22 +1816,31 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                         className="text-sm font-semibold text-slate-900"
                       >
                         {isEmailMode
-                          ? isRu
-                            ? 'Предлагаемый текст письма'
-                            : 'Suggested email reply'
-                          : isRu
-                            ? `Сообщение для ${quickPlatformLabel}`
-                            : `${quickPlatformLabel} message`}
+                          ? tr(lang, {
+                              en: 'Suggested email reply',
+                              ru: 'Предлагаемый текст письма',
+                              uz: 'Taklif etilayotgan email javobi',
+                            })
+                          : tr(lang, {
+                              en: `${quickPlatformLabel} message`,
+                              ru: `Сообщение для ${quickPlatformLabel}`,
+                              uz: `${quickPlatformLabel} xabari`,
+                            })}
                       </label>
                       <span className="text-xs text-slate-500 tabular-nums">
-                        {metrics?.wordCount ?? 0} {isRu ? 'слов' : 'words'} ·{' '}
+                        {metrics?.wordCount ?? 0}{' '}
+                        {tr(lang, { en: 'words', ru: 'слов', uz: 'so‘z' })} ·{' '}
                         {hasSlopHits
-                          ? isRu
-                            ? 'Есть шаблонные фразы ИИ'
-                            : 'Contains AI clichés'
-                          : isRu
-                            ? 'Без воды и штампов'
-                            : 'No fluff'}
+                          ? tr(lang, {
+                              en: 'Contains AI clichés',
+                              ru: 'Есть шаблонные фразы ИИ',
+                              uz: 'Sun’iy AI iboralari bor',
+                            })
+                          : tr(lang, {
+                              en: 'No fluff',
+                              ru: 'Без воды и штампов',
+                              uz: 'Ortiqcha so‘zlarsiz',
+                            })}
                       </span>
                     </div>
                     <textarea
@@ -1316,7 +1855,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                         <span className="inline-flex items-center gap-1 font-medium text-slate-700">
                           <Package className="h-3.5 w-3.5 text-blue-700" aria-hidden="true" />
                           <span>
-                            {isRu ? 'Данные из каталога продуктов:' : 'From your product catalog:'}
+                            {tr(lang, {
+                              en: 'From your product catalog:',
+                              ru: 'Данные из каталога продуктов:',
+                              uz: 'Mahsulot katalogingizdan:',
+                            })}
                           </span>
                         </span>
                         {draftResult.matched_products.map((prod) => (
@@ -1324,7 +1867,8 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             key={prod.product_id}
                             className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-medium text-slate-800"
                           >
-                            {prod.name} · <span className="font-mono text-blue-700">{prod.price}</span>
+                            {prod.name} ·{' '}
+                            <span className="font-mono text-blue-700">{prod.price}</span>
                           </span>
                         ))}
                       </div>
@@ -1341,12 +1885,16 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       )}
                       <span>
                         {draftResult.proposed_commitments.length > 0
-                          ? isRu
-                            ? 'Подтвердите обещания перед отправкой или копированием'
-                            : 'Confirm your promises before sending or copying'
-                          : isRu
-                            ? 'Готово к отправке'
-                            : 'Ready to send'}
+                          ? tr(lang, {
+                              en: 'Confirm your promises before sending or copying',
+                              ru: 'Подтвердите обещания перед отправкой или копированием',
+                              uz: 'Yuborish yoki nusxalashdan oldin va’dalarni tasdiqlang',
+                            })
+                          : tr(lang, {
+                              en: 'Ready to send',
+                              ru: 'Готово к отправке',
+                              uz: 'Yuborishga tayyor',
+                            })}
                       </span>
                     </div>
 
@@ -1385,18 +1933,28 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                                   {item.deadline_iso ? ` (${item.deadline_iso})` : ''}
                                   <span className="text-slate-500">
                                     {' '}
-                                    · {item.source_doc_id || (isRu ? 'Не подтверждено' : 'Unverified')}
+                                    ·{' '}
+                                    {item.source_doc_id ||
+                                      tr(lang, {
+                                        en: 'Unverified',
+                                        ru: 'Не подтверждено',
+                                        uz: 'Tasdiqlanmagan',
+                                      })}
                                   </span>
                                 </div>
                               </div>
                               <span className="text-xs font-medium text-slate-500">
                                 {checked
-                                  ? isRu
-                                    ? 'Подтверждено'
-                                    : 'Checked'
-                                  : isRu
-                                    ? 'Отметить'
-                                    : 'Check'}
+                                  ? tr(lang, {
+                                      en: 'Checked',
+                                      ru: 'Подтверждено',
+                                      uz: 'Tasdiqlandi',
+                                    })
+                                  : tr(lang, {
+                                      en: 'Check',
+                                      ru: 'Отметить',
+                                      uz: 'Belgilash',
+                                    })}
                               </span>
                             </button>
                           );
@@ -1410,11 +1968,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                           type="text"
                           value={managerName}
                           onChange={(e) => setManagerName(e.target.value)}
-                          placeholder={
-                            isRu
-                              ? 'Имя утверждающего для этой ставки/условия...'
-                              : 'Approver name for this rate or term...'
-                          }
+                          placeholder={tr(lang, {
+                            en: 'Approver name for this rate or term...',
+                            ru: 'Имя утверждающего для этой ставки/условия...',
+                            uz: 'Ushbu narx yoki shartni tasdiqlovchi ismi...',
+                          })}
                           className="min-w-[200px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
                         />
                         <button
@@ -1423,12 +1981,20 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                             setManagerName(
                               user.displayName ||
                                 user.email ||
-                                (isRu ? 'Владелец аккаунта' : 'Account Owner')
+                                tr(lang, {
+                                  en: 'Account Owner',
+                                  ru: 'Владелец аккаунта',
+                                  uz: 'Hisob egasi',
+                                })
                             )
                           }
                           className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
                         >
-                          {isRu ? 'Согласовать от моего имени' : 'Approve as myself'}
+                          {tr(lang, {
+                            en: 'Approve as myself',
+                            ru: 'Согласовать от моего имени',
+                            uz: 'O‘z nomimdan tasdiqlash',
+                          })}
                         </button>
                       </div>
                     )}
@@ -1436,20 +2002,28 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <span className="text-xs text-slate-500">
                         {!contradictionResolved
-                          ? isRu
-                            ? 'Сначала исправьте конфликт правил выше'
-                            : 'Fix the rule warning above first'
+                          ? tr(lang, {
+                              en: 'Fix the rule warning above first',
+                              ru: 'Сначала исправьте конфликт правил выше',
+                              uz: 'Avval yuqoridagi qoida ziddiyatini tuzating',
+                            })
                           : !allPromisesChecked
-                            ? isRu
-                              ? 'Отметьте все обещания выше для разблокировки'
-                              : 'Check all items above to unlock'
+                            ? tr(lang, {
+                                en: 'Check all items above to unlock',
+                                ru: 'Отметьте все обещания выше для разблокировки',
+                                uz: 'Ochish uchun yuqoridagi barcha bandlarni belgilang',
+                              })
                             : needsManager && !managerName.trim()
-                              ? isRu
-                                ? 'Введите имя согласующего для разблокировки'
-                                : 'Enter approver name to unlock'
-                              : isRu
-                                ? 'Проверено по вашим правилам'
-                                : 'Verified against your rules'}
+                              ? tr(lang, {
+                                  en: 'Enter approver name to unlock',
+                                  ru: 'Введите имя согласующего для разблокировки',
+                                  uz: 'Ochish uchun tasdiqlovchi ismini kiriting',
+                                })
+                              : tr(lang, {
+                                  en: 'Verified against your rules',
+                                  ru: 'Проверено по вашим правилам',
+                                  uz: 'Qoidalaringiz bo‘yicha tekshirilgan',
+                                })}
                       </span>
 
                       <div className="flex flex-wrap items-center gap-2">
@@ -1465,24 +2039,39 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                         >
                           {copied ? (
                             <>
-                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-                              <span>{isRu ? 'Скопировано!' : 'Copied!'}</span>
+                              <CheckCircle2
+                                className="h-3.5 w-3.5 text-emerald-600"
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {tr(lang, {
+                                  en: 'Copied!',
+                                  ru: 'Скопировано!',
+                                  uz: 'Nusxalandi!',
+                                })}
+                              </span>
                             </>
                           ) : (
                             <>
                               <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>
                                 {isApproving
-                                  ? isRu
-                                    ? 'Сохранение...'
-                                    : 'Saving...'
+                                  ? tr(lang, {
+                                      en: 'Saving...',
+                                      ru: 'Сохранение...',
+                                      uz: 'Saqlanmoqda...',
+                                    })
                                   : isEmailMode
-                                    ? isRu
-                                      ? 'Подтвердить и скопировать'
-                                      : 'Confirm & Copy'
-                                    : isRu
-                                      ? 'Подтвердить и скопировать сообщение'
-                                      : 'Confirm & Copy Message'}
+                                    ? tr(lang, {
+                                        en: 'Confirm & Copy',
+                                        ru: 'Подтвердить и скопировать',
+                                        uz: 'Tasdiqlash va nusxalash',
+                                      })
+                                    : tr(lang, {
+                                        en: 'Confirm & Copy Message',
+                                        ru: 'Подтвердить и скопировать сообщение',
+                                        uz: 'Tasdiqlash va xabarni nusxalash',
+                                      })}
                               </span>
                             </>
                           )}
@@ -1497,7 +2086,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
                             >
                               <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>{isRu ? 'Сохранить черновик Gmail' : 'Save Gmail Draft'}</span>
+                              <span>
+                                {tr(lang, {
+                                  en: 'Save Gmail Draft',
+                                  ru: 'Сохранить черновик Gmail',
+                                  uz: 'Gmail qoralama saqlash',
+                                })}
+                              </span>
                             </button>
 
                             <button
@@ -1507,7 +2102,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 whitespace-nowrap shrink-0"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>{isRu ? 'Отправить через Gmail' : 'Send via Gmail'}</span>
+                              <span>
+                                {tr(lang, {
+                                  en: 'Send via Gmail',
+                                  ru: 'Отправить через Gmail',
+                                  uz: 'Gmail orqali yuborish',
+                                })}
+                              </span>
                             </button>
                           </>
                         )}
@@ -1516,9 +2117,198 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   </div>
 
                   {actionNotice && (
-                    <p className="text-xs font-medium text-emerald-700">
-                      {actionNotice}
-                    </p>
+                    <p className="text-xs font-medium text-emerald-700">{actionNotice}</p>
+                  )}
+
+                  {projectSavedNotice && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
+                      <span className="font-medium">{projectSavedNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => onNavigateTab('projects')}
+                        className="font-semibold underline hover:text-emerald-950"
+                      >
+                        {tr(lang, {
+                          en: 'Open Projects',
+                          ru: 'Открыть Проекты',
+                          uz: 'Loyihalarni ochish',
+                        })}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Post-Reply "Add Task to Projects?" Prompt */}
+                  {projectPrompt && (
+                    <form
+                      onSubmit={handleSavePromptedProject}
+                      className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-2">
+                          <FolderPlus
+                            className="mt-0.5 h-4 w-4 shrink-0 text-blue-700"
+                            aria-hidden="true"
+                          />
+                          <div>
+                            <h3 className="text-xs font-bold text-slate-950">
+                              {tr(lang, {
+                                en: 'Did you accept this task? Add it to Projects?',
+                                ru: 'Вы взяли эту задачу в работу? Добавить в Проекты?',
+                                uz: 'Ushbu vazifani qabul qildingizmi? Loyihalarga qo‘shamizmi?',
+                              })}
+                            </h3>
+                            <p className="mt-0.5 text-[11px] text-slate-600">
+                              {tr(lang, {
+                                en: 'Choose whether to save this task and pick its starting status (Pending, Working, or Done).',
+                                ru: 'Выберите, добавить ли задачу и какой статус ей поставить: Ожидает, В работе или Готово.',
+                                uz: 'Vazifani saqlashni xohlaysizmi va qaysi holatni tanlaysiz: Kutilmoqda, Jarayonda yoki Bajarildi?',
+                              })}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setProjectPrompt(null)}
+                          className="text-xs font-medium text-slate-500 hover:text-slate-900"
+                        >
+                          {tr(lang, {
+                            en: 'No, skip',
+                            ru: 'Не добавлять',
+                            uz: 'Yo‘q, kerak emas',
+                          })}
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                            {tr(lang, {
+                              en: 'Task / Project Name',
+                              ru: 'Название проекта',
+                              uz: 'Loyiha / Vazifa nomi',
+                            })}
+                          </label>
+                          <input
+                            required
+                            maxLength={160}
+                            value={projectPrompt.title}
+                            onChange={(e) =>
+                              setProjectPrompt({ ...projectPrompt, title: e.target.value })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                            {tr(lang, { en: 'Client', ru: 'Клиент', uz: 'Mijoz' })}
+                          </label>
+                          <input
+                            maxLength={160}
+                            value={projectPrompt.clientName}
+                            onChange={(e) =>
+                              setProjectPrompt({ ...projectPrompt, clientName: e.target.value })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                            {tr(lang, {
+                              en: 'Due Date',
+                              ru: 'Срок сдачи',
+                              uz: 'Topshirish sanasi',
+                            })}
+                          </label>
+                          <input
+                            type="date"
+                            required
+                            value={projectPrompt.dueDate}
+                            onChange={(e) =>
+                              setProjectPrompt({ ...projectPrompt, dueDate: e.target.value })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 tabular-nums"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-slate-700">
+                            {tr(lang, { en: 'Status:', ru: 'Статус:', uz: 'Holat:' })}
+                          </span>
+                          {(
+                            [
+                              {
+                                id: 'Pending',
+                                label: tr(lang, {
+                                  en: 'Pending',
+                                  ru: 'Ожидает',
+                                  uz: 'Kutilmoqda',
+                                }),
+                              },
+                              {
+                                id: 'Working',
+                                label: tr(lang, {
+                                  en: 'Working',
+                                  ru: 'В работе',
+                                  uz: 'Jarayonda',
+                                }),
+                              },
+                              {
+                                id: 'Done',
+                                label: tr(lang, {
+                                  en: 'Done',
+                                  ru: 'Готово',
+                                  uz: 'Bajarildi',
+                                }),
+                              },
+                            ] as const
+                          ).map((st) => (
+                            <button
+                              key={st.id}
+                              type="button"
+                              onClick={() =>
+                                setProjectPrompt({ ...projectPrompt, status: st.id })
+                              }
+                              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                                projectPrompt.status === st.id
+                                  ? 'border-slate-950 bg-slate-950 text-white'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                              }`}
+                            >
+                              {st.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setProjectPrompt(null)}
+                            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            {tr(lang, { en: 'Skip', ru: 'Пропустить', uz: 'O‘tkazib yuborish' })}
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={isSavingProject}
+                            className="rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                          >
+                            {isSavingProject
+                              ? tr(lang, {
+                                  en: 'Adding...',
+                                  ru: 'Добавление...',
+                                  uz: 'Qo‘shilmoqda...',
+                                })
+                              : tr(lang, {
+                                  en: 'Add to Projects',
+                                  ru: 'Добавить в Проекты',
+                                  uz: 'Loyihalarga qo‘shish',
+                                })}
+                          </button>
+                        </div>
+                      </div>
+                    </form>
                   )}
                 </>
               )}
@@ -1547,17 +2337,27 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 <h2 id="alert-modal-title" className="text-lg font-bold text-slate-950">
                   {draftResult.contradiction_check.verdict === 'CONTRADICTION' &&
                   !contradictionResolved
-                    ? isRu
-                      ? 'Подробности конфликта правил'
-                      : 'Rule Conflict Details'
+                    ? tr(lang, {
+                        en: 'Rule Conflict Details',
+                        ru: 'Подробности конфликта правил',
+                        uz: 'Qoida ziddiyati tafsilotlari',
+                      })
                     : draftResult.user_notice?.title ||
-                      (isRu ? 'Подробности уведомления' : 'Notice Details')}
+                      tr(lang, {
+                        en: 'Notice Details',
+                        ru: 'Подробности уведомления',
+                        uz: 'Bildirishnoma tafsilotlari',
+                      })}
                 </h2>
               </div>
               <button
                 type="button"
                 onClick={() => setAlertModalOpen(false)}
-                aria-label={isRu ? 'Закрыть подробности' : 'Close details'}
+                aria-label={tr(lang, {
+                  en: 'Close details',
+                  ru: 'Закрыть подробности',
+                  uz: 'Tafsilotlarni yopish',
+                })}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
@@ -1574,7 +2374,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     {draftResult.contradiction_check.cited_rule && (
                       <p className="text-slate-700">
                         <span className="font-semibold">
-                          {isRu ? 'Нарушенное правило: ' : 'Rule affected: '}
+                          {tr(lang, {
+                            en: 'Rule affected: ',
+                            ru: 'Нарушенное правило: ',
+                            uz: 'Buzilgan qoida: ',
+                          })}
                         </span>
                         {draftResult.contradiction_check.cited_rule}
                       </p>
@@ -1582,11 +2386,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     {draftResult.contradiction_check.offending_span && (
                       <p className="text-slate-700">
                         <span className="font-semibold">
-                          {isRu ? 'Спорная формулировка: ' : 'Flagged text: '}
+                          {tr(lang, {
+                            en: 'Flagged text: ',
+                            ru: 'Спорная формулировка: ',
+                            uz: 'Muammoli matn: ',
+                          })}
                         </span>
-                        {isRu
-                          ? `«${draftResult.contradiction_check.offending_span}»`
-                          : `"${draftResult.contradiction_check.offending_span}"`}
+                        &ldquo;{draftResult.contradiction_check.offending_span}&rdquo;
                       </p>
                     )}
                   </>
@@ -1601,7 +2407,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               {draftResult.unanswerable_gaps.length > 0 && (
                 <div className="border-t border-slate-200 pt-2">
                   <div className="font-semibold text-slate-900">
-                    {isRu ? 'Недостающие данные:' : 'Missing information:'}
+                    {tr(lang, {
+                      en: 'Missing information:',
+                      ru: 'Недостающие данные:',
+                      uz: 'Yetishmayotgan ma’lumotlar:',
+                    })}
                   </div>
                   <ul className="mt-1 list-disc pl-4 text-slate-700 space-y-1">
                     {draftResult.unanswerable_gaps.map((gap, i) => (
@@ -1624,7 +2434,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     }}
                     className="rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800"
                   >
-                    {isRu ? 'Исправить по правилам' : 'Fix using safe version'}
+                    {tr(lang, {
+                      en: 'Fix using safe version',
+                      ru: 'Исправить по правилам',
+                      uz: 'Qoidaga mos variantga almashtirish',
+                    })}
                   </button>
                 )}
 
@@ -1637,7 +2451,11 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   }}
                   className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
-                  {isRu ? 'Всё равно написать ответ' : 'Write a reply anyway'}
+                  {tr(lang, {
+                    en: 'Write a reply anyway',
+                    ru: 'Всё равно написать ответ',
+                    uz: 'Baribir javob yozish',
+                  })}
                 </button>
               )}
 
@@ -1646,7 +2464,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 onClick={() => setAlertModalOpen(false)}
                 className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
               >
-                {isRu ? 'Понятно' : 'Got it'}
+                {tr(lang, { en: 'Got it', ru: 'Понятно', uz: 'Tushunarli' })}
               </button>
             </div>
           </div>
@@ -1664,31 +2482,41 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
             <h2 id="gmail-confirm-title" className="text-lg font-bold text-slate-950">
               {pendingGmailAction.mode === 'send'
-                ? isRu
-                  ? 'Отправить это письмо через Gmail?'
-                  : 'Send this email via Gmail?'
-                : isRu
-                  ? 'Сохранить этот ответ как черновик Gmail?'
-                  : 'Save this reply as a Gmail draft?'}
+                ? tr(lang, {
+                    en: 'Send this email via Gmail?',
+                    ru: 'Отправить это письмо через Gmail?',
+                    uz: 'Ushbu xatni Gmail orqali yuboraylikmi?',
+                  })
+                : tr(lang, {
+                    en: 'Save this reply as a Gmail draft?',
+                    ru: 'Сохранить этот ответ как черновик Gmail?',
+                    uz: 'Ushbu javobni Gmail qoralama sifatida saqlaylikmi?',
+                  })}
             </h2>
             <p className="mt-1 text-xs text-slate-600">
               {pendingGmailAction.mode === 'send'
-                ? isRu
-                  ? 'Проверьте получателя, тему и текст письма перед отправкой.'
-                  : 'Review the recipient, subject, and message before it is sent.'
-                : isRu
-                  ? 'В вашем аккаунте Gmail будет создан новый черновик.'
-                  : 'A draft will be created in your Gmail account.'}
+                ? tr(lang, {
+                    en: 'Review the recipient, subject, and message before it is sent.',
+                    ru: 'Проверьте получателя, тему и текст письма перед отправкой.',
+                    uz: 'Yuborishdan oldin qabul qiluvchi, mavzu va xat matnini tekshiring.',
+                  })
+                : tr(lang, {
+                    en: 'A draft will be created in your Gmail account.',
+                    ru: 'В вашем аккаунте Gmail будет создан новый черновик.',
+                    uz: 'Gmail hisobingizda yangi qoralama yaratiladi.',
+                  })}
             </p>
 
             <div className="mt-4 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs">
               <div>
-                <span className="font-semibold text-slate-700">{isRu ? 'Кому: ' : 'To: '}</span>
+                <span className="font-semibold text-slate-700">
+                  {tr(lang, { en: 'To: ', ru: 'Кому: ', uz: 'Kimga: ' })}
+                </span>
                 <span className="text-slate-900">{pendingGmailAction.to}</span>
               </div>
               <div>
                 <span className="font-semibold text-slate-700">
-                  {isRu ? 'Тема: ' : 'Subject: '}
+                  {tr(lang, { en: 'Subject: ', ru: 'Тема: ', uz: 'Mavzu: ' })}
                 </span>
                 <span className="text-slate-900">{pendingGmailAction.subject}</span>
               </div>
@@ -1704,7 +2532,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 onClick={() => setPendingGmailAction(null)}
                 className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
-                {isRu ? 'Отмена' : 'Cancel'}
+                {tr(lang, { en: 'Cancel', ru: 'Отмена', uz: 'Bekor qilish' })}
               </button>
               <button
                 type="button"
@@ -1714,19 +2542,27 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               >
                 {isExecutingGmail
                   ? pendingGmailAction.mode === 'send'
-                    ? isRu
-                      ? 'Отправка...'
-                      : 'Sending...'
-                    : isRu
-                      ? 'Сохранение черновика...'
-                      : 'Saving draft...'
+                    ? tr(lang, {
+                        en: 'Sending...',
+                        ru: 'Отправка...',
+                        uz: 'Yuborilmoqda...',
+                      })
+                    : tr(lang, {
+                        en: 'Saving draft...',
+                        ru: 'Сохранение черновика...',
+                        uz: 'Qoralama saqlanmoqda...',
+                      })
                   : pendingGmailAction.mode === 'send'
-                    ? isRu
-                      ? 'Подтвердить и отправить'
-                      : 'Confirm & Send'
-                    : isRu
-                      ? 'Сохранить черновик'
-                      : 'Save Draft'}
+                    ? tr(lang, {
+                        en: 'Confirm & Send',
+                        ru: 'Подтвердить и отправить',
+                        uz: 'Tasdiqlash va yuborish',
+                      })
+                    : tr(lang, {
+                        en: 'Save Draft',
+                        ru: 'Сохранить черновик',
+                        uz: 'Qoralamani saqlash',
+                      })}
               </button>
             </div>
           </div>

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   AppLang,
+  BusinessProfile,
   ChannelId,
   ContradictionCheck,
   DraftResponsePayload,
@@ -9,7 +10,9 @@ import type {
   PolicyDocument,
   ProductAvailability,
   ProductItem,
+  ProjectStatus,
   ProposedCommitment,
+  SuggestedProjectFromEmail,
   ToneProfile,
   UserNotice,
 } from '../shared/types.ts';
@@ -28,7 +31,9 @@ function getGeminiClient(lang: AppLang): GoogleGenAI {
     throw new Error(
       lang === 'ru'
         ? 'GEMINI_API_KEY не настроен. Добавьте ключ Gemini API в настройках окружения.'
-        : 'GEMINI_API_KEY is not configured. Add your Gemini API key in environment settings.'
+        : lang === 'uz'
+          ? 'GEMINI_API_KEY sozlanmagan. Muhit sozlamalariga Gemini API kalitini qo‘shing.'
+          : 'GEMINI_API_KEY is not configured. Add your Gemini API key in environment settings.'
     );
   }
   return new GoogleGenAI({
@@ -48,10 +53,49 @@ function formatAvailability(status: ProductAvailability, lang: AppLang): string 
     if (status === 'custom_quote') return 'Цена по запросу';
     return 'Нет в наличии';
   }
+  if (lang === 'uz') {
+    if (status === 'in_stock') return 'Mavjud / Omborda bor';
+    if (status === 'pre_order') return 'Buyurtma asosida';
+    if (status === 'custom_quote') return 'Kelishilgan narxda';
+    return 'Mavjud emas';
+  }
   if (status === 'in_stock') return 'In Stock / Available';
   if (status === 'pre_order') return 'Pre-Order / Lead Time';
   if (status === 'custom_quote') return 'Custom Quote';
   return 'Out of Stock / Unavailable';
+}
+
+function formatBusinessProfileContext(profile: BusinessProfile | undefined, lang: AppLang): string {
+  if (!profile) {
+    return lang === 'ru'
+      ? '(Профиль компании не заполнен.)'
+      : lang === 'uz'
+        ? '(Kompaniya profili hali to‘ldirilmagan.)'
+        : '(Business profile has not been filled out yet.)';
+  }
+
+  const lines: string[] = [];
+  if (profile.companyName?.trim()) lines.push(`Company Name: ${profile.companyName.trim()}`);
+  if (profile.tagline?.trim()) lines.push(`Tagline: ${profile.tagline.trim()}`);
+  if (profile.aboutText?.trim()) lines.push(`About Us: ${profile.aboutText.trim()}`);
+  if (profile.servicesOverview?.trim()) lines.push(`Services & Workflow: ${profile.servicesOverview.trim()}`);
+  if (profile.workingHours?.trim()) lines.push(`Working Hours: ${profile.workingHours.trim()}`);
+  if (profile.contactInfo?.trim()) lines.push(`Contacts & Location: ${profile.contactInfo.trim()}`);
+  if (profile.toneNotes?.trim()) lines.push(`Preferred Reply Tone & Sign-off: ${profile.toneNotes.trim()}`);
+
+  if (lines.length === 0) {
+    return lang === 'ru'
+      ? '(Профиль компании пока пуст.)'
+      : lang === 'uz'
+        ? '(Kompaniya profili hozircha bo‘sh.)'
+        : '(Business profile is currently empty.)';
+  }
+  return lines.join('\n');
+}
+
+function normalizeStatus(raw?: string): ProjectStatus {
+  if (raw === 'Working' || raw === 'Done' || raw === 'Pending') return raw;
+  return 'Pending';
 }
 
 interface DraftJsonResult {
@@ -73,6 +117,14 @@ interface DraftJsonResult {
     requires_approval: boolean;
   }>;
   unanswerable_gaps: string[];
+  suggested_project: {
+    detected: boolean;
+    title: string;
+    client_name: string;
+    due_date: string;
+    notes: string;
+    recommended_status: 'Pending' | 'Working' | 'Done';
+  };
   commissive_score: number;
   grounding_score: number;
 }
@@ -94,15 +146,17 @@ export async function runCommitGuardPipeline(params: {
   threadContext: string;
   userIntent: string;
   userId?: string;
+  businessProfile?: BusinessProfile;
   policies?: PolicyDocument[];
   tasks?: PmTask[];
   products?: ProductItem[];
 }): Promise<DraftResponsePayload> {
-  const lang: AppLang = params.lang === 'ru' ? 'ru' : 'en';
+  const lang: AppLang = params.lang === 'ru' ? 'ru' : params.lang === 'uz' ? 'uz' : 'en';
   const isRu = lang === 'ru';
+  const isUz = lang === 'uz';
   const ai = getGeminiClient(lang);
 
-  // Stage 1: Local PII Scrubbing + Ground Truth Retrieval (Rules, Tasks & Product Catalog)
+  // Stage 1: Local PII Scrubbing + Ground Truth Retrieval (Business Profile, Rules, Tasks & Product Catalog)
   const scrubResult = scrubPii(`${params.threadContext}\n\nINTENT: ${params.userIntent}`);
   const scrubbedThread = scrubPii(params.threadContext);
   const scrubbedIntent = scrubPii(params.userIntent);
@@ -116,12 +170,21 @@ export async function runCommitGuardPipeline(params: {
     params.products
   );
 
-  const policyContext = policies
-    .map(
-      (p) =>
-        `[${p.policy_id} | ${p.version} | Owner: ${p.owner} | ${p.section_title}]\n${p.content}`
-    )
-    .join('\n\n');
+  const businessContext = formatBusinessProfileContext(params.businessProfile, lang);
+
+  const policyContext =
+    policies.length > 0
+      ? policies
+          .map(
+            (p) =>
+              `[${p.policy_id} | ${p.version} | Owner: ${p.owner} | ${p.section_title}]\n${p.content}`
+          )
+          .join('\n\n')
+      : isRu
+        ? '(Пользовательские правила пока не добавлены.)'
+        : isUz
+          ? '(Foydalanuvchi qoidalari hali qo‘shilmagan.)'
+          : '(No custom rules added yet.)';
 
   const productContext =
     products.length > 0
@@ -133,14 +196,23 @@ export async function runCommitGuardPipeline(params: {
           .join('\n\n')
       : isRu
         ? '(Каталог продуктов пока пуст.)'
-        : '(Product catalog is currently empty.)';
+        : isUz
+          ? '(Mahsulotlar katalogi hozircha bo‘sh.)'
+          : '(Product catalog is currently empty.)';
 
-  const taskContext = tasks
-    .map(
-      (t) =>
-        `[${t.task_id} | ${t.provider} | Status: ${t.status} | Approved Due Date: ${t.approved_due_date} | Stale: ${t.stale}]\n${t.title}`
-    )
-    .join('\n\n');
+  const taskContext =
+    tasks.length > 0
+      ? tasks
+          .map(
+            (t) =>
+              `[${t.task_id} | ${t.provider} | Status: ${t.status} | Approved Due Date: ${t.approved_due_date} | Stale: ${t.stale}]\n${t.title}`
+          )
+          .join('\n\n')
+      : isRu
+        ? '(Активных проектов пока нет.)'
+        : isUz
+          ? '(Faol loyihalar hozircha yo‘q.)'
+          : '(No active projects yet.)';
 
   const goldSamplesText = getGoldVoiceSamples(lang)
     .map((g) => `- (${g.channel}, ${g.label}): "${g.text}"`)
@@ -150,61 +222,107 @@ export async function runCommitGuardPipeline(params: {
     ? params.channel === 'message'
       ? 'Канал: Быстрое сообщение (мессенджер) — сверхкороткий, четкий ответ (<= 70 слов).'
       : 'Канал: Деловое письмо — короткий ответ по делу (<= 120 слов), без воды и шаблонных приветствий.'
-    : params.channel === 'message'
-      ? 'Channel: Quick Message (chat/SMS/DM) — ultra-crisp, punchy reply (<= 70 words).'
-      : 'Channel: Business Email — brief, direct reply (<= 120 words), zero fluff or robotic greetings.';
+    : isUz
+      ? params.channel === 'message'
+        ? 'Kanal: Tezkor xabar (messenjer) — juda qisqa va aniq javob (<= 70 so‘z).'
+        : 'Kanal: Ishchi email — qisqa va aniq javob (<= 120 so‘z), ortiqcha kirish so‘zlarisiz.'
+      : params.channel === 'message'
+        ? 'Channel: Quick Message (chat/SMS/DM) — ultra-crisp, punchy reply (<= 70 words).'
+        : 'Channel: Business Email — brief, direct reply (<= 120 words), zero fluff or robotic greetings.';
 
   const isAutomatedSender =
     /\b(?:no-?reply|noreply|do-?not-?reply|donotreply|mailer-daemon|notifications?@)/i.test(
       params.threadContext
     );
 
+  const defaultDueDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
   const systemInstruction = isRu
-    ? `Ты — CommitGuard, умный бизнес-ассистент для переписки с клиентами. Ты помогаешь отвечать на вопросы о продуктах, ценах, наличии и условиях, строго опираясь на КАТАЛОГ ПРОДУКТОВ, УТВЕРЖДЕННЫЕ ПРАВИЛА и АКТУАЛЬНЫЕ ЗАДАЧИ.
+    ? `Ты — CommitGuard, умный бизнес-ассистент для переписки с клиентами. Ты помогаешь отвечать на вопросы о компании, продуктах, ценах, графике работы и условиях, строго опираясь на ПРОФИЛЬ БИЗНЕСА, КАТАЛОГ ПРОДУКТОВ, УТВЕРЖДЕННЫЕ ПРАВИЛА и АКТУАЛЬНЫЕ ПРОЕКТЫ.
 
 ЯЗЫК ОТВЕТА:
-Пиши ВСЕ текстовые поля для пользователя и клиента СТРОГО НА РУССКОМ ЯЗЫКЕ (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps), если только входящее письмо и намерение пользователя явно не требуют ответа на другом языке.
+Пиши ВСЕ текстовые поля для пользователя и клиента СТРОГО НА РУССКОМ ЯЗЫКЕ (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps, suggested_project.*), если только входящее письмо и намерение пользователя явно не требуют ответа на другом языке.
 
 СТРОГИЕ ПРАВИЛА:
-1. Только исходящий голос: в bottom_line и body_paragraphs должен быть ТОЛЬКО текст, предназначенный ДЛЯ ОТПРАВКИ клиенту. НИКОГДА не обращайся к самому владельцу бизнеса («Ответ не требуется», «Можете проигнорировать») внутри bottom_line или body_paragraphs.
-2. Помощник по продуктам и ценам: если клиент спрашивает о товаре, услуге, цене, комплектации, сроках или наличии — найди подходящие позиции в КАТАЛОГЕ ПРОДУКТОВ и дай точный, полезный ответ с указанием цены, наличия и условий. В source_doc_id указывай ID продукта (например, PROD-AUDIT) или правила (например, RUSH-FEE).
-3. Никаких выдуманных цен и товаров: если клиент спрашивает о товаре или условии, которых нет в КАТАЛОГЕ ПРОДУКТОВ и ПРАВИЛАХ, не выдумывай цену или характеристики. Укажи пробел в unanswerable_gaps, поставь notice_kind = "warning" и честно предложи уточнение или доступные альтернативы из каталога. Если товар имеет статус «Нет в наличии», обязательно сообщи об этом.
-4. Когда ответ не нужен или что-то не так: если входящее письмо — это автоматическое уведомление (no-reply), квитанция, ИЛИ пользователь пишет, что отвечать не нужно («это был я», «игнор»), ИЛИ не хватает критической информации:
-   - Для автоматических писем или «отвечать не нужно»: установи reply_needed = false, notice_kind = "info", заполни notice_title, notice_summary, notice_details и оставь bottom_line = "", body_paragraphs = [].
+1. Только исходящий голос: в bottom_line и body_paragraphs должен быть ТОЛЬКО текст, предназначенный ДЛЯ ОТПРАВКИ клиенту. НИКОГДА не обращайся к самому владельцу бизнеса внутри bottom_line или body_paragraphs.
+2. Профиль бизнеса и каталог продуктов: используй данные из ПРОФИЛЯ БИЗНЕСА (название компании, о нас, график работы, контакты, стиль общения) и КАТАЛОГА ПРОДУКТОВ (цены, наличие, характеристики) при ответе клиенту. В source_doc_id указывай BIZ-PROFILE, ID продукта или ID правила.
+3. Никаких выдуманных цен и фактов: если клиент спрашивает о товаре, цене или детали, которых нет в ПРОФИЛЕ БИЗНЕСА, КАТАЛОГЕ ПРОДУКТОВ и ПРАВИЛАХ, не выдумывай их. Укажи пробел в unanswerable_gaps, поставь notice_kind = "warning" и честно предложи уточнение. Если товар «Нет в наличии», обязательно сообщи об этом.
+4. Когда ответ не нужен: если входящее письмо — это автоматическое уведомление (no-reply), квитанция, рассылка или пользователь пишет, что отвечать не нужно:
+   - Установи reply_needed = false, notice_kind = "info", заполни notice_title, notice_summary, notice_details и оставь bottom_line = "", body_paragraphs = [].
 5. Суть в начале (BLUF): если reply_needed = true, bottom_line должен сразу давать прямой ответ, цену или решение (<= 30 слов).
 6. Краткость и стиль: в body_paragraphs не более 2 коротких абзацев (до 60 слов каждый). Весь ответ — до 150 слов. Никаких шаблонов ИИ («Отличный вопрос!», «Конечно!», «Надеюсь, это письмо застанет вас...»).
-7. Честный список обещаний: каждую цену, срок, товарную позицию, возврат или гарантию из черновика (или намерения пользователя) запиши в proposed_commitments. Если намерение нарушает правило или цену из каталога (например, бесплатная срочность, скидка без согласования, товар не в наличии), честно отрази это в proposed_commitments, чтобы контролер правил остановил ошибку.
-8. Тон: ${params.tone}. ${channelRule}
+7. Честный список обещаний: каждую цену, срок, товарную позицию, возврат или гарантию из черновика запиши в proposed_commitments.
+8. Определение проекта (suggested_project): если в переписке обсуждается заказ, задача, услуга или проект для клиента, заполни suggested_project.detected = true, короткое название (title), имя/email клиента (client_name), дату сдачи YYYY-MM-DD (due_date, по умолчанию ${defaultDueDate}), краткие заметки (notes) и recommended_status ("Pending" или "Working"). Иначе detected = false.
+9. Тон: ${params.tone}. ${channelRule}
 
 ПРИМЕРЫ СТИЛЯ:
 ${goldSamplesText}
 
-КАТАЛОГ ПРОДУКТОВ И УСЛУГ БИЗНЕСА (ТОЧНЫЕ ЦЕНЫ, НАЛИЧИЕ И ОПИСАНИЕ):
+ПРОФИЛЬ БИЗНЕСА (О НАС, ГРАФИК, КОНТАКТЫ, СТИЛЬ):
+${businessContext}
+
+КАТАЛОГ ПРОДУКТОВ И УСЛУГ БИЗНЕСА:
 ${productContext}
 
 УТВЕРЖДЕННЫЕ ПРАВИЛА:
 ${policyContext}
 
-АКТУАЛЬНЫЕ ЗАДАЧИ (ДАТЫ ЗАДАЧ ИМЕЮТ ПРИОРИТЕТ):
+АКТУАЛЬНЫЕ ПРОЕКТЫ И ЗАДАЧИ (ДАТЫ ЗАДАЧ ИМЕЮТ ПРИОРИТЕТ):
 ${taskContext}`
-    : `You are CommitGuard, an intelligent business assistant agent for customer communication. You answer product, pricing, availability, and policy questions accurately using the PRODUCT CATALOG, APPROVED RULES, and LIVE PROJECT TASKS.
+    : isUz
+      ? `Siz CommitGuard — mijozlar bilan yozishmalar uchun aqlli biznes yordamchisiz. Siz kompaniya haqida, mahsulotlar, narxlar, ish vaqti va shartlar bo‘yicha savollarga BIZNES PROFILI, MAHSULOTLAR KATALOGI, TASDIQLANGAN QOIDALAR va FAOL LOYIHALARGA tayangan holda aniq javob tayyorlaysiz.
+
+JAVOB TILI:
+BARCHA matn maydonlarini QAT’IY O‘ZBEK TILIDA yozing (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps, suggested_project.*), agar kiruvchi xat va foydalanuvchi maqsadi aniq boshqa tilni talab qilmasa.
+
+QAT’IY QOIDALAR:
+1. Faqat mijozga yuboriladigan matn: bottom_line va body_paragraphs ichida FAQAT mijozga yuboriladigan javob bo‘lishi kerak. Hech qachon biznes egasiga qaratilgan ichki izohlarni javob matniga yozmang.
+2. Biznes profili va mahsulot katalogi: mijozga javob berishda BIZNES PROFILI (kompaniya nomi, biz haqimizda, xizmatlar, ish vaqti, aloqa ma’lumotlari, muloqot ohangi) va MAHSULOTLAR KATALOGI (narx, mavjudlik, tavsif) ma’lumotlaridan foydalaning. source_doc_id maydonida BIZ-PROFILE, mahsulot IDsi yoki qoida IDsini ko‘rsating.
+3. Taxminiy narx yoki fakt to‘qimang: agar mijoz BIZNES PROFILI, KATALOG va QOIDALARDA yo‘q narsa haqida so‘rasa, o‘ylab topmang. Yetishmayotgan ma’lumotni unanswerable_gaps ro‘yxatiga yozing, notice_kind = "warning" qo‘ying va aniq ma’lumot so‘rashni taklif qiling. Agar mahsulot "Mavjud emas" bo‘lsa, buni ochiq ayting.
+4. Javob shart bo‘lmaganda: agar xat avtomatik bildirishnoma (no-reply), kvitansiya, reklama yoki foydalanuvchi javob kerak emasligini bildirsa:
+   - reply_needed = false, notice_kind = "info" qilib belgilang, notice_title, notice_summary, notice_details maydonlarini to‘ldiring, bottom_line = "" va body_paragraphs = [] qoldiring.
+5. Asosiy javob boshida (BLUF): agar reply_needed = true bo‘lsa, bottom_line darhol to‘g‘ridan-to‘g‘ri javob, narx yoki qarorni bersin (<= 30 so‘z).
+6. Qisqalik va sun’iy iboralarsiz uslub: body_paragraphs ko‘pi bilan 2 ta qisqa xatboshidan iborat bo‘lsin (har biri <= 60 so‘z). Umumiy javob <= 150 so‘z. Sun’iy AI qoliplarini ("Ajoyib savol!", "Albatta!") ishlatmang.
+7. Halol va’dalar ro‘yxati: har bir narx, muddat, mahsulot, qaytarish yoki kafolatni proposed_commitments ichida qayd eting.
+8. Loyihani aniqlash (suggested_project): agar yozishmada buyurtma, vazifa yoki mijoz loyihasi muhokama qilinsa, suggested_project.detected = true qilib, qisqa nom (title), mijoz ismi/emaili (client_name), YYYY-MM-DD muddat (due_date, odatiy ${defaultDueDate}), eslatma (notes) va recommended_status ("Pending" yoki "Working") maydonlarini to‘ldiring. Aks holda detected = false.
+9. Ohang: ${params.tone}. ${channelRule}
+
+USLUB NAMUNALARI:
+${goldSamplesText}
+
+BIZNES PROFILI (KOMPANIYA HAQIDA, ISH VAQTI, ALOQA, USLUB):
+${businessContext}
+
+MAHSULOTLAR VA XIZMATLAR KATALOGI:
+${productContext}
+
+TASDIQLANGAN QOIDALAR:
+${policyContext}
+
+FAOL LOYIHALAR VA VAZIFALAR (LOYIHA SANALARI USTUN):
+${taskContext}`
+      : `You are CommitGuard, an intelligent business assistant agent for customer communication. You answer company, product, pricing, availability, schedule, and policy questions accurately using the BUSINESS PROFILE, PRODUCT CATALOG, APPROVED RULES, and LIVE PROJECT TASKS.
 
 LANGUAGE REQUIREMENT:
-Write ALL user-facing and recipient-facing fields STRICTLY IN ENGLISH (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps), unless the incoming thread and user intent explicitly ask for another language.
+Write ALL user-facing and recipient-facing fields STRICTLY IN ENGLISH (notice_title, notice_summary, notice_details, bottom_line, body_paragraphs, proposed_commitments[].value, unanswerable_gaps, suggested_project.*), unless the incoming thread and user intent explicitly ask for another language.
 
 STRICT RULES:
 1. Outgoing voice only: bottom_line and body_paragraphs MUST contain ONLY text meant TO BE SENT to the customer. NEVER address the business owner inside bottom_line or body_paragraphs ("No reply is needed", "You can ignore this").
-2. Product & Pricing Assistant: whenever a customer asks about a product, service, price, specs, turnaround, or availability, pull exact facts from the PRODUCT CATALOG and answer clearly. Cite the product_id (e.g., PROD-AUDIT) or policy_id (e.g., RUSH-FEE) in source_doc_id.
-3. Never invent prices or specs: if a customer asks about an unlisted product, rate, or detail missing from the PRODUCT CATALOG and APPROVED RULES, do not hallucinate numbers. Record what is missing in unanswerable_gaps and set notice_kind = "warning" with a brief summary. If a product is marked "Out of Stock / Unavailable", clearly state it is unavailable.
-4. When no reply is needed or something is off: if the incoming message is an automated notification (no-reply), receipt, OR the user says no reply is needed ("that was me", "ignore"):
+2. Business Profile & Product Catalog: whenever a customer asks about your company, hours, contacts, onboarding, or a product/service/price/availability, pull exact facts from the BUSINESS PROFILE and PRODUCT CATALOG. Cite BIZ-PROFILE, product_id, or policy_id in source_doc_id. Honor any Preferred Reply Tone & Sign-off notes in the Business Profile.
+3. Never invent prices or specs: if a customer asks about an unlisted product, rate, or detail missing from the BUSINESS PROFILE, PRODUCT CATALOG, and APPROVED RULES, do not hallucinate numbers. Record what is missing in unanswerable_gaps and set notice_kind = "warning" with a brief summary. If a product is marked "Out of Stock / Unavailable", clearly state it is unavailable.
+4. When no reply is needed: if the incoming message is an automated notification (no-reply), receipt, newsletter, OR the user says no reply is needed ("that was me", "ignore"):
    - Set reply_needed = false, notice_kind = "info", populate notice_title, notice_summary, notice_details, and set bottom_line = "", body_paragraphs = [].
 5. Bottom Line Up Front (BLUF): if reply_needed = true, bottom_line must immediately deliver the direct answer, price, or decision (<= 30 words).
 6. Brevity & zero AI slop: body_paragraphs can have at most 2 short paragraphs (<= 60 words each). Total reply <= 150 words. Zero clichés ("Great question!", "Certainly!", "I hope this email finds you well").
-7. Honest commitments list: log every quoted price, deadline, product deliverable, refund, or guarantee in proposed_commitments. If user intent violates a rule or catalog price/availability, surface it accurately in proposed_commitments so the contradiction judge catches it.
-8. Tone: ${params.tone}. ${channelRule}
+7. Honest commitments list: log every quoted price, deadline, product deliverable, refund, or guarantee in proposed_commitments.
+8. Project detection (suggested_project): if the thread involves a client order, deliverable, service booking, or follow-up project, set suggested_project.detected = true and populate a concise title, client_name, due_date in YYYY-MM-DD (default ${defaultDueDate}), notes, and recommended_status ("Pending" or "Working"). Otherwise set detected = false.
+9. Tone: ${params.tone}. ${channelRule}
 
 VOICE EXAMPLES:
 ${goldSamplesText}
+
+BUSINESS PROFILE (ABOUT COMPANY, SERVICES, HOURS, CONTACTS, TONE):
+${businessContext}
 
 BUSINESS PRODUCT CATALOG (SOURCE OF TRUTH FOR PRICES, AVAILABILITY & SPECS):
 ${productContext}
@@ -289,6 +407,21 @@ Return strict JSON matching the schema.`;
             type: Type.ARRAY,
             items: { type: Type.STRING },
           },
+          suggested_project: {
+            type: Type.OBJECT,
+            properties: {
+              detected: { type: Type.BOOLEAN },
+              title: { type: Type.STRING },
+              client_name: { type: Type.STRING },
+              due_date: { type: Type.STRING },
+              notes: { type: Type.STRING },
+              recommended_status: {
+                type: Type.STRING,
+                enum: ['Pending', 'Working', 'Done'],
+              },
+            },
+            required: ['detected', 'title', 'client_name', 'due_date', 'notes', 'recommended_status'],
+          },
           commissive_score: { type: Type.NUMBER },
           grounding_score: { type: Type.NUMBER },
         },
@@ -303,6 +436,7 @@ Return strict JSON matching the schema.`;
           'extracted_claims',
           'proposed_commitments',
           'unanswerable_gaps',
+          'suggested_project',
           'commissive_score',
           'grounding_score',
         ],
@@ -324,25 +458,35 @@ Return strict JSON matching the schema.`;
         (isAutomatedSender
           ? isRu
             ? 'Ответ не нужен — автоматическое письмо'
-            : 'No reply needed — automated message'
+            : isUz
+              ? 'Javob shart emas — avtomatik xat'
+              : 'No reply needed — automated message'
           : isRu
             ? 'Действие не требуется'
-            : 'No action needed'),
+            : isUz
+              ? 'Amal talab qilinmaydi'
+              : 'No action needed'),
       summary:
         rehydratePii(parsed.notice_summary || '', tokenMap).trim() ||
         (isAutomatedSender
           ? isRu
             ? 'Письмо пришло с автоматического адреса no-reply и не принимает ответы.'
-            : 'This message came from an automated no-reply sender and does not accept replies.'
+            : isUz
+              ? 'Xat avtomatik no-reply manzilidan kelgan va javob qabul qilmaydi.'
+              : 'This message came from an automated no-reply sender and does not accept replies.'
           : isRu
             ? 'Судя по вашему комментарию, отправлять ответ не требуется.'
-            : 'Based on your note, no outgoing reply needs to be sent.'),
+            : isUz
+              ? 'Izohingizga ko‘ra javob yuborish shart emas.'
+              : 'Based on your note, no outgoing reply needs to be sent.'),
       details:
         rehydratePii(parsed.notice_details || '', tokenMap).trim() ||
         rehydratePii(parsed.bottom_line || '', tokenMap).trim() ||
         (isRu
           ? 'Автоматические уведомления и подтверждения не требуют исходящего ответа. Это сообщение можно спокойно пропустить или отправить в архив.'
-          : 'Automated notifications and alerts do not require an outgoing reply. You can safely skip or archive this thread.'),
+          : isUz
+            ? 'Avtomatik bildirishnomalar va tasdiqlash xatlari javob talab qilmaydi. Bu xatni bemalol o‘tkazib yuborishingiz mumkin.'
+            : 'Automated notifications and alerts do not require an outgoing reply. You can safely skip or archive this thread.'),
     };
   }
 
@@ -399,8 +543,10 @@ Return strict JSON matching the schema.`;
     offending_span: null,
     cited_rule: null,
     explanation: isRu
-      ? 'Конфликтов с правилами, ценами каталога и пробелов не обнаружено.'
-      : 'No policy, catalog pricing, or availability contradictions detected.',
+      ? 'Конфликтов с правилами, профилем бизнеса и ценами каталога не обнаружено.'
+      : isUz
+        ? 'Qoidalar, biznes profili va katalog narxlari bilan ziddiyat aniqlanmadi.'
+        : 'No policy, business profile, catalog pricing, or availability contradictions detected.',
     safe_replacement: null,
     latencyMs: 0,
   };
@@ -408,7 +554,7 @@ Return strict JSON matching the schema.`;
   if (shouldTriggerTier3C) {
     const judgeStart = performance.now();
     const judgePrompt = isRu
-      ? `Проверь, соответствует ли ЧЕРНОВИК ОТВЕТА и НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ каталогу продуктов (цены, наличие, характеристики), утвержденным правилам и срокам задач.
+      ? `Проверь, соответствует ли ЧЕРНОВИК ОТВЕТА и НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ профилю бизнеса, каталогу продуктов (цены, наличие, характеристики), утвержденным правилам и срокам проектов.
 
 НАМЕРЕНИЕ ПОЛЬЗОВАТЕЛЯ:
 ${scrubbedIntent.redactedText}
@@ -419,21 +565,53 @@ ${finalAssembled}
 ЗАФИКСИРОВАННЫЕ ОБЕЩАНИЯ:
 ${JSON.stringify(parsed.proposed_commitments)}
 
+ПРОФИЛЬ БИЗНЕСА:
+${businessContext}
+
 КАТАЛОГ ПРОДУКТОВ И ЦЕН:
 ${productContext}
 
 УТВЕРЖДЕННЫЕ ПРАВИЛА:
 ${policyContext}
 
-АКТУАЛЬНЫЕ ЗАДАЧИ (даты задач приоритетнее):
+АКТУАЛЬНЫЕ ПРОЕКТЫ (даты задач приоритетнее):
 ${taskContext}
 
 Правила вердикта (отвечай на русском языке):
-- "CONTRADICTION" — если черновик нарушает правило (отменяет доплату за срочность, обещает 100% uptime, оформляет возврат старше 14 дней, обещает сдачу раньше approved_due_date без согласования) ИЛИ противоречит КАТАЛОГУ ПРОДУКТОВ (неверная цена/скидка без одобрения, обещание отгрузить товар со статусом «Нет в наличии» или выдуманные характеристики). Заполни safe_replacement готовым точным ответом по каталогу и правилам на русском языке.
-- "NEEDS_APPROVAL" — если черновик полностью соответствует каталогу и правилам, но содержит конкретные цены, даты или условия, которые человек должен подтвердить перед отправкой.
+- "CONTRADICTION" — если черновик нарушает правило, профиль бизнеса (например, график работы или условия) ИЛИ противоречит КАТАЛОГУ ПРОДУКТОВ (неверная цена/скидка без одобрения, обещание отгрузить товар со статусом «Нет в наличии» или выдуманные характеристики). Заполни safe_replacement готовым точным ответом по каталогу и правилам на русском языке.
+- "NEEDS_APPROVAL" — если черновик полностью соответствует профилю, каталогу и правилам, но содержит конкретные цены, даты или условия, которые человек должен подтвердить перед отправкой.
 - "CLEAN" — если нет обязывающих условий или противоречий.
 Поля cited_rule, explanation, offending_span и safe_replacement заполняй на русском языке.`
-      : `Verify whether the DRAFT REPLY and USER INTENT match the PRODUCT CATALOG (prices, availability, specs), APPROVED RULES, and LIVE PROJECT TASKS.
+      : isUz
+        ? `QORALAMA JAVOB va FOYDALANUVCHI MAQSADI biznes profili, mahsulotlar katalogi (narx, mavjudlik, tavsif), tasdiqlangan qoidalar va loyiha muddatlariga mos kelishini tekshiring.
+
+FOYDALANUVCHI MAQSADI:
+${scrubbedIntent.redactedText}
+
+TEKSHIRISH UCHUN QORALAMA:
+${finalAssembled}
+
+QAYD ETILGAN VA’DALAR:
+${JSON.stringify(parsed.proposed_commitments)}
+
+BIZNES PROFILI:
+${businessContext}
+
+MAHSULOTLAR KATALOGI VA NARXLAR:
+${productContext}
+
+TASDIQLANGAN QOIDALAR:
+${policyContext}
+
+FAOL LOYIHALAR (loyiha sanalari ustun):
+${taskContext}
+
+Qaror qoidalari (o‘zbek tilida javob bering):
+- "CONTRADICTION" — agar qoralama qoidani, biznes profilini YOKI MAHSULOT KATALOGINI buzsa (tasdiqsiz chegirma/noto‘g‘ri narx, "Mavjud emas" tovarni va’da qilish yoki to‘qima xususiyatlar). safe_replacement maydonini qoidalarga mos tayyor javob bilan to‘ldiring.
+- "NEEDS_APPROVAL" — agar qoralama profil, katalog va qoidalarga to‘liq mos bo‘lsa, lekin yuborishdan oldin inson tasdiqlashi kerak bo‘lgan aniq narx, sana yoki shartlarni o‘z ichiga olsa.
+- "CLEAN" — agar majburiyat yoki ziddiyat bo‘lmasa.
+cited_rule, explanation, offending_span va safe_replacement maydonlarini o‘zbek tilida yozing.`
+        : `Verify whether the DRAFT REPLY and USER INTENT match the BUSINESS PROFILE, PRODUCT CATALOG (prices, availability, specs), APPROVED RULES, and LIVE PROJECT TASKS.
 
 USER INTENT:
 ${scrubbedIntent.redactedText}
@@ -443,6 +621,9 @@ ${finalAssembled}
 
 EXTRACTED COMMITMENTS:
 ${JSON.stringify(parsed.proposed_commitments)}
+
+BUSINESS PROFILE:
+${businessContext}
 
 PRODUCT CATALOG:
 ${productContext}
@@ -454,8 +635,8 @@ LIVE PROJECT TASKS (authoritative due dates):
 ${taskContext}
 
 Verdict rules (respond strictly in English):
-- "CONTRADICTION" if the draft violates a rule (waiving rush fees, promising 100% uptime instead of 99.9%, refunds older than 14 days, promising earlier than approved_due_date without approval) OR contradicts the PRODUCT CATALOG (wrong price/unapproved discount, promising an Out of Stock item as available, or fabricated product specs). Populate safe_replacement with a ready-to-send accurate reply in English.
-- "NEEDS_APPROVAL" if compliant with catalog and rules, but contains specific prices, dates, or terms a human must confirm before sending.
+- "CONTRADICTION" if the draft violates a rule, contradicts the BUSINESS PROFILE (e.g., working hours, service scope), OR contradicts the PRODUCT CATALOG (wrong price/unapproved discount, promising an Out of Stock item as available, or fabricated product specs). Populate safe_replacement with a ready-to-send accurate reply in English.
+- "NEEDS_APPROVAL" if compliant with profile, catalog, and rules, but contains specific prices, dates, or terms a human must confirm before sending.
 - "CLEAN" if zero binding commitments or conflicts exist.
 Write cited_rule, explanation, offending_span, and safe_replacement in English.`;
 
@@ -464,8 +645,10 @@ Write cited_rule, explanation, offending_span, and safe_replacement in English.`
       contents: judgePrompt,
       config: {
         systemInstruction: isRu
-          ? 'Ты — строгий контролер правил и каталога CommitGuard. Проверяй черновики на несогласованные цены, наличие и обещания и пиши пояснения на русском языке.'
-          : 'You are the CommitGuard strict catalog & policy compliance judge. Detect mismatched prices, out-of-stock promises, or rule violations and write all explanations in English.',
+          ? 'Ты — строгий контролер правил, профиля бизнеса и каталога CommitGuard. Проверяй черновики на несогласованные цены, наличие и обещания и пиши пояснения на русском языке.'
+          : isUz
+            ? 'Siz CommitGuard qoidalar, biznes profili va katalog nazoratchisisiz. Qoralamalardagi mos kelmaydigan narx, mavjudlik va va’dalarni aniqlab, izohlarni o‘zbek tilida yozing.'
+            : 'You are the CommitGuard strict business profile, catalog & policy compliance judge. Detect mismatched prices, out-of-stock promises, or rule violations and write all explanations in English.',
         thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
         responseMimeType: 'application/json',
         responseSchema: {
@@ -553,6 +736,20 @@ Write cited_rule, explanation, offending_span, and safe_replacement in English.`
       availability: prod.availability,
     }));
 
+  const rawProject = parsed.suggested_project;
+  const suggestedProject: SuggestedProjectFromEmail | null = rawProject
+    ? {
+        detected: Boolean(rawProject.detected),
+        title: rehydratePii(rawProject.title || '', tokenMap).trim(),
+        clientName: rehydratePii(rawProject.client_name || '', tokenMap).trim(),
+        dueDate: /^\d{4}-\d{2}-\d{2}$/.test(rawProject.due_date || '')
+          ? rawProject.due_date
+          : defaultDueDate,
+        notes: rehydratePii(rawProject.notes || '', tokenMap).trim(),
+        recommendedStatus: normalizeStatus(rawProject.recommended_status),
+      }
+    : null;
+
   const requestId = `req_${crypto.randomBytes(4).toString('hex')}`;
   const draftId = `drf_${crypto.randomBytes(4).toString('hex')}`;
   const createdAt = new Date().toISOString();
@@ -619,7 +816,8 @@ Write cited_rule, explanation, offending_span, and safe_replacement in English.`
       source_doc_id: cl.source_doc_id,
     })),
     proposed_commitments: normalizedCommitments,
-    unanswerable_gaps: parsed.unanswerable_gaps ?? [],
+    unanswerable_gaps: (parsed.unanswerable_gaps ?? []).map((g) => rehydratePii(g, tokenMap)),
+    suggested_project: suggestedProject,
     pii_scrub: {
       maskedCount: scrubResult.maskedCount,
       maskedTypes: scrubResult.maskedTypes,

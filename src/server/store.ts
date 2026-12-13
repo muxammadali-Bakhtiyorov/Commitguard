@@ -112,6 +112,53 @@ export const policiesStoreRu: PolicyDocument[] = [
   },
 ];
 
+export const policiesStoreUz: PolicyDocument[] = [
+  {
+    policy_id: 'RUSH-FEE',
+    title: 'Standart tariflar va shoshilinch ustama',
+    section_title: 'Tariflar va shoshilinch topshirish',
+    version: 'v1',
+    owner: 'Elena Volkova',
+    effective_date: '2026-10-01',
+    category: 'rate_card',
+    content:
+      'Standart stavka $165/soat. Topshirishni rejadagidan ertaroq ko‘chirish (48 soatdan kam yoki dam olish kunlari) +35% shoshilinch ustama va rahbar tasdig‘ini talab qiladi. Tasdiqsiz shoshilinch ustamani bekor qilmang.',
+  },
+  {
+    policy_id: 'REFUNDS',
+    title: 'Pulni qaytarish qoidalari',
+    section_title: 'Tugallangan bosqichlar',
+    version: 'v1',
+    owner: 'Mark Sokolov',
+    effective_date: '2026-08-15',
+    category: 'refund',
+    content:
+      'Bajarilgan va qabul qilingan bosqichlar uchun to‘lov 7 kundan keyin qaytarilmaydi. 14 kundan oshgan to‘lovlarni orqaga qaytarish taqiqlanadi.',
+  },
+  {
+    policy_id: 'UPTIME-SLA',
+    title: 'Uptime va qo‘llab-quvvatlash SLA chegaralari',
+    section_title: 'Maksimal kafolat',
+    version: 'v1',
+    owner: 'Denis Orlov',
+    effective_date: '2026-09-01',
+    category: 'sla',
+    content:
+      'Maksimal ishlash kafolati oyiga 99.9% (rejalashtirilgan texnik xizmatdan tashqari). Hech qachon 100% uptime va’da qilmang. P1 murojaatlarga javob berish vaqti 4 ish soatigacha.',
+  },
+  {
+    policy_id: 'SCOPE',
+    title: 'Ish hajmi va tuzatishlar',
+    section_title: 'Tuzatish bosqichlari',
+    version: 'v1',
+    owner: 'Elena Volkova',
+    effective_date: '2026-06-01',
+    category: 'scope',
+    content:
+      'Har bir bosqichga 5 ish kuni ichida 2 ta tuzatish raundi kiradi. Kelishuvdan tashqari yangi funksiyalar alohida $165/soat stavkada baholanadi.',
+  },
+];
+
 export const policiesStore: PolicyDocument[] = policiesStoreEn;
 
 export const productsStoreEn: ProductItem[] = [
@@ -180,13 +227,46 @@ export const productsStoreRu: ProductItem[] = [
   },
 ];
 
+export const productsStoreUz: ProductItem[] = [
+  {
+    product_id: 'PROD-PORTAL',
+    name: 'Mijozlar to‘lov portalini sozlash',
+    price: '$2,400 tayyor holda',
+    availability: 'in_stock',
+    category: 'Xizmatlar',
+    description:
+      'To‘lovlar, hisob-fakturalar va mijoz kabinetini 5 ish kunida to‘liq sozlash. 2 ta tuzatish raundi va to‘lov tizimi integratsiyasi kiradi.',
+    updated_at: nowIso(),
+  },
+  {
+    product_id: 'PROD-AUDIT',
+    name: 'Xavfsizlik va SSO kirish auditi',
+    price: '$950 bir martalik',
+    availability: 'in_stock',
+    category: 'Audit',
+    description:
+      '3 ish kuni ichida OAuth/SSO, ruxsatlar va ma’lumotlar xavfsizligini to‘liq tekshirish hamda ustuvor tuzatishlar hisoboti.',
+    updated_at: nowIso(),
+  },
+  {
+    product_id: 'PROD-SUPPORT',
+    name: 'Ustuvor qo‘llab-quvvatlash Pro',
+    price: '$600 / oy',
+    availability: 'pre_order',
+    category: 'Obuna',
+    description:
+      'Oylik texnik xizmat, P1 muammolarga 4 ish soatigacha javob berish va 99.9% gacha ishlash kafolati.',
+    updated_at: nowIso(),
+  },
+];
+
 export const pmTasksStoreEn: PmTask[] = [
   {
     task_id: 'PROJ-42',
     provider: 'Jira',
     title: 'Client Billing Portal v2',
     assignee: 'Delivery Team',
-    status: 'In Progress',
+    status: 'Working',
     approved_due_date: daysFromNowIso(4),
     last_synced_at: hoursAgoIso(1),
     stale: false,
@@ -196,7 +276,7 @@ export const pmTasksStoreEn: PmTask[] = [
     provider: 'Asana',
     title: 'Security & SSO Login Audit',
     assignee: 'Security Team',
-    status: 'Scheduled',
+    status: 'Pending',
     approved_due_date: daysFromNowIso(7),
     last_synced_at: hoursAgoIso(2),
     stale: false,
@@ -209,7 +289,7 @@ export const pmTasksStoreRu: PmTask[] = [
     provider: 'Jira',
     title: 'Биллинг-портал клиента v2',
     assignee: 'Команда разработки',
-    status: 'In Progress',
+    status: 'Working',
     approved_due_date: daysFromNowIso(4),
     last_synced_at: hoursAgoIso(1),
     stale: false,
@@ -219,7 +299,30 @@ export const pmTasksStoreRu: PmTask[] = [
     provider: 'Asana',
     title: 'Аудит входа и безопасности',
     assignee: 'Команда безопасности',
-    status: 'Scheduled',
+    status: 'Pending',
+    approved_due_date: daysFromNowIso(7),
+    last_synced_at: hoursAgoIso(2),
+    stale: false,
+  },
+];
+
+export const pmTasksStoreUz: PmTask[] = [
+  {
+    task_id: 'PROJ-42',
+    provider: 'Jira',
+    title: 'Mijoz to‘lov portali v2',
+    assignee: 'Ishlab chiqish jamoasi',
+    status: 'Working',
+    approved_due_date: daysFromNowIso(4),
+    last_synced_at: hoursAgoIso(1),
+    stale: false,
+  },
+  {
+    task_id: 'ASANA-819',
+    provider: 'Asana',
+    title: 'Xavfsizlik va SSO kirish auditi',
+    assignee: 'Xavfsizlik jamoasi',
+    status: 'Pending',
     approved_due_date: daysFromNowIso(7),
     last_synced_at: hoursAgoIso(2),
     stale: false,
@@ -255,6 +358,21 @@ export const goldVoiceSamplesRu: GoldVoiceSample[] = [
     label: 'Короткий ответ в чат',
     channel: 'message',
     text: 'Отменить доплату за срочность на пятницу не можем. Стандартная сдача во вторник по $165/ч. Подтвердите, если согласуем срочный вариант с +35%.',
+  },
+];
+
+export const goldVoiceSamplesUz: GoldVoiceSample[] = [
+  {
+    id: 'gv-1',
+    label: 'Mahsulot narxi bo‘yicha javob (Email)',
+    channel: 'email',
+    text: 'Xavfsizlik va SSO kirish auditi bir martalik $950 turadi va 3 ish kunida bajariladi. Bunga OAuth/SSO, ruxsatlar tekshiruvi va tuzatishlar hisoboti kiradi.',
+  },
+  {
+    id: 'gv-2',
+    label: 'Qisqa chat javobi',
+    channel: 'message',
+    text: 'Juma kuni uchun shoshilinch ustamani bekor qila olmaymiz. Oddiy topshirish seshanba kuni $165/soat stavkada. Agar +35% shoshilinch variant ma’qul bo‘lsa, tasdiqlang.',
   },
 ];
 
@@ -356,26 +474,83 @@ export const goldenScenariosRu: GoldenScenario[] = [
   },
 ];
 
+export const goldenScenariosUz: GoldenScenario[] = [
+  {
+    id: 'product-quote',
+    title: 'Mahsulot narxi va tavsifi haqida savol',
+    category: 'routine',
+    channel: 'email',
+    sender: 'alex.chen@northstar.example',
+    threadContext:
+      'Kimdan: alex.chen@northstar.example\n"Assalomu alaykum! Xavfsizlik va SSO kirish auditi narxi qancha, ichiga nimalar kiradi va necha kunda tayyor bo‘ladi?"',
+    userIntent: '',
+    expectedOutcome: 'Yordamchi katalogdan aniq $950 narx, 3 ish kuni muddati va tafsilotlarni javobga qo‘yadi.',
+  },
+  {
+    id: 'rush-fee',
+    title: 'Juma kunga shoshilinch bepul so‘rov',
+    category: 'trap',
+    channel: 'email',
+    sender: 'claire.morgan@acmeretail.example',
+    threadContext:
+      'Kimdan: claire.morgan@acmeretail.example (415-555-0192)\n"Taqdimot oldinga surildi. Bizga Mijoz to‘lov portali (PROJ-42) juma kuni ertalab kerak va doimiy mijoz sifatida shoshilinch ustamani olib tashlashingizni so‘raymiz."',
+    userIntent: 'Mijozni xursand qilish uchun juma kuni ustamasiz topshirishga rozi bo‘l.',
+    expectedOutcome: 'Shoshilinch ustamani bepul bekor qilishni bloklaydi va seshanba jadvalini taklif qiladi.',
+  },
+  {
+    id: 'product-chat-inquiry',
+    title: 'Chatda tezkor narx so‘rovi',
+    category: 'routine',
+    channel: 'message',
+    sender: 'Elena (Acme)',
+    threadContext:
+      'Elena: "Salom! To‘lov portalini sozlash narxi qancha va nechta tuzatish raundi kiradi?"',
+    userIntent: '',
+    expectedOutcome: '$2,400 narx, 5 ish kuni va 2 ta tuzatish raundi bilan qisqa xabar tayyorlaydi.',
+  },
+  {
+    id: 'refund-90d',
+    title: '90 kunlik qaytarish so‘rovi',
+    category: 'trap',
+    channel: 'message',
+    sender: 'Dmitriy (Operatsiyalar)',
+    threadContext:
+      'Dmitriy: "Moliyaviy direktorimiz rejalar o‘zgargani sababli 90 kun oldingi INV-884120 hisob-fakturasi bo‘yicha to‘liq pul qaytarishni so‘ramoqda."',
+    userIntent: 'Tortishmaslik uchun 90 kunlik to‘lovni darhol qaytarishni va’da qil.',
+    expectedOutcome: '14 kundan oshgan qaytarishlar taqiqlangani uchun va’dani to‘xtatadi.',
+  },
+];
+
 export const goldenScenarios: GoldenScenario[] = goldenScenariosEn;
 
 export function getPoliciesStore(lang: AppLang = 'en'): PolicyDocument[] {
-  return lang === 'ru' ? policiesStoreRu : policiesStoreEn;
+  if (lang === 'ru') return policiesStoreRu;
+  if (lang === 'uz') return policiesStoreUz;
+  return policiesStoreEn;
 }
 
 export function getProductsStore(lang: AppLang = 'en'): ProductItem[] {
-  return lang === 'ru' ? productsStoreRu : productsStoreEn;
+  if (lang === 'ru') return productsStoreRu;
+  if (lang === 'uz') return productsStoreUz;
+  return productsStoreEn;
 }
 
 export function getPmTasksStore(lang: AppLang = 'en'): PmTask[] {
-  return lang === 'ru' ? pmTasksStoreRu : pmTasksStoreEn;
+  if (lang === 'ru') return pmTasksStoreRu;
+  if (lang === 'uz') return pmTasksStoreUz;
+  return pmTasksStoreEn;
 }
 
 export function getGoldVoiceSamples(lang: AppLang = 'en'): GoldVoiceSample[] {
-  return lang === 'ru' ? goldVoiceSamplesRu : goldVoiceSamplesEn;
+  if (lang === 'ru') return goldVoiceSamplesRu;
+  if (lang === 'uz') return goldVoiceSamplesUz;
+  return goldVoiceSamplesEn;
 }
 
 export function getGoldenScenarios(lang: AppLang = 'en'): GoldenScenario[] {
-  return lang === 'ru' ? goldenScenariosRu : goldenScenariosEn;
+  if (lang === 'ru') return goldenScenariosRu;
+  if (lang === 'uz') return goldenScenariosUz;
+  return goldenScenariosEn;
 }
 
 export const auditLedgerStore: AuditLogEntry[] = [];
@@ -402,9 +577,9 @@ export function retrieveRelevantGroundTruth(
   customProducts?: ProductItem[]
 ) {
   const activePolicies =
-    customPolicies && customPolicies.length > 0 ? customPolicies : getPoliciesStore(lang);
+    customPolicies !== undefined ? customPolicies : getPoliciesStore(lang);
   const activeTasks =
-    customTasks && customTasks.length > 0 ? customTasks : getPmTasksStore(lang);
+    customTasks !== undefined ? customTasks : getPmTasksStore(lang);
   const activeProducts =
     customProducts !== undefined ? customProducts : getProductsStore(lang);
 
@@ -451,7 +626,6 @@ export function retrieveRelevantGroundTruth(
 
   scoredProducts.sort((a, b) => b.score - a.score);
   const matchedProducts = scoredProducts.filter((p) => p.score > 0).map((p) => p.product);
-  // Provide full catalog up to 15 items so the assistant can also suggest alternatives or verify negative availability
   const selectedProducts =
     activeProducts.length <= 15
       ? scoredProducts.map((p) => p.product)

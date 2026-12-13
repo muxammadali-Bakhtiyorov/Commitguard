@@ -23,6 +23,7 @@ import type {
   ProductItem,
   ProjectStatus,
 } from '../shared/types.ts';
+import { getCanaSeedData, isCanaDemoEmail } from './canaDemoData.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
 import { tr } from './i18n.tsx';
 
@@ -144,6 +145,24 @@ export function setGmailLinkedPreference(uid: string, linked: boolean): void {
     } else {
       window.localStorage.removeItem(`commitguard_gmail_linked_${uid}`);
     }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function hasCanaSeedFlag(uid: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(`commitguard_cana_demo_seeded_${uid}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setCanaSeedFlag(uid: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`commitguard_cana_demo_seeded_${uid}`, '1');
   } catch {
     // Ignore storage errors
   }
@@ -341,7 +360,43 @@ export async function ensureUserWorkspace(
   const taskMap = new Map<string, PmTask>();
   for (const t of dbTasks) taskMap.set(t.task_id, t);
   for (const lt of localTasks) taskMap.set(lt.task_id, lt);
-  const tasks = Array.from(taskMap.values());
+  let tasks = Array.from(taskMap.values());
+
+  // Hydrate real CANA School demo data strictly for the designated demo account once.
+  // All other Google accounts always start with a clean empty workspace.
+  const needsCanaDemoSeed =
+    isCanaDemoEmail(user.email) &&
+    !hasCanaSeedFlag(uid) &&
+    (!businessProfile.companyName.toLowerCase().includes('cana') ||
+      (products.length === 0 && policies.length === 0));
+
+  if (needsCanaDemoSeed) {
+    const canaSeed = getCanaSeedData(lang);
+    const [savedBiz, seededProducts, seededRules, seededProjects] = await Promise.all([
+      saveBusinessProfile(uid, canaSeed.businessProfile),
+      Promise.all(
+        canaSeed.products
+          .filter((item) => !products.some((existing) => existing.product_id === item.product_id))
+          .map((item) => saveUserProduct(uid, item, lang))
+      ),
+      Promise.all(
+        canaSeed.rules
+          .filter((rule) => !policies.some((existing) => existing.policy_id === rule.policy_id))
+          .map((rule) => saveUserRule(uid, displayName, rule, lang))
+      ),
+      Promise.all(
+        canaSeed.projects
+          .filter((proj) => !tasks.some((existing) => existing.task_id === proj.task_id))
+          .map((proj) => saveUserProject(uid, displayName, proj, lang))
+      ),
+    ]);
+
+    businessProfile = savedBiz;
+    products = [...products, ...seededProducts];
+    policies.push(...seededRules);
+    tasks = [...tasks, ...seededProjects];
+    setCanaSeedFlag(uid);
+  }
 
   return { policies, tasks, products, businessProfile, gmailLinked };
 }
