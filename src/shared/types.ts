@@ -129,6 +129,11 @@ export interface SlopMetrics {
   openerHits: string[];
   negativeParallelismHits: string[];
   commitmentTokens: string[];
+  semicolonCount?: number;
+  colonCount?: number;
+  dashCount?: number;
+  prepositionCount?: number;
+  prepositionRatio?: number;
   passed: boolean;
   rewrittenDeterministically: boolean;
   latencyMs: number;

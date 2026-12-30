@@ -7,6 +7,7 @@ import {
   getServerAiStatus,
   normalizeModel,
   runProfileChatUpdate,
+  runProfilePdfImport,
   runScoutSearch,
   runWriterDraft,
 } from './outreachPipeline.ts';
@@ -38,7 +39,14 @@ import type {
 } from '../shared/types.ts';
 
 export const app = express();
-app.use(express.json({ limit: '1mb' }));
+const standardJsonParser = express.json({ limit: '1mb' });
+const pdfJsonParser = express.json({ limit: '12mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/v1/profile/import-pdf') {
+    return pdfJsonParser(req, res, next);
+  }
+  return standardJsonParser(req, res, next);
+});
 
 function resolveLang(raw: unknown): AppLang {
   if (raw === 'ru') return 'ru';
@@ -408,6 +416,54 @@ app.post('/api/v1/profile/chat', async (req, res) => {
         'Could not prepare profile update.',
         'Не удалось подготовить обновление профиля.',
         'Profil yangilanishini tayyorlab bo‘lmadi.'
+      ),
+    });
+  }
+});
+
+// PDF-to-Profile endpoint (stateless base64 PDF extraction via Gemini Interactions API)
+app.post('/api/v1/profile/import-pdf', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    pdfBase64?: string;
+    fileName?: string;
+    currentProfile?: Partial<OutreachProfile>;
+    mode?: 'merge' | 'replace';
+    model?: AccessibleModelId;
+    lang?: AppLang;
+  };
+  const lang = resolveLang(body.lang);
+  const pdfBase64 = typeof body.pdfBase64 === 'string' ? body.pdfBase64.trim() : '';
+
+  if (!pdfBase64) {
+    return res.status(400).json({
+      error:
+        lang === 'ru'
+          ? 'Выберите PDF-файл резюме или биографии.'
+          : lang === 'uz'
+            ? 'Rezyume yoki tarjimai hol PDF faylini tanlang.'
+            : 'Please select a PDF resume, CV, or bio file.',
+    });
+  }
+
+  try {
+    const proposal = await runProfilePdfImport({
+      pdfBase64,
+      fileName: body.fileName,
+      currentProfile: body.currentProfile ?? {},
+      mode: body.mode === 'replace' ? 'replace' : 'merge',
+      model: normalizeModel(body.model, 'gemini-helium'),
+      lang,
+    });
+    return res.json(proposal);
+  } catch (err) {
+    console.error('[CommitGuard /api/v1/profile/import-pdf]', err);
+    return res.status(400).json({
+      error: localizedError(
+        err,
+        lang,
+        'Could not read that PDF file.',
+        'Не удалось обработать PDF-файл.',
+        'PDF faylni o‘qib bo‘lmadi.'
       ),
     });
   }

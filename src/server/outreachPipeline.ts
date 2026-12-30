@@ -499,13 +499,15 @@ export async function runWriterDraft(params: {
     `SENDER PROFILE MEMORY (use only real facts listed here — NEVER invent credentials or publications):\n${formatProfileMemory(params.profile)}`,
     '',
     'Write a genuinely human, respectful, specific cold email:',
-    '- Subject: 3 to 7 concrete words, NO "Re:", NO clickbait, NO brackets.',
-    '- Body: 70 to 135 words total. Plain text paragraphs separated by one blank line.',
-    '- Open directly with a concrete reference to their real work/focus area (never "I hope this email finds you well", "My name is X and I am reaching out to", or "I am thrilled to").',
-    '- Mention 1–2 real details from Sender Profile Memory that actually connect to their work.',
-    '- End with one low-friction ask (e.g., short 15-minute chat, feedback, or pointing to the right lab member/opportunity).',
+    '- Subject: 3 to 7 concrete words, NO "Re:", NO clickbait, NO brackets, NO semicolons, NO colons, NO em-dashes.',
+    '- Body: 65 to 130 words total. Plain text paragraphs separated by one blank line.',
+    '- Open directly with a concrete reference to their real work or focus area (never "I hope this email finds you well", "My name is X and I am reaching out", or "I am thrilled to").',
+    '- Mention 1 to 2 real details from Sender Profile Memory that actually connect to their work.',
+    '- End with one low-friction ask (a quick 15 minute chat, feedback, or pointing to the right person).',
+    '- Natural punctuation limit: avoid semicolons (;) completely, keep colons (:) to 0 or at most 1, and avoid em-dashes (—), en-dashes (–), or spaced hyphens ( - ). Prefer short plain sentences using periods and commas.',
+    '- Natural preposition limit: cut stacked prepositions sharply. Replace wordy chains like "a student in the department of computer science at the university with a focus on" with tight active phrasing like "a CS junior focused on". Aim for direct verbs and lean clauses.',
     '- Do NOT include a closing signature block if the app will append it automatically.',
-    '- Zero AI slop, zero buzzwords (delve, tapestry, leverage, cutting-edge, game-changer, synergy).',
+    '- Zero AI slop, zero buzzwords (delve, tapestry, leverage, cutting-edge, game-changer, synergy, seamless, robust, foster).',
   ]
     .filter(Boolean)
     .join('\n');
@@ -516,7 +518,9 @@ export async function runWriterDraft(params: {
       'You are Writer AI inside CommitGuard, a senior human-sounding cold outreach editor.',
       'Never fabricate facts, grades, publications, or links that are not in the sender profile memory.',
       'Never add "Re:" to the subject line.',
-      'Keep writing concise, warm, direct, and under 140 words.',
+      'Write the way a sharp, real person types an email from their laptop. Keep sentences short, plain, and direct.',
+      'Strict style guardrails: avoid semicolons (;), drastically limit colons (:) and dashes (— / – / spaced -), and cut stacked prepositions (of/in/for/with/about/through/on/at, or Russian/Uzbek equivalents) so clauses stay tight and active.',
+      'Keep writing concise, warm, direct, and under 135 words.',
       formatLanguageDirective(params.lang),
     ].join('\n'),
     input: prompt,
@@ -534,7 +538,10 @@ export async function runWriterDraft(params: {
   const parsed = parseJsonSafely<{ subject?: string; body?: string }>(extractOutputText(interaction));
   const rawSubject = String(parsed.subject || '')
     .replace(/^re:\s*/i, '')
+    .replace(/[;—–]/g, ' ')
+    .replace(/\s+-\s+/g, ' ')
     .replace(/[\r\n]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
     .trim()
     .slice(0, 240);
 
@@ -676,3 +683,188 @@ export async function runProfileChatUpdate(params: {
     modelUsed,
   };
 }
+
+const MAX_PDF_BYTES = 8 * 1024 * 1024;
+
+export async function runProfilePdfImport(params: {
+  pdfBase64: string;
+  fileName?: string;
+  currentProfile: Partial<OutreachProfile>;
+  mode?: 'merge' | 'replace';
+  model: AccessibleModelId;
+  lang: AppLang;
+}): Promise<ProfileUpdateProposal & { modelUsed: AccessibleModelId }> {
+  const cleanBase64 = params.pdfBase64
+    .replace(/^data:application\/pdf;base64,/i, '')
+    .replace(/\s+/g, '');
+
+  if (!cleanBase64) {
+    throw new Error(
+      params.lang === 'ru'
+        ? 'PDF-файл пуст.'
+        : params.lang === 'uz'
+          ? 'PDF fayl bo‘sh.'
+          : 'PDF file is empty.'
+    );
+  }
+
+  const pdfBuffer = Buffer.from(cleanBase64, 'base64');
+  if (pdfBuffer.length === 0) {
+    throw new Error(
+      params.lang === 'ru'
+        ? 'Не удалось прочитать PDF-файл.'
+        : params.lang === 'uz'
+          ? 'PDF faylni o‘qib bo‘lmadi.'
+          : 'Could not decode PDF file.'
+    );
+  }
+
+  if (pdfBuffer.length > MAX_PDF_BYTES) {
+    throw new Error(
+      params.lang === 'ru'
+        ? 'PDF-файл слишком большой. Максимальный размер — 8 МБ.'
+        : params.lang === 'uz'
+          ? 'PDF fayl juda katta. Maksimal hajm — 8 MB.'
+          : 'PDF file is too large. Maximum size is 8 MB.'
+    );
+  }
+
+  // Verify actual PDF magic header bytes (%PDF-)
+  const header = pdfBuffer.subarray(0, 5).toString('ascii');
+  if (header !== '%PDF-') {
+    throw new Error(
+      params.lang === 'ru'
+        ? 'Загруженный файл не является корректным PDF-документом.'
+        : params.lang === 'uz'
+          ? 'Yuklangan fayl haqiqiy PDF hujjat emas.'
+          : 'Uploaded file is not a valid PDF document.'
+    );
+  }
+
+  const model = normalizeModel(params.model, 'gemini-helium');
+  const importMode = params.mode === 'replace' ? 'replace' : 'merge';
+  const safeFileName = (params.fileName || 'document.pdf').replace(/[\r\n<>]/g, '').slice(0, 120);
+
+  const schema = {
+    type: 'object',
+    properties: {
+      assistantMessage: { type: 'string' },
+      changesSummary: {
+        type: 'array',
+        items: { type: 'string' },
+      },
+      updatedFields: {
+        type: 'object',
+        properties: {
+          fullName: { type: 'string' },
+          headline: { type: 'string' },
+          bio: { type: 'string' },
+          education: { type: 'string' },
+          skills: { type: 'string' },
+          achievements: { type: 'string' },
+          goals: { type: 'string' },
+          links: { type: 'string' },
+          tonePreference: { type: 'string' },
+          signature: { type: 'string' },
+        },
+      },
+    },
+    required: ['assistantMessage', 'changesSummary', 'updatedFields'],
+  };
+
+  const existingProfileJson = JSON.stringify(
+    ALLOWED_PROFILE_FIELDS.reduce<Record<string, string>>((acc, key) => {
+      acc[key] = typeof params.currentProfile[key] === 'string' ? (params.currentProfile[key] as string) : '';
+      return acc;
+    }, {}),
+    null,
+    2
+  );
+
+  const promptText = [
+    `Uploaded PDF file: ${safeFileName}`,
+    `Mode: ${importMode === 'replace' ? 'Build a fresh profile from this PDF.' : 'Merge facts from this PDF into the existing profile without losing relevant existing details.'}`,
+    '',
+    'CURRENT PROFILE JSON:',
+    existingProfileJson,
+    '',
+    'Read the attached PDF (resume, CV, academic record, bio, or portfolio) and extract an accurate, concise Outreach Profile.',
+    'Rules:',
+    '- Extract ONLY real facts clearly visible in the PDF (never invent GPA, degrees, awards, companies, URLs, or emails).',
+    '- Write in a natural human voice suitable for cold outreach context.',
+    '- Respect concise lengths (headline < 180 chars, education < 480 chars, skills comma-separated < 900 chars, achievements < 1800 chars, bio < 3000 chars).',
+    '- Suggest a clean, short plain-text email signature (name, role or school, and key contact/link from the PDF) if missing or in replace mode.',
+    '- Only include fields inside updatedFields that were extracted or meaningfully updated.',
+    '- Summarize what you found in changesSummary (1 short bullet per field).',
+  ].join('\n');
+
+  const { interaction, modelUsed } = await callInteractionWithFallback('writer', model, params.lang, (targetModel) => ({
+    model: targetModel,
+    system_instruction: [
+      'You are the Profile Memory builder inside CommitGuard.',
+      'You turn uploaded PDF resumes/CVs/portfolios into accurate, structured outreach profiles.',
+      'Never fabricate any credential, date, metric, URL, or email absent from the PDF.',
+      formatLanguageDirective(params.lang),
+    ].join('\n'),
+    input: [
+      {
+        type: 'document',
+        mime_type: 'application/pdf',
+        data: cleanBase64,
+      },
+      {
+        type: 'text',
+        text: promptText,
+      },
+    ],
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema,
+    },
+    generation_config: {
+      thinking_level: thinkingLevelFor(targetModel, 'balanced'),
+    },
+    store: false,
+  }));
+
+  const raw = parseJsonSafely<{
+    assistantMessage?: string;
+    changesSummary?: unknown[];
+    updatedFields?: Record<string, unknown>;
+  }>(extractOutputText(interaction));
+
+  const cleanedUpdates: Partial<Record<ProfileEditableField, string>> = {};
+  if (raw.updatedFields && typeof raw.updatedFields === 'object') {
+    for (const key of ALLOWED_PROFILE_FIELDS) {
+      const value = raw.updatedFields[key];
+      if (typeof value !== 'string') continue;
+      const trimmed = value.trim().slice(0, PROFILE_MAX_LENGTHS[key]);
+      const currentVal = (params.currentProfile[key] || '').trim();
+      if (trimmed.length > 0 && trimmed !== currentVal) {
+        cleanedUpdates[key] = trimmed;
+      }
+    }
+  }
+
+  const changesSummary = Array.isArray(raw.changesSummary)
+    ? raw.changesSummary
+        .map((item) => String(item || '').trim())
+        .filter(Boolean)
+        .slice(0, 10)
+    : [];
+
+  return {
+    assistantMessage:
+      String(raw.assistantMessage || '').trim() ||
+      (params.lang === 'ru'
+        ? `Я проанализировал ${safeFileName} и подготовил профиль.`
+        : params.lang === 'uz'
+          ? `${safeFileName} o‘qib chiqildi va profil tayyorlandi.`
+          : `I read ${safeFileName} and drafted your profile updates.`),
+    changesSummary,
+    updatedFields: cleanedUpdates,
+    modelUsed,
+  };
+}
+
