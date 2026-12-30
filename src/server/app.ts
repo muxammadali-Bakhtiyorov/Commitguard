@@ -3,6 +3,13 @@ import {
   runCommitGuardPipeline,
   runCommitGuardPipelineStream,
 } from './guardrailPipeline.ts';
+import {
+  getServerAiStatus,
+  normalizeModel,
+  runProfileChatUpdate,
+  runScoutSearch,
+  runWriterDraft,
+} from './outreachPipeline.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
 import {
   auditLedgerStore,
@@ -16,9 +23,13 @@ import {
   policiesStore,
 } from './store.ts';
 import type {
+  AccessibleModelId,
+  AgentMode,
   AppLang,
   BusinessProfile,
   ChannelId,
+  OutreachLead,
+  OutreachProfile,
   PmTask,
   PolicyDocument,
   ProductItem,
@@ -35,12 +46,384 @@ function resolveLang(raw: unknown): AppLang {
   return 'en';
 }
 
+function localizedError(err: unknown, lang: AppLang, fallbackEn: string, fallbackRu: string, fallbackUz: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message;
+  }
+  if (lang === 'ru') return fallbackRu;
+  if (lang === 'uz') return fallbackUz;
+  return fallbackEn;
+}
+
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'commitguard' });
 });
 
-// Bootstrap workspace data
+// Read-only AI key presence & accessible models (never exposes secrets)
+app.get('/api/v1/ai/status', (_req, res) => {
+  res.json(getServerAiStatus());
+});
+
+// Full proactive outreach pipeline (SSE streaming: Scout AI -> Writer AI)
+app.post('/api/v1/outreach/run', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    prompt?: string;
+    mode?: AgentMode;
+    scoutModel?: AccessibleModelId;
+    writerModel?: AccessibleModelId;
+    count?: number;
+    lang?: AppLang;
+    includeSignature?: boolean;
+    profile?: Partial<OutreachProfile>;
+    campaignId?: string;
+  };
+
+  const lang = resolveLang(body.lang);
+  const prompt = (body.prompt ?? '').trim();
+  if (!prompt) {
+    return res.status(400).json({
+      error:
+        lang === 'ru'
+          ? 'Опишите, кого вы хотите найти и с какой целью написать.'
+          : lang === 'uz'
+            ? 'Kimni topishni va nima maqsadda xat yozishni tasvirlab bering.'
+            : 'Describe who you want to reach out to and what you want to ask.',
+    });
+  }
+
+  const mode: AgentMode = body.mode === 'single' ? 'single' : 'dual';
+  const scoutModel = normalizeModel(body.scoutModel, 'gemini-helium');
+  const writerModel = mode === 'single' ? scoutModel : normalizeModel(body.writerModel, 'gemini-4-hydrogen');
+  const count = Math.max(1, Math.min(8, Number(body.count) || 4));
+  const includeSignature = body.includeSignature !== false;
+  const campaignId = (body.campaignId || `CAMP-${Date.now().toString(36).toUpperCase()}`).slice(0, 64);
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let closed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      closed = true;
+    }
+  });
+
+  function sendSse(event: string, data: unknown) {
+    if (closed || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    (res as unknown as { flush?: () => void }).flush?.();
+  }
+
+  try {
+    sendSse('stage', {
+      phase: 'scouting',
+      mode,
+      scoutModel,
+      writerModel,
+      message:
+        lang === 'ru'
+          ? mode === 'dual'
+            ? 'Scout AI ищет реальные контакты и публичные адреса...'
+            : 'AI ищет реальные контакты и публичные адреса...'
+          : lang === 'uz'
+            ? mode === 'dual'
+              ? 'Scout AI haqiqiy kontaktlar va ochiq emaillarni qidirmoqda...'
+              : 'AI haqiqiy kontaktlar va ochiq emaillarni qidirmoqda...'
+            : mode === 'dual'
+              ? 'Scout AI is searching the live web for real contacts and public emails...'
+              : 'AI is searching the live web for real contacts and public emails...',
+    });
+
+    const scoutResult = await runScoutSearch({
+      prompt,
+      profile: body.profile,
+      model: scoutModel,
+      count,
+      lang,
+      campaignId,
+    });
+
+    sendSse('scout_results', {
+      campaignId,
+      leads: scoutResult.leads,
+      citations: scoutResult.citations,
+      modelUsed: scoutResult.modelUsed,
+      keySource: scoutResult.keySource,
+      summary: scoutResult.summary,
+    });
+
+    if (scoutResult.leads.length === 0) {
+      sendSse('done', {
+        campaignId,
+        leads: [],
+        citations: scoutResult.citations,
+        summary: scoutResult.summary,
+        scoutModelUsed: scoutResult.modelUsed,
+        writerModelUsed: writerModel,
+      });
+      return;
+    }
+
+    sendSse('stage', {
+      phase: 'writing',
+      mode,
+      total: scoutResult.leads.length,
+      scoutModel: scoutResult.modelUsed,
+      writerModel,
+      message:
+        lang === 'ru'
+          ? mode === 'dual'
+            ? `Writer AI пишет ${scoutResult.leads.length} персонализированных писем...`
+            : `AI пишет ${scoutResult.leads.length} персонализированных писем...`
+          : lang === 'uz'
+            ? mode === 'dual'
+              ? `Writer AI ${scoutResult.leads.length} ta shaxsiylashtirilgan xat yozmoqda...`
+              : `AI ${scoutResult.leads.length} ta shaxsiylashtirilgan xat yozmoqda...`
+            : mode === 'dual'
+              ? `Writer AI is crafting ${scoutResult.leads.length} personalized cold emails from your profile...`
+              : `AI is crafting ${scoutResult.leads.length} personalized cold emails from your profile...`,
+    });
+
+    const draftedLeads: OutreachLead[] = [];
+    let actualWriterModel = writerModel;
+
+    for (let i = 0; i < scoutResult.leads.length; i += 1) {
+      if (closed) break;
+      const lead = scoutResult.leads[i];
+      try {
+        const draft = await runWriterDraft({
+          lead,
+          campaignGoal: prompt,
+          profile: body.profile,
+          model: writerModel,
+          includeSignature,
+          lang,
+        });
+        actualWriterModel = draft.modelUsed;
+        const updatedLead: OutreachLead = {
+          ...lead,
+          draftSubject: draft.subject,
+          draftBody: draft.body,
+          status: 'draft_ready',
+          slopPassed: draft.slopPassed,
+          slopHits: draft.slopHits,
+          wordCount: draft.wordCount,
+          updatedAt: new Date().toISOString(),
+        };
+        draftedLeads.push(updatedLead);
+        sendSse('lead_drafted', {
+          index: i,
+          total: scoutResult.leads.length,
+          lead: updatedLead,
+          modelUsed: draft.modelUsed,
+        });
+      } catch (draftErr) {
+        draftedLeads.push(lead);
+        sendSse('lead_error', {
+          index: i,
+          leadId: lead.leadId,
+          error: localizedError(
+            draftErr,
+            lang,
+            'Could not draft email for this contact.',
+            'Не удалось написать письмо для этого контакта.',
+            'Bu kontakt uchun xat yozib bo‘lmadi.'
+          ),
+        });
+      }
+    }
+
+    sendSse('done', {
+      campaignId,
+      leads: draftedLeads,
+      citations: scoutResult.citations,
+      summary: scoutResult.summary,
+      scoutModelUsed: scoutResult.modelUsed,
+      writerModelUsed: actualWriterModel,
+    });
+  } catch (err) {
+    console.error('[CommitGuard /api/v1/outreach/run]', err);
+    sendSse('error', {
+      error: localizedError(
+        err,
+        lang,
+        'Outreach run failed. Please try again.',
+        'Не удалось выполнить поиск и генерацию писем.',
+        'Qidiruv va xat yozish jarayoni amalga oshmadi.'
+      ),
+    });
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+// Scout-only search endpoint
+app.post('/api/v1/outreach/scout', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    prompt?: string;
+    model?: AccessibleModelId;
+    count?: number;
+    lang?: AppLang;
+    profile?: Partial<OutreachProfile>;
+    campaignId?: string;
+  };
+  const lang = resolveLang(body.lang);
+  const prompt = (body.prompt ?? '').trim();
+  if (!prompt) {
+    return res.status(400).json({
+      error:
+        lang === 'ru'
+          ? 'Введите описание поиска.'
+          : lang === 'uz'
+            ? 'Qidiruv tavsifini kiriting.'
+            : 'Enter a search prompt.',
+    });
+  }
+
+  try {
+    const result = await runScoutSearch({
+      prompt,
+      profile: body.profile,
+      model: normalizeModel(body.model, 'gemini-helium'),
+      count: Math.max(1, Math.min(8, Number(body.count) || 4)),
+      lang,
+      campaignId: body.campaignId,
+    });
+    return res.json(result);
+  } catch (err) {
+    console.error('[CommitGuard /api/v1/outreach/scout]', err);
+    return res.status(500).json({
+      error: localizedError(
+        err,
+        lang,
+        'Scout search failed.',
+        'Ошибка поиска Scout AI.',
+        'Scout AI qidiruvida xatolik yuz berdi.'
+      ),
+    });
+  }
+});
+
+// Writer single draft / regenerate endpoint
+app.post('/api/v1/outreach/write', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    lead?: Partial<OutreachLead>;
+    campaignGoal?: string;
+    profile?: Partial<OutreachProfile>;
+    model?: AccessibleModelId;
+    customInstruction?: string;
+    includeSignature?: boolean;
+    lang?: AppLang;
+  };
+  const lang = resolveLang(body.lang);
+
+  if (!body.lead?.name?.trim()) {
+    return res.status(400).json({
+      error:
+        lang === 'ru'
+          ? 'Укажите имя получателя.'
+          : lang === 'uz'
+            ? 'Qabul qiluvchi ismini kiriting.'
+            : 'Recipient name is required.',
+    });
+  }
+
+  try {
+    const draft = await runWriterDraft({
+      lead: {
+        name: body.lead.name.trim(),
+        role: body.lead.role?.trim() || '',
+        organization: body.lead.organization?.trim() || '',
+        email: body.lead.email?.trim() || '',
+        focusArea: body.lead.focusArea?.trim() || '',
+        matchReason: body.lead.matchReason?.trim() || '',
+        sourceUrl: body.lead.sourceUrl?.trim() || '',
+      },
+      campaignGoal:
+        body.campaignGoal?.trim() ||
+        'Introduce myself based on my profile and explore a meaningful collaboration or opportunity.',
+      profile: body.profile,
+      model: normalizeModel(body.model, 'gemini-4-hydrogen'),
+      customInstruction: body.customInstruction,
+      includeSignature: body.includeSignature !== false,
+      lang,
+    });
+    return res.json(draft);
+  } catch (err) {
+    console.error('[CommitGuard /api/v1/outreach/write]', err);
+    return res.status(500).json({
+      error: localizedError(
+        err,
+        lang,
+        'Could not generate outreach draft.',
+        'Не удалось создать черновик письма.',
+        'Xat qoralamasini yaratib bo‘lmadi.'
+      ),
+    });
+  }
+});
+
+// Chat-to-Profile endpoint (returns structured diff proposal)
+app.post('/api/v1/profile/chat', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    message?: string;
+    currentProfile?: Partial<OutreachProfile>;
+    model?: AccessibleModelId;
+    lang?: AppLang;
+  };
+  const lang = resolveLang(body.lang);
+  const message = (body.message ?? '').trim();
+
+  if (!message) {
+    return res.status(400).json({
+      error:
+        lang === 'ru'
+          ? 'Напишите, что нужно добавить или обновить в профиле.'
+          : lang === 'uz'
+            ? 'Profilga nima qo‘shish yoki yangilash kerakligini yozing.'
+            : 'Write what you want to add or update on your profile.',
+    });
+  }
+
+  try {
+    const proposal = await runProfileChatUpdate({
+      message,
+      currentProfile: body.currentProfile ?? {},
+      model: normalizeModel(body.model, 'gemini-helium'),
+      lang,
+    });
+    return res.json(proposal);
+  } catch (err) {
+    console.error('[CommitGuard /api/v1/profile/chat]', err);
+    return res.status(500).json({
+      error: localizedError(
+        err,
+        lang,
+        'Could not prepare profile update.',
+        'Не удалось подготовить обновление профиля.',
+        'Profil yangilanishini tayyorlab bo‘lmadi.'
+      ),
+    });
+  }
+});
+
+// Deterministic Slop Gate Preview
+app.post('/api/v1/slop-check', (req, res) => {
+  const { text } = req.body as { text?: string };
+  if (typeof text !== 'string') {
+    return res.status(400).json({ error: 'text string is required.' });
+  }
+  const result = runDeterministicSlopGate(text);
+  return res.json(result);
+});
+
+// Legacy routes kept for compatibility
 app.get('/api/bootstrap', (req, res) => {
   const lang = resolveLang(req.query.lang);
   res.json({
@@ -68,33 +451,12 @@ function parseDraftBody(reqBody: unknown) {
     tasks?: PmTask[];
     products?: ProductItem[];
   };
-
   const lang = resolveLang(body.lang);
-  const isRu = lang === 'ru';
-  const isUz = lang === 'uz';
   const threadContext = (body.threadContext ?? '').trim();
   const rawIntent = (body.userIntent ?? '').trim();
-
   if (!rawIntent && !threadContext) {
-    return {
-      ok: false as const,
-      lang,
-      error: isRu
-        ? 'Вставьте вопрос клиента или напишите, что нужно ответить.'
-        : isUz
-          ? 'Mijoz savolini joylashtiring yoki nima javob berish kerakligini yozing.'
-          : 'Paste a customer question or describe what you want to reply.',
-    };
+    return { ok: false as const, lang, error: 'Prompt or context is required.' };
   }
-
-  const userIntent =
-    rawIntent ||
-    (isRu
-      ? 'Ответь клиенту как бизнес-ассистент, используя профиль бизнеса, наш каталог продуктов, точные цены, наличие, описание и правила.'
-      : isUz
-        ? 'Mijozga biznes profili, mahsulotlar katalogi, aniq narxlar, mavjudlik, tavsif va qoidalar asosida foydali biznes yordamchisi sifatida to‘g‘ridan-to‘g‘ri javob bering.'
-        : 'Answer the customer directly as a helpful business assistant using our business profile, product catalog, exact prices, availability, specs, and saved rules.');
-
   return {
     ok: true as const,
     lang,
@@ -105,7 +467,7 @@ function parseDraftBody(reqBody: unknown) {
       lang,
       batch: Boolean(body.batch),
       threadContext,
-      userIntent,
+      userIntent: rawIntent || 'Answer directly using workspace context.',
       userId: body.userId,
       businessProfile: body.businessProfile,
       policies: Array.isArray(body.policies) ? body.policies : undefined,
@@ -115,62 +477,33 @@ function parseDraftBody(reqBody: unknown) {
   };
 }
 
-// Stage 1-4 Guardrail Draft Endpoint (Standard JSON)
 app.post('/api/v1/draft', async (req, res) => {
   const parsed = parseDraftBody(req.body);
-  if (!parsed.ok) {
-    return res.status(400).json({ error: parsed.error });
-  }
-
-  const isRu = parsed.lang === 'ru';
-  const isUz = parsed.lang === 'uz';
-
+  if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   try {
-    const payload = await runCommitGuardPipeline(parsed.params);
-    return res.json(payload);
+    return res.json(await runCommitGuardPipeline(parsed.params));
   } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : isRu
-          ? 'Не удалось составить безопасный ответ.'
-          : isUz
-            ? 'Xavfsiz javob tayyorlab bo‘lmadi.'
-            : 'Failed to draft a safe reply.';
-    console.error('[CommitGuard /api/v1/draft]', err);
-    return res.status(500).json({ error: message });
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed.' });
   }
 });
 
-// Stage 1-4 Guardrail Draft Endpoint (Live SSE Streaming)
 app.post('/api/v1/draft/stream', async (req, res) => {
   const parsed = parseDraftBody(req.body);
-  if (!parsed.ok) {
-    return res.status(400).json({ error: parsed.error });
-  }
-
+  if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
-
   let closed = false;
   res.on('close', () => {
-    if (!res.writableEnded) {
-      closed = true;
-    }
+    if (!res.writableEnded) closed = true;
   });
-
-  function sendSse(event: string, data: unknown) {
+  const sendSse = (event: string, data: unknown) => {
     if (closed || res.writableEnded) return;
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     (res as unknown as { flush?: () => void }).flush?.();
-  }
-
-  const isRu = parsed.lang === 'ru';
-  const isUz = parsed.lang === 'uz';
-
+  };
   try {
     const payload = await runCommitGuardPipelineStream(parsed.params, {
       onStage: (stageEvent) => sendSse('stage', stageEvent),
@@ -178,94 +511,43 @@ app.post('/api/v1/draft/stream', async (req, res) => {
     });
     sendSse('done', payload);
   } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : isRu
-          ? 'Не удалось составить безопасный ответ.'
-          : isUz
-            ? 'Xavfsiz javob tayyorlab bo‘lmadi.'
-            : 'Failed to draft a safe reply.';
-    console.error('[CommitGuard /api/v1/draft/stream]', err);
-    sendSse('error', { error: message });
+    sendSse('error', { error: err instanceof Error ? err.message : 'Failed.' });
   } finally {
-    if (!res.writableEnded) {
-      res.end();
-    }
+    if (!res.writableEnded) res.end();
   }
 });
 
-// Deterministic Slop Gate Preview
-app.post('/api/v1/slop-check', (req, res) => {
-  const { text } = req.body as { text?: string };
-  if (typeof text !== 'string') {
-    return res.status(400).json({ error: 'text string is required.' });
-  }
-  const result = runDeterministicSlopGate(text);
-  return res.json(result);
-});
-
-// Human / Manager Sign-Off Endpoint
 app.post('/api/v1/approve', (req, res) => {
-  const {
-    draft_id,
-    approved_by,
-    manager_signer,
-    edited_reply,
-    override_contradiction,
-  } = req.body as {
+  const { draft_id, approved_by, manager_signer, edited_reply, override_contradiction } = req.body as {
     draft_id?: string;
     approved_by?: string;
     manager_signer?: string;
     edited_reply?: string;
     override_contradiction?: boolean;
   };
-
-  if (!draft_id) {
-    return res.status(400).json({ error: 'draft_id is required.' });
-  }
-
+  if (!draft_id) return res.status(400).json({ error: 'draft_id is required.' });
   const entry = auditLedgerStore.find((item) => item.draft_id === draft_id);
-  if (!entry) {
-    return res.status(404).json({ error: 'Draft not found.' });
-  }
-
+  if (!entry) return res.status(404).json({ error: 'Draft not found.' });
   if (entry.judge_verdict === 'CONTRADICTION' && !override_contradiction) {
-    return res.status(409).json({
-      error: 'Resolve policy conflict before approving reply.',
-    });
+    return res.status(409).json({ error: 'Resolve policy conflict before approving reply.' });
   }
-
   const pending = pendingDraftStore.get(draft_id);
-  const needsManager = Boolean(pending?.requires_manager_signoff);
-  if (needsManager && (!manager_signer || !manager_signer.trim())) {
-    return res.status(409).json({
-      error: 'Approver name is required for this commitment.',
-    });
+  if (pending?.requires_manager_signoff && !manager_signer?.trim()) {
+    return res.status(409).json({ error: 'Approver name is required for this commitment.' });
   }
-
   if (typeof edited_reply === 'string' && edited_reply.trim()) {
     const recheck = runDeterministicSlopGate(edited_reply);
     entry.final_reply = recheck.cleanedText;
     entry.word_count = recheck.metrics.wordCount;
   }
-
   entry.approval_status = manager_signer?.trim() ? 'MANAGER_SIGNED' : 'APPROVED';
   entry.approved_by = approved_by?.trim() || 'operator@studio.internal';
   entry.manager_signer = manager_signer?.trim() || null;
   entry.approved_at = new Date().toISOString();
-
-  if (pending) {
-    pending.assembled_reply = entry.final_reply;
-  }
-
-  return res.json({
-    ok: true,
-    auditEntry: entry,
-  });
+  if (pending) pending.assembled_reply = entry.final_reply;
+  return res.json({ ok: true, auditEntry: entry });
 });
 
-// Rules CRUD
 app.post('/api/v1/policies', (req, res) => {
   const body = req.body as Partial<PolicyDocument>;
   if (!body.policy_id || !body.title || !body.content) {
@@ -277,60 +559,36 @@ app.post('/api/v1/policies', (req, res) => {
     title: body.title.trim(),
     section_title: body.section_title?.trim() || 'Policy Terms',
     version: body.version?.trim() || 'v1',
-    owner: body.owner?.trim() || 'Elena Volkova',
+    owner: body.owner?.trim() || 'Owner',
     effective_date: body.effective_date || new Date().toISOString().slice(0, 10),
     category: body.category ?? 'scope',
     content: body.content.trim(),
   };
-
-  if (existingIdx >= 0) {
-    policiesStore[existingIdx] = nextDoc;
-  } else {
-    policiesStore.unshift(nextDoc);
-  }
+  if (existingIdx >= 0) policiesStore[existingIdx] = nextDoc;
+  else policiesStore.unshift(nextDoc);
   return res.json({ policy: nextDoc, policies: policiesStore });
 });
 
 app.delete('/api/v1/policies/:id', (req, res) => {
   const id = req.params.id.trim().toUpperCase();
   const idx = policiesStore.findIndex((p) => p.policy_id === id);
-  if (idx >= 0) {
-    policiesStore.splice(idx, 1);
-  }
+  if (idx >= 0) policiesStore.splice(idx, 1);
   return res.json({ policies: policiesStore });
 });
 
-// Project due date update
 app.post('/api/v1/webhooks/pm', (req, res) => {
   const { task_id, approved_due_date, status } = req.body as {
     task_id?: string;
     approved_due_date?: string;
     status?: ProjectStatus | 'In Progress' | 'Scheduled' | 'Blocked' | 'Review';
   };
-
   const task = pmTasksStore.find((t) => t.task_id === task_id);
-  if (!task) {
-    return res.status(404).json({ error: 'Project task not found.' });
-  }
-
-  if (approved_due_date) {
-    task.approved_due_date = approved_due_date;
-  }
+  if (!task) return res.status(404).json({ error: 'Project task not found.' });
+  if (approved_due_date) task.approved_due_date = approved_due_date;
   if (status) {
-    if (status === 'Pending' || status === 'Working' || status === 'Done') {
-      task.status = status;
-    } else if (status === 'Scheduled') {
-      task.status = 'Pending';
-    } else {
-      task.status = 'Working';
-    }
+    task.status = status === 'Pending' || status === 'Working' || status === 'Done' ? status : status === 'Scheduled' ? 'Pending' : 'Working';
   }
   task.last_synced_at = new Date().toISOString();
   task.stale = false;
-
-  return res.json({
-    ok: true,
-    task,
-    tasks: pmTasksStore,
-  });
+  return res.json({ ok: true, task, tasks: pmTasksStore });
 });

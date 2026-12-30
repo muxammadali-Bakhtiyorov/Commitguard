@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -14,38 +15,66 @@ import {
   type Timestamp,
 } from 'firebase/firestore';
 import type {
+  AccessibleModelId,
+  AgentConfig,
+  AgentMode,
   AppLang,
-  BusinessProfile,
-  ChannelId,
-  PmTask,
-  PolicyDocument,
-  ProductAvailability,
-  ProductItem,
-  ProjectStatus,
+  LeadStatus,
+  OutreachCampaign,
+  OutreachLead,
+  OutreachLogEntry,
+  OutreachProfile,
+  SourceCitation,
 } from '../shared/types.ts';
-import { getCanaSeedData, isCanaDemoEmail } from './canaDemoData.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
 import { tr } from './i18n.tsx';
+import { safeHttpUrl } from './outreachUtils.ts';
 
-function daysFromNowIso(days: number): string {
-  const d = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-  return d.toISOString().slice(0, 10);
-}
+const VALID_MODELS = new Set<AccessibleModelId>([
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+]);
 
-export function emptyBusinessProfile(): BusinessProfile {
+const VALID_STATUSES = new Set<LeadStatus>([
+  'discovered',
+  'draft_ready',
+  'gmail_draft',
+  'sent',
+  'replied',
+  'skipped',
+]);
+
+export function emptyOutreachProfile(displayName = ''): OutreachProfile {
   return {
-    companyName: '',
-    tagline: '',
-    aboutText: '',
-    servicesOverview: '',
-    workingHours: '',
-    contactInfo: '',
-    toneNotes: '',
+    fullName: clampString(displayName, 120, ''),
+    headline: '',
+    bio: '',
+    education: '',
+    skills: '',
+    achievements: '',
+    goals: '',
+    links: '',
+    tonePreference: '',
+    signature: '',
     updatedAt: '',
   };
 }
 
-export function sanitizeDocId(raw: string, fallbackPrefix = 'RULE'): string {
+export function defaultAgentConfig(): AgentConfig {
+  return {
+    mode: 'dual',
+    primaryModel: 'gemini-helium',
+    scoutModel: 'gemini-helium',
+    writerModel: 'gemini-4-hydrogen',
+    defaultLeadCount: 4,
+    dailySendLimit: 20,
+    autoIncludeSignature: true,
+    updatedAt: '',
+  };
+}
+
+export function sanitizeDocId(raw: string, fallbackPrefix = 'DOC'): string {
   const cleaned = raw
     .trim()
     .toUpperCase()
@@ -62,69 +91,49 @@ function clampString(value: string, maxLength: number, fallback = ''): string {
   return trimmed.slice(0, maxLength);
 }
 
-function normalizeCategory(value?: string): 'rate_card' | 'refund' | 'sla' | 'scope' {
-  if (value === 'rate_card' || value === 'refund' || value === 'sla' || value === 'scope') {
-    return value;
+function normalizeModel(raw: unknown, fallback: AccessibleModelId): AccessibleModelId {
+  if (typeof raw === 'string' && VALID_MODELS.has(raw as AccessibleModelId)) {
+    return raw as AccessibleModelId;
   }
-  return 'scope';
+  return fallback;
 }
 
-export function normalizeProjectStatus(value?: string): ProjectStatus {
-  if (value === 'Pending' || value === 'Working' || value === 'Done') {
-    return value;
-  }
-  if (value === 'Scheduled') return 'Pending';
-  if (value === 'In Progress' || value === 'Blocked' || value === 'Review') return 'Working';
-  return 'Pending';
+function normalizeMode(raw: unknown): AgentMode {
+  return raw === 'single' ? 'single' : 'dual';
 }
 
-function normalizeAvailability(value?: string): ProductAvailability {
-  if (
-    value === 'in_stock' ||
-    value === 'pre_order' ||
-    value === 'custom_quote' ||
-    value === 'unavailable'
-  ) {
-    return value;
+function normalizeLeadStatus(raw: unknown): LeadStatus {
+  if (typeof raw === 'string' && VALID_STATUSES.has(raw as LeadStatus)) {
+    return raw as LeadStatus;
   }
-  return 'in_stock';
+  return 'discovered';
 }
 
-function toIsoDateOrFallback(dateStr: string): string {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
-  return daysFromNowIso(7);
+function sanitizeSources(raw: unknown): SourceCitation[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SourceCitation[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const url = safeHttpUrl((item as { url?: string }).url);
+    if (!url) continue;
+    const title = clampString(String((item as { title?: string }).title || url), 200, url);
+    out.push({ title, url: url.slice(0, 500) });
+    if (out.length >= 8) break;
+  }
+  return out;
 }
 
 function formatTimestamp(ts: unknown): string {
   if (ts && typeof ts === 'object' && 'toDate' in ts && typeof (ts as Timestamp).toDate === 'function') {
     return (ts as Timestamp).toDate().toISOString();
   }
+  if (typeof ts === 'string' && ts.trim()) return ts;
   return new Date().toISOString();
 }
 
 function isPermissionDenied(error: unknown): boolean {
   const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
   return msg.includes('permission-denied') || msg.includes('missing or insufficient permissions');
-}
-
-function readLocalJson<T>(key: string, fallback: T): T {
-  if (typeof window === 'undefined') return fallback;
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function writeLocalJson<T>(key: string, value: T): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Ignore storage quota errors
-  }
 }
 
 export function getGmailLinkedPreference(uid: string): boolean {
@@ -150,24 +159,6 @@ export function setGmailLinkedPreference(uid: string, linked: boolean): void {
   }
 }
 
-function hasCanaSeedFlag(uid: string): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.localStorage.getItem(`commitguard_cana_demo_seeded_${uid}`) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function setCanaSeedFlag(uid: string): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(`commitguard_cana_demo_seeded_${uid}`, '1');
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 export async function markUserGmailConnected(uid: string): Promise<void> {
   setGmailLinkedPreference(uid, true);
   try {
@@ -182,14 +173,15 @@ export async function markUserGmailConnected(uid: string): Promise<void> {
   }
 }
 
-export async function ensureUserWorkspace(
+export async function ensureOutreachWorkspace(
   user: User,
   lang: AppLang = 'en'
 ): Promise<{
-  policies: PolicyDocument[];
-  tasks: PmTask[];
-  products: ProductItem[];
-  businessProfile: BusinessProfile;
+  profile: OutreachProfile;
+  agentConfig: AgentConfig;
+  campaigns: OutreachCampaign[];
+  leads: OutreachLead[];
+  logs: OutreachLogEntry[];
   gmailLinked: boolean;
 }> {
   const uid = user.uid;
@@ -238,185 +230,173 @@ export async function ensureUserWorkspace(
     setGmailLinkedPreference(uid, true);
   }
 
-  // Standard clean-slate workspace: NEVER auto-seed dummy rules, products, or projects on login.
-  const [rulesSnap, schedulesSnap] = await Promise.all([
-    (async () => {
-      const rulesPath = `users/${uid}/rules`;
-      try {
-        return await getDocs(
-          query(collection(db, 'users', uid, 'rules'), where('ownerId', '==', uid), limit(50))
-        );
-      } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, rulesPath);
-      }
-    })(),
-    (async () => {
-      const schedulesPath = `users/${uid}/schedules`;
-      try {
-        return await getDocs(
-          query(collection(db, 'users', uid, 'schedules'), where('ownerId', '==', uid), limit(100))
-        );
-      } catch (error) {
-        handleFirestoreError(error, OperationType.LIST, schedulesPath);
-      }
-    })(),
+  const [profileSnap, configSnap, campaignsSnap, leadsSnap, logsSnap] = await Promise.all([
+    getDoc(doc(db, 'users', uid, 'profile', 'main')).catch((err) => {
+      handleFirestoreError(err, OperationType.GET, `users/${uid}/profile/main`);
+    }),
+    getDoc(doc(db, 'users', uid, 'agentConfig', 'main')).catch((err) => {
+      handleFirestoreError(err, OperationType.GET, `users/${uid}/agentConfig/main`);
+    }),
+    getDocs(
+      query(
+        collection(db, 'users', uid, 'campaigns'),
+        where('ownerId', '==', uid),
+        orderBy('updatedAt', 'desc'),
+        limit(30)
+      )
+    ).catch(async () =>
+      getDocs(query(collection(db, 'users', uid, 'campaigns'), where('ownerId', '==', uid), limit(30))).catch((err) => {
+        handleFirestoreError(err, OperationType.LIST, `users/${uid}/campaigns`);
+      })
+    ),
+    getDocs(
+      query(
+        collection(db, 'users', uid, 'leads'),
+        where('ownerId', '==', uid),
+        orderBy('updatedAt', 'desc'),
+        limit(120)
+      )
+    ).catch(async () =>
+      getDocs(query(collection(db, 'users', uid, 'leads'), where('ownerId', '==', uid), limit(120))).catch((err) => {
+        handleFirestoreError(err, OperationType.LIST, `users/${uid}/leads`);
+      })
+    ),
+    getDocs(
+      query(
+        collection(db, 'users', uid, 'outreachLogs'),
+        where('ownerId', '==', uid),
+        orderBy('createdAt', 'desc'),
+        limit(60)
+      )
+    ).catch(async () =>
+      getDocs(query(collection(db, 'users', uid, 'outreachLogs'), where('ownerId', '==', uid), limit(60))).catch((err) => {
+        handleFirestoreError(err, OperationType.LIST, `users/${uid}/outreachLogs`);
+      })
+    ),
   ]);
 
-  let products: ProductItem[] = [];
-  try {
-    const productsSnap = await getDocs(
-      query(collection(db, 'users', uid, 'products'), where('ownerId', '==', uid), limit(100))
-    );
-    products = productsSnap.docs.map((d) => {
-      const data = d.data();
+  let profile = emptyOutreachProfile(displayName);
+  if (profileSnap.exists()) {
+    const d = profileSnap.data();
+    profile = {
+      fullName: String(d.fullName || ''),
+      headline: String(d.headline || ''),
+      bio: String(d.bio || ''),
+      education: String(d.education || ''),
+      skills: String(d.skills || ''),
+      achievements: String(d.achievements || ''),
+      goals: String(d.goals || ''),
+      links: String(d.links || ''),
+      tonePreference: String(d.tonePreference || ''),
+      signature: String(d.signature || ''),
+      updatedAt: formatTimestamp(d.updatedAt),
+    };
+  }
+
+  let agentConfig = defaultAgentConfig();
+  if (configSnap.exists()) {
+    const d = configSnap.data();
+    agentConfig = {
+      mode: normalizeMode(d.mode),
+      primaryModel: normalizeModel(d.primaryModel, 'gemini-helium'),
+      scoutModel: normalizeModel(d.scoutModel, 'gemini-helium'),
+      writerModel: normalizeModel(d.writerModel, 'gemini-4-hydrogen'),
+      defaultLeadCount: Math.max(1, Math.min(10, Number(d.defaultLeadCount) || 4)),
+      dailySendLimit: Math.max(1, Math.min(100, Number(d.dailySendLimit) || 20)),
+      autoIncludeSignature: d.autoIncludeSignature !== false,
+      updatedAt: formatTimestamp(d.updatedAt),
+    };
+  }
+
+  const campaigns: OutreachCampaign[] = campaignsSnap.docs
+    .map((snapDoc) => {
+      const d = snapDoc.data();
       return {
-        product_id: String(data.productId || d.id),
-        name: String(data.name || ''),
-        price: String(data.price || ''),
-        availability: normalizeAvailability(data.availability),
-        category: String(
-          data.category || tr(lang, { en: 'General', ru: 'Общее', uz: 'Umumiy' })
-        ),
-        description: String(data.description || ''),
-        updated_at: formatTimestamp(data.updatedAt),
+        campaignId: String(d.campaignId || snapDoc.id),
+        prompt: String(d.prompt || ''),
+        targetAudience: String(d.targetAudience || ''),
+        mode: normalizeMode(d.mode),
+        scoutModel: normalizeModel(d.scoutModel, 'gemini-helium'),
+        writerModel: normalizeModel(d.writerModel, 'gemini-4-hydrogen'),
+        leadCount: Number(d.leadCount || 0),
+        createdAt: formatTimestamp(d.createdAt),
+        updatedAt: formatTimestamp(d.updatedAt),
       };
-    });
-  } catch (error) {
-    if (isPermissionDenied(error)) {
-      products = readLocalJson<ProductItem[]>(`commitguard_products_${uid}`, []);
-    } else {
-      handleFirestoreError(error, OperationType.LIST, `users/${uid}/products`);
-    }
-  }
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
-  let businessProfile = emptyBusinessProfile();
-  try {
-    const bizSnap = await getDoc(doc(db, 'users', uid, 'business', 'main'));
-    if (bizSnap.exists()) {
-      const data = bizSnap.data();
-      businessProfile = {
-        companyName: String(data.companyName || ''),
-        tagline: String(data.tagline || ''),
-        aboutText: String(data.aboutText || ''),
-        servicesOverview: String(data.servicesOverview || ''),
-        workingHours: String(data.workingHours || ''),
-        contactInfo: String(data.contactInfo || ''),
-        toneNotes: String(data.toneNotes || ''),
-        updatedAt: formatTimestamp(data.updatedAt),
+  const leads: OutreachLead[] = leadsSnap.docs
+    .map((snapDoc) => {
+      const d = snapDoc.data();
+      return {
+        leadId: String(d.leadId || snapDoc.id),
+        campaignId: String(d.campaignId || ''),
+        name: String(d.name || ''),
+        role: String(d.role || ''),
+        organization: String(d.organization || ''),
+        email: String(d.email || ''),
+        emailVerifiedFromSource: Boolean(d.emailVerifiedFromSource),
+        focusArea: String(d.focusArea || ''),
+        matchReason: String(d.matchReason || ''),
+        sourceUrl: safeHttpUrl(String(d.sourceUrl || '')),
+        sourceTitle: String(d.sourceTitle || ''),
+        sources: sanitizeSources(d.sources),
+        draftSubject: String(d.draftSubject || ''),
+        draftBody: String(d.draftBody || ''),
+        status: normalizeLeadStatus(d.status),
+        slopPassed: d.slopPassed !== false,
+        slopHits: Math.max(0, Math.min(200, Number(d.slopHits || 0))),
+        wordCount: Math.max(0, Math.min(5000, Number(d.wordCount || 0))),
+        notes: String(d.notes || ''),
+        sentAt: String(d.sentAt || ''),
+        gmailMessageId: String(d.gmailMessageId || ''),
+        gmailDraftId: String(d.gmailDraftId || ''),
+        createdAt: formatTimestamp(d.createdAt),
+        updatedAt: formatTimestamp(d.updatedAt),
       };
-    } else {
-      businessProfile = readLocalJson<BusinessProfile>(
-        `commitguard_business_${uid}`,
-        emptyBusinessProfile()
-      );
-    }
-  } catch (error) {
-    if (isPermissionDenied(error)) {
-      businessProfile = readLocalJson<BusinessProfile>(
-        `commitguard_business_${uid}`,
-        emptyBusinessProfile()
-      );
-    } else {
-      handleFirestoreError(error, OperationType.GET, `users/${uid}/business/main`);
-    }
-  }
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
-  const policies: PolicyDocument[] = rulesSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      policy_id: String(data.ruleId || d.id),
-      title: String(data.title || ''),
-      section_title: tr(lang, {
-        en: 'Policy Terms',
-        ru: 'Условия правила',
-        uz: 'Qoida shartlari',
-      }),
-      version: 'v1',
-      owner: String(data.ownerName || displayName),
-      effective_date: formatTimestamp(data.updatedAt).slice(0, 10),
-      category: normalizeCategory(data.category),
-      content: String(data.content || ''),
-    };
-  });
+  const logs: OutreachLogEntry[] = logsSnap.docs
+    .map((snapDoc) => {
+      const d = snapDoc.data();
+      const action =
+        d.action === 'gmail_draft' || d.action === 'copied' ? d.action : 'sent';
+      return {
+        logId: String(d.logId || snapDoc.id),
+        leadId: String(d.leadId || ''),
+        recipientEmail: String(d.recipientEmail || ''),
+        recipientName: String(d.recipientName || ''),
+        subject: String(d.subject || ''),
+        action,
+        modelUsed: String(d.modelUsed || ''),
+        createdAt: formatTimestamp(d.createdAt),
+      };
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-  const dbTasks: PmTask[] = schedulesSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      task_id: String(data.scheduleId || d.id),
-      provider: 'Workspace',
-      title: String(data.title || ''),
-      clientName: data.clientName ? String(data.clientName) : '',
-      notes: data.notes ? String(data.notes) : '',
-      assignee: displayName,
-      status: normalizeProjectStatus(data.status),
-      approved_due_date: String(data.approvedDueDate || daysFromNowIso(7)),
-      last_synced_at: formatTimestamp(data.updatedAt),
-      stale: false,
-    };
-  });
-
-  // Merge any locally stored projects if live Firestore rules blocked newer fields/statuses
-  const localTasks = readLocalJson<PmTask[]>(`commitguard_projects_${uid}`, []);
-  const taskMap = new Map<string, PmTask>();
-  for (const t of dbTasks) taskMap.set(t.task_id, t);
-  for (const lt of localTasks) taskMap.set(lt.task_id, lt);
-  let tasks = Array.from(taskMap.values());
-
-  // Hydrate real CANA School demo data strictly for the designated demo account once.
-  // All other Google accounts always start with a clean empty workspace.
-  const needsCanaDemoSeed =
-    isCanaDemoEmail(user.email) &&
-    !hasCanaSeedFlag(uid) &&
-    (!businessProfile.companyName.toLowerCase().includes('cana') ||
-      (products.length === 0 && policies.length === 0));
-
-  if (needsCanaDemoSeed) {
-    const canaSeed = getCanaSeedData(lang);
-    const [savedBiz, seededProducts, seededRules, seededProjects] = await Promise.all([
-      saveBusinessProfile(uid, canaSeed.businessProfile),
-      Promise.all(
-        canaSeed.products
-          .filter((item) => !products.some((existing) => existing.product_id === item.product_id))
-          .map((item) => saveUserProduct(uid, item, lang))
-      ),
-      Promise.all(
-        canaSeed.rules
-          .filter((rule) => !policies.some((existing) => existing.policy_id === rule.policy_id))
-          .map((rule) => saveUserRule(uid, displayName, rule, lang))
-      ),
-      Promise.all(
-        canaSeed.projects
-          .filter((proj) => !tasks.some((existing) => existing.task_id === proj.task_id))
-          .map((proj) => saveUserProject(uid, displayName, proj, lang))
-      ),
-    ]);
-
-    businessProfile = savedBiz;
-    products = [...products, ...seededProducts];
-    policies.push(...seededRules);
-    tasks = [...tasks, ...seededProjects];
-    setCanaSeedFlag(uid);
-  }
-
-  return { policies, tasks, products, businessProfile, gmailLinked };
+  return { profile, agentConfig, campaigns, leads, logs, gmailLinked };
 }
 
-export async function saveBusinessProfile(
+export async function saveOutreachProfile(
   uid: string,
-  input: Partial<BusinessProfile>
-): Promise<BusinessProfile> {
+  input: Partial<OutreachProfile>
+): Promise<OutreachProfile> {
   const profileId = 'main';
-  const ref = doc(db, 'users', uid, 'business', profileId);
-  const path = `users/${uid}/business/${profileId}`;
+  const ref = doc(db, 'users', uid, 'profile', profileId);
+  const path = `users/${uid}/profile/${profileId}`;
 
-  const cleanProfile: BusinessProfile = {
-    companyName: clampString(input.companyName || '', 140, ''),
-    tagline: clampString(input.tagline || '', 240, ''),
-    aboutText: clampString(input.aboutText || '', 4000, ''),
-    servicesOverview: clampString(input.servicesOverview || '', 2000, ''),
-    workingHours: clampString(input.workingHours || '', 240, ''),
-    contactInfo: clampString(input.contactInfo || '', 400, ''),
-    toneNotes: clampString(input.toneNotes || '', 1000, ''),
+  const clean: OutreachProfile = {
+    fullName: clampString(input.fullName || '', 120, ''),
+    headline: clampString(input.headline || '', 200, ''),
+    bio: clampString(input.bio || '', 4000, ''),
+    education: clampString(input.education || '', 500, ''),
+    skills: clampString(input.skills || '', 1000, ''),
+    achievements: clampString(input.achievements || '', 2000, ''),
+    goals: clampString(input.goals || '', 1000, ''),
+    links: clampString(input.links || '', 600, ''),
+    tonePreference: clampString(input.tonePreference || '', 600, ''),
+    signature: clampString(input.signature || '', 400, ''),
     updatedAt: new Date().toISOString(),
   };
 
@@ -424,84 +404,32 @@ export async function saveBusinessProfile(
     const existing = await getDoc(ref);
     if (existing.exists()) {
       await updateDoc(ref, {
-        companyName: cleanProfile.companyName,
-        tagline: cleanProfile.tagline,
-        aboutText: cleanProfile.aboutText,
-        servicesOverview: cleanProfile.servicesOverview,
-        workingHours: cleanProfile.workingHours,
-        contactInfo: cleanProfile.contactInfo,
-        toneNotes: cleanProfile.toneNotes,
+        fullName: clean.fullName,
+        headline: clean.headline,
+        bio: clean.bio,
+        education: clean.education,
+        skills: clean.skills,
+        achievements: clean.achievements,
+        goals: clean.goals,
+        links: clean.links,
+        tonePreference: clean.tonePreference,
+        signature: clean.signature,
         updatedAt: serverTimestamp(),
       });
     } else {
       await setDoc(ref, {
         profileId,
         ownerId: uid,
-        companyName: cleanProfile.companyName,
-        tagline: cleanProfile.tagline,
-        aboutText: cleanProfile.aboutText,
-        servicesOverview: cleanProfile.servicesOverview,
-        workingHours: cleanProfile.workingHours,
-        contactInfo: cleanProfile.contactInfo,
-        toneNotes: cleanProfile.toneNotes,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    writeLocalJson(`commitguard_business_${uid}`, cleanProfile);
-  } catch (error) {
-    if (isPermissionDenied(error)) {
-      writeLocalJson(`commitguard_business_${uid}`, cleanProfile);
-      return cleanProfile;
-    }
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-
-  return cleanProfile;
-}
-
-export async function saveUserRule(
-  uid: string,
-  ownerName: string,
-  input: Partial<PolicyDocument>,
-  lang: AppLang = 'en'
-): Promise<PolicyDocument> {
-  const ruleId = sanitizeDocId(input.policy_id || `RULE-${Date.now()}`, 'RULE');
-  const ruleRef = doc(db, 'users', uid, 'rules', ruleId);
-  const path = `users/${uid}/rules/${ruleId}`;
-
-  const title = clampString(
-    input.title || '',
-    140,
-    tr(lang, { en: 'Untitled Rule', ru: 'Правило без названия', uz: 'Nomsiz qoida' })
-  );
-  const content = clampString(
-    input.content || '',
-    2000,
-    tr(lang, { en: 'Rule terms', ru: 'Условия правила', uz: 'Qoida shartlari' })
-  );
-  const category = normalizeCategory(input.category);
-  const fallbackOwner = tr(lang, { en: 'Owner', ru: 'Владелец', uz: 'Egasi' });
-  const cleanOwner = clampString(input.owner || ownerName || fallbackOwner, 120, fallbackOwner);
-
-  try {
-    const existing = await getDoc(ruleRef);
-    if (existing.exists()) {
-      await updateDoc(ruleRef, {
-        title,
-        content,
-        category,
-        ownerName: cleanOwner,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ruleRef, {
-        ruleId,
-        ownerId: uid,
-        title,
-        content,
-        category,
-        ownerName: cleanOwner,
+        fullName: clean.fullName,
+        headline: clean.headline,
+        bio: clean.bio,
+        education: clean.education,
+        skills: clean.skills,
+        achievements: clean.achievements,
+        goals: clean.goals,
+        links: clean.links,
+        tonePreference: clean.tonePreference,
+        signature: clean.signature,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -510,276 +438,277 @@ export async function saveUserRule(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 
-  return {
-    policy_id: ruleId,
-    title,
-    section_title: tr(lang, {
-      en: 'Policy Terms',
-      ru: 'Условия правила',
-      uz: 'Qoida shartlari',
-    }),
-    version: 'v1',
-    owner: cleanOwner,
-    effective_date: new Date().toISOString().slice(0, 10),
-    category,
-    content,
-  };
+  return clean;
 }
 
-export async function deleteUserRule(uid: string, ruleId: string): Promise<void> {
-  const cleanId = sanitizeDocId(ruleId, 'RULE');
-  const path = `users/${uid}/rules/${cleanId}`;
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'rules', cleanId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
-export async function saveUserProduct(
+export async function saveAgentConfig(
   uid: string,
-  input: Partial<ProductItem>,
-  lang: AppLang = 'en'
-): Promise<ProductItem> {
-  const productId = sanitizeDocId(input.product_id || `PROD-${Date.now()}`, 'PROD');
-  const productRef = doc(db, 'users', uid, 'products', productId);
-  const path = `users/${uid}/products/${productId}`;
+  input: Partial<AgentConfig>
+): Promise<AgentConfig> {
+  const configId = 'main';
+  const ref = doc(db, 'users', uid, 'agentConfig', configId);
+  const path = `users/${uid}/agentConfig/${configId}`;
 
-  const name = clampString(
-    input.name || '',
-    140,
-    tr(lang, { en: 'Untitled Product', ru: 'Товар без названия', uz: 'Nomsiz mahsulot' })
-  );
-  const price = clampString(
-    input.price || '',
-    80,
-    tr(lang, { en: 'Custom quote', ru: 'По запросу', uz: 'Kelishilgan narxda' })
-  );
-  const availability = normalizeAvailability(input.availability);
-  const category = clampString(
-    input.category || '',
-    80,
-    tr(lang, { en: 'Services', ru: 'Услуги', uz: 'Xizmatlar' })
-  );
-  const description = clampString(
-    input.description || '',
-    2000,
-    tr(lang, {
-      en: 'Product or service details',
-      ru: 'Описание товара или услуги',
-      uz: 'Mahsulot yoki xizmat tafsilotlari',
-    })
-  );
-
-  const savedItem: ProductItem = {
-    product_id: productId,
-    name,
-    price,
-    availability,
-    category,
-    description,
-    updated_at: new Date().toISOString(),
-  };
-
-  try {
-    const existing = await getDoc(productRef);
-    if (existing.exists()) {
-      await updateDoc(productRef, {
-        name,
-        price,
-        availability,
-        category,
-        description,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(productRef, {
-        productId,
-        ownerId: uid,
-        name,
-        price,
-        availability,
-        category,
-        description,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    if (isPermissionDenied(error)) {
-      const current = readLocalJson<ProductItem[]>(`commitguard_products_${uid}`, []);
-      const exists = current.some((p) => p.product_id === productId);
-      const next = exists
-        ? current.map((p) => (p.product_id === productId ? savedItem : p))
-        : [savedItem, ...current];
-      writeLocalJson(`commitguard_products_${uid}`, next);
-      return savedItem;
-    }
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-
-  return savedItem;
-}
-
-export async function deleteUserProduct(uid: string, productId: string): Promise<void> {
-  const cleanId = sanitizeDocId(productId, 'PROD');
-  const path = `users/${uid}/products/${cleanId}`;
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'products', cleanId));
-  } catch (error) {
-    if (isPermissionDenied(error)) {
-      const current = readLocalJson<ProductItem[]>(`commitguard_products_${uid}`, []);
-      writeLocalJson(
-        `commitguard_products_${uid}`,
-        current.filter((p) => p.product_id !== cleanId)
-      );
-      return;
-    }
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
-export async function saveUserProject(
-  uid: string,
-  ownerName: string,
-  input: Partial<PmTask>,
-  lang: AppLang = 'en'
-): Promise<PmTask> {
-  const scheduleId = sanitizeDocId(
-    input.task_id || `PROJ-${Date.now().toString(36).toUpperCase()}`,
-    'PROJ'
-  );
-  const ref = doc(db, 'users', uid, 'schedules', scheduleId);
-  const path = `users/${uid}/schedules/${scheduleId}`;
-
-  const title = clampString(
-    input.title || '',
-    160,
-    tr(lang, { en: 'Untitled Project', ru: 'Проект без названия', uz: 'Nomsiz loyiha' })
-  );
-  const status = normalizeProjectStatus(input.status);
-  const approvedDueDate = toIsoDateOrFallback(input.approved_due_date || daysFromNowIso(7));
-  const clientName = clampString(input.clientName || '', 160, '');
-  const notes = clampString(input.notes || '', 2000, '');
-
-  const savedTask: PmTask = {
-    task_id: scheduleId,
-    provider: 'Workspace',
-    title,
-    clientName,
-    notes,
-    assignee: ownerName,
-    status,
-    approved_due_date: approvedDueDate,
-    last_synced_at: new Date().toISOString(),
-    stale: false,
+  const clean: AgentConfig = {
+    mode: normalizeMode(input.mode),
+    primaryModel: normalizeModel(input.primaryModel, 'gemini-helium'),
+    scoutModel: normalizeModel(input.scoutModel, 'gemini-helium'),
+    writerModel: normalizeModel(input.writerModel, 'gemini-4-hydrogen'),
+    defaultLeadCount: Math.max(1, Math.min(10, Math.round(Number(input.defaultLeadCount) || 4))),
+    dailySendLimit: Math.max(1, Math.min(100, Math.round(Number(input.dailySendLimit) || 20))),
+    autoIncludeSignature: input.autoIncludeSignature !== false,
+    updatedAt: new Date().toISOString(),
   };
 
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) {
       await updateDoc(ref, {
-        title,
-        status,
-        approvedDueDate,
-        clientName,
-        notes,
+        mode: clean.mode,
+        primaryModel: clean.primaryModel,
+        scoutModel: clean.scoutModel,
+        writerModel: clean.writerModel,
+        defaultLeadCount: clean.defaultLeadCount,
+        dailySendLimit: clean.dailySendLimit,
+        autoIncludeSignature: clean.autoIncludeSignature,
         updatedAt: serverTimestamp(),
       });
     } else {
       await setDoc(ref, {
-        scheduleId,
+        configId,
         ownerId: uid,
-        title,
-        status,
-        approvedDueDate,
-        clientName,
-        notes,
+        mode: clean.mode,
+        primaryModel: clean.primaryModel,
+        scoutModel: clean.scoutModel,
+        writerModel: clean.writerModel,
+        defaultLeadCount: clean.defaultLeadCount,
+        dailySendLimit: clean.dailySendLimit,
+        autoIncludeSignature: clean.autoIncludeSignature,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
-    // Keep local cache synced cleanly if present
-    const local = readLocalJson<PmTask[]>(`commitguard_projects_${uid}`, []);
-    if (local.some((t) => t.task_id === scheduleId)) {
-      writeLocalJson(
-        `commitguard_projects_${uid}`,
-        local.filter((t) => t.task_id !== scheduleId)
-      );
-    }
   } catch (error) {
-    if (isPermissionDenied(error)) {
-      const current = readLocalJson<PmTask[]>(`commitguard_projects_${uid}`, []);
-      const exists = current.some((t) => t.task_id === scheduleId);
-      const next = exists
-        ? current.map((t) => (t.task_id === scheduleId ? savedTask : t))
-        : [savedTask, ...current];
-      writeLocalJson(`commitguard_projects_${uid}`, next);
-      return savedTask;
-    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 
-  return savedTask;
+  return clean;
 }
 
-export async function deleteUserProject(uid: string, taskId: string): Promise<void> {
-  const scheduleId = sanitizeDocId(taskId, 'PROJ');
-  const path = `users/${uid}/schedules/${scheduleId}`;
-
-  const local = readLocalJson<PmTask[]>(`commitguard_projects_${uid}`, []);
-  if (local.some((t) => t.task_id === scheduleId)) {
-    writeLocalJson(
-      `commitguard_projects_${uid}`,
-      local.filter((t) => t.task_id !== scheduleId)
-    );
-  }
-
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'schedules', scheduleId));
-  } catch (error) {
-    if (!isPermissionDenied(error)) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
-  }
-}
-
-export async function saveUserApprovalRecord(
+export async function saveOutreachCampaign(
   uid: string,
-  params: {
-    channel: ChannelId;
-    subject: string;
-    replyText: string;
-    managerSigner?: string;
-  },
-  lang: AppLang = 'en'
-): Promise<void> {
-  const approvalId = sanitizeDocId(
-    `APR-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-    'APR'
-  );
-  const path = `users/${uid}/approvals/${approvalId}`;
-  const defaultSubject = tr(lang, {
-    en: 'Client reply',
-    ru: 'Ответ клиенту',
-    uz: 'Mijozga javob',
-  });
-  const defaultReply = tr(lang, {
-    en: 'Approved reply',
-    ru: 'Подтвержденный ответ',
-    uz: 'Tasdiqlangan javob',
-  });
+  input: Partial<OutreachCampaign>
+): Promise<OutreachCampaign> {
+  const campaignId = sanitizeDocId(input.campaignId || `CAMP-${Date.now().toString(36)}`, 'CAMP');
+  const ref = doc(db, 'users', uid, 'campaigns', campaignId);
+  const path = `users/${uid}/campaigns/${campaignId}`;
+
+  const now = new Date().toISOString();
+  const clean: OutreachCampaign = {
+    campaignId,
+    prompt: clampString(input.prompt || 'Outreach campaign', 2000, 'Outreach campaign'),
+    targetAudience: clampString(input.targetAudience || '', 200, ''),
+    mode: normalizeMode(input.mode),
+    scoutModel: normalizeModel(input.scoutModel, 'gemini-helium'),
+    writerModel: normalizeModel(input.writerModel, 'gemini-4-hydrogen'),
+    leadCount: Math.max(0, Math.min(50, Math.round(Number(input.leadCount) || 0))),
+    createdAt: input.createdAt || now,
+    updatedAt: now,
+  };
+
   try {
-    await setDoc(doc(db, 'users', uid, 'approvals', approvalId), {
-      approvalId,
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        prompt: clean.prompt,
+        targetAudience: clean.targetAudience,
+        leadCount: clean.leadCount,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        campaignId: clean.campaignId,
+        ownerId: uid,
+        prompt: clean.prompt,
+        targetAudience: clean.targetAudience,
+        mode: clean.mode,
+        scoutModel: clean.scoutModel,
+        writerModel: clean.writerModel,
+        leadCount: clean.leadCount,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+
+  return clean;
+}
+
+export async function saveOutreachLead(
+  uid: string,
+  input: Partial<OutreachLead>
+): Promise<OutreachLead> {
+  const leadId = sanitizeDocId(
+    input.leadId || `LEAD-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+    'LEAD'
+  );
+  const ref = doc(db, 'users', uid, 'leads', leadId);
+  const path = `users/${uid}/leads/${leadId}`;
+  const now = new Date().toISOString();
+
+  const cleanDraftBody = clampString(input.draftBody || '', 5000, '');
+  const clean: OutreachLead = {
+    leadId,
+    campaignId: clampString(input.campaignId || '', 64, ''),
+    name: clampString(input.name || 'Unnamed Contact', 140, 'Unnamed Contact'),
+    role: clampString(input.role || '', 160, ''),
+    organization: clampString(input.organization || '', 160, ''),
+    email: clampString(input.email || '', 200, ''),
+    emailVerifiedFromSource: Boolean(input.emailVerifiedFromSource),
+    focusArea: clampString(input.focusArea || '', 400, ''),
+    matchReason: clampString(input.matchReason || '', 600, ''),
+    sourceUrl: safeHttpUrl(input.sourceUrl).slice(0, 500),
+    sourceTitle: clampString(input.sourceTitle || '', 200, ''),
+    sources: sanitizeSources(input.sources),
+    draftSubject: clampString(input.draftSubject || '', 240, ''),
+    draftBody: cleanDraftBody,
+    status: normalizeLeadStatus(input.status),
+    slopPassed: input.slopPassed !== false,
+    slopHits: Math.max(0, Math.min(200, Math.round(Number(input.slopHits) || 0))),
+    wordCount: Math.max(
+      0,
+      Math.min(
+        5000,
+        Math.round(Number(input.wordCount) || cleanDraftBody.split(/\s+/).filter(Boolean).length)
+      )
+    ),
+    notes: clampString(input.notes || '', 1000, ''),
+    sentAt: clampString(input.sentAt || '', 64, ''),
+    gmailMessageId: clampString(input.gmailMessageId || '', 120, ''),
+    gmailDraftId: clampString(input.gmailDraftId || '', 120, ''),
+    createdAt: input.createdAt || now,
+    updatedAt: now,
+  };
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        name: clean.name,
+        role: clean.role,
+        organization: clean.organization,
+        email: clean.email,
+        emailVerifiedFromSource: clean.emailVerifiedFromSource,
+        focusArea: clean.focusArea,
+        matchReason: clean.matchReason,
+        sourceUrl: clean.sourceUrl,
+        sourceTitle: clean.sourceTitle,
+        sources: clean.sources,
+        draftSubject: clean.draftSubject,
+        draftBody: clean.draftBody,
+        status: clean.status,
+        slopPassed: clean.slopPassed,
+        slopHits: clean.slopHits,
+        wordCount: clean.wordCount,
+        notes: clean.notes,
+        sentAt: clean.sentAt,
+        gmailMessageId: clean.gmailMessageId,
+        gmailDraftId: clean.gmailDraftId,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        leadId: clean.leadId,
+        ownerId: uid,
+        campaignId: clean.campaignId,
+        name: clean.name,
+        role: clean.role,
+        organization: clean.organization,
+        email: clean.email,
+        emailVerifiedFromSource: clean.emailVerifiedFromSource,
+        focusArea: clean.focusArea,
+        matchReason: clean.matchReason,
+        sourceUrl: clean.sourceUrl,
+        sourceTitle: clean.sourceTitle,
+        sources: clean.sources,
+        draftSubject: clean.draftSubject,
+        draftBody: clean.draftBody,
+        status: clean.status,
+        slopPassed: clean.slopPassed,
+        slopHits: clean.slopHits,
+        wordCount: clean.wordCount,
+        notes: clean.notes,
+        sentAt: clean.sentAt,
+        gmailMessageId: clean.gmailMessageId,
+        gmailDraftId: clean.gmailDraftId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+
+  return clean;
+}
+
+export async function deleteOutreachLead(uid: string, leadId: string): Promise<void> {
+  const cleanId = sanitizeDocId(leadId, 'LEAD');
+  const path = `users/${uid}/leads/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'leads', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveOutreachLog(
+  uid: string,
+  input: {
+    leadId?: string;
+    recipientEmail?: string;
+    recipientName: string;
+    subject: string;
+    action: 'sent' | 'gmail_draft' | 'copied';
+    modelUsed?: string;
+  }
+): Promise<OutreachLogEntry> {
+  const logId = sanitizeDocId(
+    `LOG-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    'LOG'
+  );
+  const path = `users/${uid}/outreachLogs/${logId}`;
+  const clean: OutreachLogEntry = {
+    logId,
+    leadId: clampString(input.leadId || '', 64, ''),
+    recipientEmail: clampString(input.recipientEmail || '', 200, ''),
+    recipientName: clampString(input.recipientName || 'Recipient', 140, 'Recipient'),
+    subject: clampString(input.subject || 'Outreach email', 240, 'Outreach email'),
+    action:
+      input.action === 'gmail_draft' || input.action === 'copied'
+        ? input.action
+        : 'sent',
+    modelUsed: clampString(input.modelUsed || '', 80, ''),
+    createdAt: new Date().toISOString(),
+  };
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'outreachLogs', logId), {
+      logId: clean.logId,
       ownerId: uid,
-      channel: params.channel === 'message' ? 'message' : 'email',
-      subject: clampString(params.subject || defaultSubject, 240, defaultSubject),
-      replyText: clampString(params.replyText || '', 2500, defaultReply),
-      managerSigner: clampString(params.managerSigner || '', 120, ''),
+      leadId: clean.leadId,
+      recipientEmail: clean.recipientEmail,
+      recipientName: clean.recipientName,
+      subject: clean.subject,
+      action: clean.action,
+      modelUsed: clean.modelUsed,
       createdAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
+
+  return clean;
 }

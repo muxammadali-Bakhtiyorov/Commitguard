@@ -1,0 +1,678 @@
+import { GoogleGenAI } from '@google/genai';
+import type {
+  AccessibleModelId,
+  AppLang,
+  OutreachLead,
+  OutreachProfile,
+  ProfileEditableField,
+  ProfileUpdateProposal,
+  SourceCitation,
+} from '../shared/types.ts';
+import { runDeterministicSlopGate } from './slopGate.ts';
+
+export const ACCESSIBLE_MODELS: Array<{
+  id: AccessibleModelId;
+  label: string;
+  tier: 'free';
+  strength: string;
+  supportsSearch: boolean;
+}> = [
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    tier: 'free',
+    strength: 'Fast, balanced research and natural cold outreach writing',
+    supportsSearch: true,
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    tier: 'free',
+    strength: 'Stronger reasoning for nuanced profile matching and tailored emails',
+    supportsSearch: true,
+  },
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash Lite',
+    tier: 'free',
+    strength: 'Lightweight, high-headroom fallback for rapid drafts and edits',
+    supportsSearch: true,
+  },
+];
+
+const VALID_MODELS = new Set<AccessibleModelId>([
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+]);
+
+const PROFILE_MAX_LENGTHS: Record<ProfileEditableField, number> = {
+  fullName: 120,
+  headline: 200,
+  bio: 4000,
+  education: 500,
+  skills: 1000,
+  achievements: 2000,
+  goals: 1000,
+  links: 600,
+  tonePreference: 600,
+  signature: 400,
+};
+
+const ALLOWED_PROFILE_FIELDS = Object.keys(PROFILE_MAX_LENGTHS) as ProfileEditableField[];
+
+const EMAIL_REGEX = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
+
+const clientCache = new Map<string, GoogleGenAI>();
+
+export function normalizeModel(raw?: unknown, fallback: AccessibleModelId = 'gemini-helium'): AccessibleModelId {
+  if (typeof raw === 'string' && VALID_MODELS.has(raw as AccessibleModelId)) {
+    return raw as AccessibleModelId;
+  }
+  return fallback;
+}
+
+export function getServerAiStatus() {
+  const primaryKeyConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const scoutKeyConfigured = Boolean(process.env.GEMINI_SCOUT_API_KEY?.trim());
+  return {
+    primaryKeyConfigured,
+    scoutKeyConfigured,
+    models: ACCESSIBLE_MODELS,
+  };
+}
+
+function getClientForRole(role: 'scout' | 'writer', lang: AppLang): { ai: GoogleGenAI; keySource: 'scout' | 'primary' } {
+  const primaryKey = process.env.GEMINI_API_KEY?.trim() || '';
+  const scoutKey = process.env.GEMINI_SCOUT_API_KEY?.trim() || '';
+  const chosenKey = role === 'scout' && scoutKey ? scoutKey : primaryKey;
+  const keySource: 'scout' | 'primary' = role === 'scout' && scoutKey ? 'scout' : 'primary';
+
+  if (!chosenKey) {
+    throw new Error(
+      lang === 'ru'
+        ? 'GEMINI_API_KEY не настроен. Добавьте ключ в Settings > Secrets и повторите попытку.'
+        : lang === 'uz'
+          ? 'GEMINI_API_KEY sozlanmagan. Kalitni Settings > Secrets bo‘limiga qo‘shib, qayta urinib ko‘ring.'
+          : 'GEMINI_API_KEY is not configured. Add your key in Settings > Secrets and try again.'
+    );
+  }
+
+  let client = clientCache.get(chosenKey);
+  if (!client) {
+    client = new GoogleGenAI({
+      apiKey: chosenKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    clientCache.set(chosenKey, client);
+  }
+
+  return { ai: client, keySource };
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('429') || msg.toLowerCase().includes('resource_exhausted') || msg.toLowerCase().includes('rate limit');
+}
+
+function safeHttpUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString().slice(0, 500);
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function extractCitationsFromInteraction(interaction: unknown): SourceCitation[] {
+  const seen = new Set<string>();
+  const citations: SourceCitation[] = [];
+  const steps = (interaction as { steps?: Array<{ type?: string; content?: Array<{ type?: string; annotations?: Array<{ type?: string; url?: string; title?: string }> }> }> })?.steps ?? [];
+
+  for (const step of steps) {
+    if (step?.type !== 'model_output') continue;
+    for (const block of step.content ?? []) {
+      if (block?.type !== 'text') continue;
+      for (const ann of block.annotations ?? []) {
+        if (ann?.type !== 'url_citation' || !ann.url) continue;
+        const cleanUrl = safeHttpUrl(ann.url);
+        if (!cleanUrl || seen.has(cleanUrl)) continue;
+        seen.add(cleanUrl);
+        citations.push({
+          url: cleanUrl,
+          title: (ann.title || cleanUrl).trim().slice(0, 140),
+        });
+      }
+    }
+  }
+  return citations.slice(0, 16);
+}
+
+function extractOutputText(interaction: unknown): string {
+  const direct = (interaction as { output_text?: string })?.output_text;
+  if (typeof direct === 'string' && direct.trim()) {
+    return direct.trim();
+  }
+  const steps = (interaction as { steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }> })?.steps ?? [];
+  const chunks: string[] = [];
+  for (const step of steps) {
+    if (step?.type !== 'model_output') continue;
+    for (const block of step.content ?? []) {
+      if (block?.type === 'text' && typeof block.text === 'string') {
+        chunks.push(block.text);
+      }
+    }
+  }
+  return chunks.join('\n').trim();
+}
+
+function formatLanguageDirective(lang: AppLang): string {
+  if (lang === 'ru') {
+    return 'Write all user-facing text, subjects, bodies, and explanations in natural Russian unless the user prompt explicitly asks for English or another language.';
+  }
+  if (lang === 'uz') {
+    return 'Write all user-facing text, subjects, bodies, and explanations in natural Uzbek (Latin script) unless the user prompt explicitly asks for English or another language.';
+  }
+  return 'Write in crisp, natural English unless the user prompt explicitly asks for another language.';
+}
+
+function formatProfileMemory(profile?: Partial<OutreachProfile>): string {
+  if (!profile) return '(No profile details saved yet.)';
+  const lines: string[] = [];
+  if (profile.fullName?.trim()) lines.push(`Name: ${profile.fullName.trim()}`);
+  if (profile.headline?.trim()) lines.push(`Role / Headline: ${profile.headline.trim()}`);
+  if (profile.education?.trim()) lines.push(`Education: ${profile.education.trim()}`);
+  if (profile.bio?.trim()) lines.push(`About / Background: ${profile.bio.trim()}`);
+  if (profile.skills?.trim()) lines.push(`Skills & Tools: ${profile.skills.trim()}`);
+  if (profile.achievements?.trim()) lines.push(`Key Projects & Achievements: ${profile.achievements.trim()}`);
+  if (profile.goals?.trim()) lines.push(`Current Goals: ${profile.goals.trim()}`);
+  if (profile.links?.trim()) lines.push(`Links / Portfolio: ${profile.links.trim()}`);
+  if (profile.tonePreference?.trim()) lines.push(`Preferred Writing Tone: ${profile.tonePreference.trim()}`);
+  return lines.length > 0 ? lines.join('\n') : '(No profile details saved yet.)';
+}
+
+function parseJsonSafely<T>(raw: string): T {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced?.[1] ? fenced[1].trim() : trimmed;
+  try {
+    return JSON.parse(candidate) as T;
+  } catch {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      return JSON.parse(candidate.slice(start, end + 1)) as T;
+    }
+    throw new Error('Model returned invalid structured JSON.');
+  }
+}
+
+function makeLeadId(index: number): string {
+  const ts = Date.now().toString(36).toUpperCase();
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `LEAD-${ts}-${index + 1}-${rand}`.slice(0, 64);
+}
+
+function thinkingLevelFor(model: AccessibleModelId, depth: 'fast' | 'balanced'): 'low' | 'medium' {
+  if (depth === 'balanced' && model === 'gemini-4-hydrogen') return 'medium';
+  return 'low';
+}
+
+async function callInteractionWithFallback(
+  role: 'scout' | 'writer',
+  model: AccessibleModelId,
+  lang: AppLang,
+  buildPayload: (targetModel: AccessibleModelId) => Record<string, unknown>
+): Promise<{ interaction: unknown; modelUsed: AccessibleModelId; keySource: 'scout' | 'primary' }> {
+  const { ai, keySource } = getClientForRole(role, lang);
+  try {
+    const interaction = await ai.interactions.create(buildPayload(model) as never);
+    return { interaction, modelUsed: model, keySource };
+  } catch (err) {
+    if (isRateLimitError(err) && model !== 'gemini-3.5-flash-lite') {
+      const interaction = await ai.interactions.create(buildPayload('gemini-3.5-flash-lite') as never);
+      return { interaction, modelUsed: 'gemini-3.5-flash-lite', keySource };
+    }
+    throw err;
+  }
+}
+
+export interface ScoutCandidate {
+  name: string;
+  role: string;
+  organization: string;
+  email: string;
+  emailVerifiedFromSource: boolean;
+  focusArea: string;
+  matchReason: string;
+  sourceUrl: string;
+  sourceTitle: string;
+  sources: SourceCitation[];
+}
+
+export async function runScoutSearch(params: {
+  prompt: string;
+  profile?: Partial<OutreachProfile>;
+  model: AccessibleModelId;
+  count: number;
+  lang: AppLang;
+  campaignId?: string;
+}): Promise<{
+  leads: OutreachLead[];
+  citations: SourceCitation[];
+  modelUsed: AccessibleModelId;
+  keySource: 'scout' | 'primary';
+  summary: string;
+}> {
+  const targetCount = Math.max(1, Math.min(8, Math.round(params.count || 4)));
+  const model = normalizeModel(params.model, 'gemini-helium');
+  const campaignId = (params.campaignId || '').slice(0, 64);
+
+  const searchPrompt = [
+    `USER OUTREACH REQUEST: ${params.prompt}`,
+    `TARGET COUNT: Find up to ${targetCount} real, currently active people who are the strongest match.`,
+    `SENDER PROFILE MEMORY:\n${formatProfileMemory(params.profile)}`,
+    '',
+    'Search the live web using Google Search to find real people (professors, researchers, lab leads, founders, engineers, or relevant decision-makers) matching this request.',
+    'For EACH person, report:',
+    '1. Full name',
+    '2. Exact title/role and organization/university/lab',
+    '3. Their real research focus, work, or recent projects',
+    '4. Their publicly listed email address ONLY if it literally appears in search results. If no public email appears in the results, write "EMAIL: NONE FOUND". NEVER guess or fabricate an email pattern!',
+    '5. The best source URL (faculty page, lab website, official bio, or contact page).',
+    '6. Why they fit the sender profile.',
+  ].join('\n');
+
+  const step1 = await callInteractionWithFallback('scout', model, params.lang, (targetModel) => ({
+    model: targetModel,
+    system_instruction: [
+      'You are Scout AI inside CommitGuard, a precision outreach research agent.',
+      'You ONLY report real people verified by live Google Search results.',
+      'CRITICAL INTEGRITY RULE: Never invent, guess, or synthesize email addresses (do NOT extrapolate first.last@university.edu unless that exact string appears on a public webpage in search results).',
+      'Return clear, factual notes with exact URLs and exact public emails where found.',
+    ].join('\n'),
+    input: searchPrompt,
+    tools: [{ type: 'google_search' }],
+    generation_config: {
+      thinking_level: thinkingLevelFor(targetModel, 'balanced'),
+    },
+    store: false,
+  }));
+
+  const groundedText = extractOutputText(step1.interaction);
+  const allCitations = extractCitationsFromInteraction(step1.interaction);
+
+  if (!groundedText) {
+    throw new Error(
+      params.lang === 'ru'
+        ? 'Scout AI не получил данных из поиска. Уточните запрос и попробуйте снова.'
+        : params.lang === 'uz'
+          ? 'Scout AI qidiruvdan natija olmadi. So‘rovni aniqlashtirib qayta urinib ko‘ring.'
+          : 'Scout AI did not return search findings. Try narrowing your prompt.'
+    );
+  }
+
+  const schema = {
+    type: 'object',
+    properties: {
+      summary: { type: 'string' },
+      contacts: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            role: { type: 'string' },
+            organization: { type: 'string' },
+            email: { type: 'string' },
+            focusArea: { type: 'string' },
+            matchReason: { type: 'string' },
+            sourceUrl: { type: 'string' },
+            sourceTitle: { type: 'string' },
+          },
+          required: ['name', 'role', 'organization', 'email', 'focusArea', 'matchReason', 'sourceUrl', 'sourceTitle'],
+        },
+      },
+    },
+    required: ['summary', 'contacts'],
+  };
+
+  const citationListText =
+    allCitations.length > 0
+      ? allCitations.map((c, idx) => `[${idx + 1}] ${c.title} — ${c.url}`).join('\n')
+      : '(No inline citations extracted)';
+
+  const step2 = await callInteractionWithFallback('scout', step1.modelUsed, params.lang, (targetModel) => ({
+    model: targetModel,
+    system_instruction: [
+      'Convert the grounded search notes into strict JSON matching the schema.',
+      'Only include people explicitly mentioned in the search notes.',
+      'If an email was marked NONE FOUND or is missing, set "email" to "". NEVER invent or extrapolate an email address.',
+      'Only use http:// or https:// URLs from the notes or citations list; otherwise set "sourceUrl" to "".',
+      formatLanguageDirective(params.lang),
+    ].join('\n'),
+    input: [
+      `TARGET COUNT: max ${targetCount} contacts`,
+      '',
+      'GROUNDED SEARCH NOTES:',
+      groundedText,
+      '',
+      'AVAILABLE SOURCE CITATIONS:',
+      citationListText,
+    ].join('\n'),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema,
+    },
+    generation_config: {
+      thinking_level: 'low',
+    },
+    store: false,
+  }));
+
+  const structured = parseJsonSafely<{ summary?: string; contacts?: Array<Record<string, unknown>> }>(
+    extractOutputText(step2.interaction)
+  );
+  const groundedLower = groundedText.toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  const rawContacts = Array.isArray(structured.contacts) ? structured.contacts.slice(0, targetCount) : [];
+  const leads: OutreachLead[] = [];
+
+  rawContacts.forEach((item, idx) => {
+    const name = String(item.name || '').trim().slice(0, 140);
+    if (!name) return;
+
+    const candidateEmail = String(item.email || '').trim().slice(0, 200);
+    const hasValidSyntax = EMAIL_REGEX.test(candidateEmail);
+    const literallyInSearch =
+      hasValidSyntax && groundedLower.includes(candidateEmail.toLowerCase());
+    const safeEmail = literallyInSearch ? candidateEmail : '';
+
+    const primarySourceUrl = safeHttpUrl(item.sourceUrl) || allCitations[idx]?.url || allCitations[0]?.url || '';
+    const primarySourceTitle = (String(item.sourceTitle || '').trim() || allCitations[idx]?.title || primarySourceUrl).slice(0, 200);
+
+    const leadSources: SourceCitation[] = [];
+    if (primarySourceUrl) {
+      leadSources.push({ title: primarySourceTitle || primarySourceUrl, url: primarySourceUrl });
+    }
+    for (const c of allCitations) {
+      if (leadSources.length >= 6) break;
+      if (c.url === primarySourceUrl) continue;
+      const org = String(item.organization || '').toLowerCase();
+      const lastName = name.split(/\s+/).slice(-1)[0]?.toLowerCase() || '';
+      if (
+        (lastName.length >= 3 && (c.title.toLowerCase().includes(lastName) || c.url.toLowerCase().includes(lastName))) ||
+        (org.length >= 4 && c.title.toLowerCase().includes(org.split(/\s+/)[0] || ''))
+      ) {
+        leadSources.push({ title: c.title.slice(0, 140), url: c.url });
+      }
+    }
+
+    leads.push({
+      leadId: makeLeadId(idx),
+      campaignId,
+      name,
+      role: String(item.role || '').trim().slice(0, 160),
+      organization: String(item.organization || '').trim().slice(0, 160),
+      email: safeEmail,
+      emailVerifiedFromSource: literallyInSearch,
+      focusArea: String(item.focusArea || '').trim().slice(0, 400),
+      matchReason: String(item.matchReason || '').trim().slice(0, 600),
+      sourceUrl: primarySourceUrl,
+      sourceTitle: primarySourceTitle,
+      sources: leadSources,
+      draftSubject: '',
+      draftBody: '',
+      status: 'discovered',
+      slopPassed: true,
+      slopHits: 0,
+      wordCount: 0,
+      notes: '',
+      sentAt: '',
+      gmailMessageId: '',
+      gmailDraftId: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  });
+
+  return {
+    leads,
+    citations: allCitations,
+    modelUsed: step1.modelUsed,
+    keySource: step1.keySource,
+    summary: String(structured.summary || '').trim().slice(0, 500),
+  };
+}
+
+export async function runWriterDraft(params: {
+  lead: Pick<OutreachLead, 'name' | 'role' | 'organization' | 'email' | 'focusArea' | 'matchReason' | 'sourceUrl'>;
+  campaignGoal: string;
+  profile?: Partial<OutreachProfile>;
+  model: AccessibleModelId;
+  customInstruction?: string;
+  includeSignature?: boolean;
+  lang: AppLang;
+}): Promise<{
+  subject: string;
+  body: string;
+  slopPassed: boolean;
+  slopHits: number;
+  wordCount: number;
+  modelUsed: AccessibleModelId;
+}> {
+  const model = normalizeModel(params.model, 'gemini-helium');
+
+  const schema = {
+    type: 'object',
+    properties: {
+      subject: { type: 'string' },
+      body: { type: 'string' },
+    },
+    required: ['subject', 'body'],
+  };
+
+  const prompt = [
+    `OUTREACH GOAL: ${params.campaignGoal}`,
+    params.customInstruction?.trim() ? `EXTRA USER INSTRUCTION: ${params.customInstruction.trim()}` : '',
+    '',
+    'RECIPIENT:',
+    `- Name: ${params.lead.name}`,
+    params.lead.role ? `- Role: ${params.lead.role}` : '',
+    params.lead.organization ? `- Organization: ${params.lead.organization}` : '',
+    params.lead.focusArea ? `- Focus / Work: ${params.lead.focusArea}` : '',
+    params.lead.matchReason ? `- Why Reaching Out: ${params.lead.matchReason}` : '',
+    params.lead.sourceUrl ? `- Reference Page: ${params.lead.sourceUrl}` : '',
+    '',
+    `SENDER PROFILE MEMORY (use only real facts listed here — NEVER invent credentials or publications):\n${formatProfileMemory(params.profile)}`,
+    '',
+    'Write a genuinely human, respectful, specific cold email:',
+    '- Subject: 3 to 7 concrete words, NO "Re:", NO clickbait, NO brackets.',
+    '- Body: 70 to 135 words total. Plain text paragraphs separated by one blank line.',
+    '- Open directly with a concrete reference to their real work/focus area (never "I hope this email finds you well", "My name is X and I am reaching out to", or "I am thrilled to").',
+    '- Mention 1–2 real details from Sender Profile Memory that actually connect to their work.',
+    '- End with one low-friction ask (e.g., short 15-minute chat, feedback, or pointing to the right lab member/opportunity).',
+    '- Do NOT include a closing signature block if the app will append it automatically.',
+    '- Zero AI slop, zero buzzwords (delve, tapestry, leverage, cutting-edge, game-changer, synergy).',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { interaction, modelUsed } = await callInteractionWithFallback('writer', model, params.lang, (targetModel) => ({
+    model: targetModel,
+    system_instruction: [
+      'You are Writer AI inside CommitGuard, a senior human-sounding cold outreach editor.',
+      'Never fabricate facts, grades, publications, or links that are not in the sender profile memory.',
+      'Never add "Re:" to the subject line.',
+      'Keep writing concise, warm, direct, and under 140 words.',
+      formatLanguageDirective(params.lang),
+    ].join('\n'),
+    input: prompt,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema,
+    },
+    generation_config: {
+      thinking_level: thinkingLevelFor(targetModel, 'balanced'),
+    },
+    store: false,
+  }));
+
+  const parsed = parseJsonSafely<{ subject?: string; body?: string }>(extractOutputText(interaction));
+  const rawSubject = String(parsed.subject || '')
+    .replace(/^re:\s*/i, '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 240);
+
+  const rawBody = String(parsed.body || '').trim();
+  const slopResult = runDeterministicSlopGate(rawBody);
+  let finalBody = slopResult.cleanedText.trim();
+
+  const signature = params.profile?.signature?.trim() || '';
+  if (params.includeSignature && signature && !finalBody.includes(signature)) {
+    finalBody = `${finalBody}\n\n${signature}`;
+  }
+
+  finalBody = finalBody.slice(0, 5000);
+  const hitsCount =
+    slopResult.metrics.tier1Hits.length +
+    slopResult.metrics.tier2Hits.length +
+    slopResult.metrics.fillerHits.length +
+    slopResult.metrics.openerHits.length +
+    slopResult.metrics.negativeParallelismHits.length;
+
+  return {
+    subject: rawSubject || `Regarding ${params.lead.focusArea || params.lead.organization || 'collaboration'}`.slice(0, 240),
+    body: finalBody,
+    slopPassed: slopResult.metrics.passed,
+    slopHits: hitsCount,
+    wordCount: finalBody.split(/\s+/).filter(Boolean).length,
+    modelUsed,
+  };
+}
+
+export async function runProfileChatUpdate(params: {
+  message: string;
+  currentProfile: Partial<OutreachProfile>;
+  model: AccessibleModelId;
+  lang: AppLang;
+}): Promise<ProfileUpdateProposal & { modelUsed: AccessibleModelId }> {
+  const model = normalizeModel(params.model, 'gemini-helium');
+
+  const schema = {
+    type: 'object',
+    properties: {
+      assistantMessage: { type: 'string' },
+      changesSummary: {
+        type: 'array',
+        items: { type: 'string' },
+      },
+      updatedFields: {
+        type: 'object',
+        properties: {
+          fullName: { type: 'string' },
+          headline: { type: 'string' },
+          bio: { type: 'string' },
+          education: { type: 'string' },
+          skills: { type: 'string' },
+          achievements: { type: 'string' },
+          goals: { type: 'string' },
+          links: { type: 'string' },
+          tonePreference: { type: 'string' },
+          signature: { type: 'string' },
+        },
+      },
+    },
+    required: ['assistantMessage', 'changesSummary', 'updatedFields'],
+  };
+
+  const existingProfileJson = JSON.stringify(
+    ALLOWED_PROFILE_FIELDS.reduce<Record<string, string>>((acc, key) => {
+      acc[key] = typeof params.currentProfile[key] === 'string' ? (params.currentProfile[key] as string) : '';
+      return acc;
+    }, {}),
+    null,
+    2
+  );
+
+  const { interaction, modelUsed } = await callInteractionWithFallback('writer', model, params.lang, (targetModel) => ({
+    model: targetModel,
+    system_instruction: [
+      'You are the Profile Memory assistant inside CommitGuard.',
+      'Your job is to update ONLY the profile fields relevant to what the user just asked to add, update, or remove.',
+      'Merge new facts cleanly with existing field values unless the user explicitly asks to replace or clear them.',
+      'Do NOT include unchanged fields in updatedFields.',
+      'NEVER invent facts, GPAs, awards, projects, URLs, or credentials the user did not state.',
+      'Keep changesSummary concise (1 short bullet per changed field).',
+      formatLanguageDirective(params.lang),
+    ].join('\n'),
+    input: [
+      'CURRENT PROFILE JSON:',
+      existingProfileJson,
+      '',
+      `USER INSTRUCTION: ${params.message.trim()}`,
+    ].join('\n'),
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema,
+    },
+    generation_config: {
+      thinking_level: 'low',
+    },
+    store: false,
+  }));
+
+  const raw = parseJsonSafely<{
+    assistantMessage?: string;
+    changesSummary?: unknown[];
+    updatedFields?: Record<string, unknown>;
+  }>(extractOutputText(interaction));
+
+  const cleanedUpdates: Partial<Record<ProfileEditableField, string>> = {};
+  if (raw.updatedFields && typeof raw.updatedFields === 'object') {
+    for (const key of ALLOWED_PROFILE_FIELDS) {
+      const value = raw.updatedFields[key];
+      if (typeof value !== 'string') continue;
+      const trimmed = value.trim().slice(0, PROFILE_MAX_LENGTHS[key]);
+      const currentVal = (params.currentProfile[key] || '').trim();
+      if (trimmed !== currentVal && (trimmed.length > 0 || params.message.toLowerCase().includes('clear') || params.message.toLowerCase().includes('remove') || params.message.toLowerCase().includes('delete'))) {
+        cleanedUpdates[key] = trimmed;
+      }
+    }
+  }
+
+  const changesSummary = Array.isArray(raw.changesSummary)
+    ? raw.changesSummary
+        .map((item) => String(item || '').trim())
+        .filter(Boolean)
+        .slice(0, 10)
+    : [];
+
+  return {
+    assistantMessage:
+      String(raw.assistantMessage || '').trim() ||
+      (params.lang === 'ru'
+        ? 'Я подготовил обновления для вашего профиля.'
+        : params.lang === 'uz'
+          ? 'Profilingiz uchun yangilanishlar tayyorlandi.'
+          : 'I prepared the proposed updates for your profile.'),
+    changesSummary,
+    updatedFields: cleanedUpdates,
+    modelUsed,
+  };
+}

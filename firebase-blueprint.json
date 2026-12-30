@@ -35,9 +35,9 @@
       },
       "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
     },
-    "BusinessProfile": {
-      "title": "BusinessProfile",
-      "description": "User-authored business identity, services overview, hours, and communication notes used by AI drafting.",
+    "OutreachProfile": {
+      "title": "OutreachProfile",
+      "description": "Persistent user memory (student/founder/creator background, skills, goals, tone, links, and signature) remembered across every outreach campaign and updated via chat.",
       "type": "object",
       "properties": {
         "profileId": {
@@ -52,141 +52,56 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "companyName": {
+        "fullName": {
           "type": "string",
           "minLength": 0,
-          "maxLength": 140
+          "maxLength": 120
         },
-        "tagline": {
+        "headline": {
           "type": "string",
           "minLength": 0,
-          "maxLength": 240
+          "maxLength": 200
         },
-        "aboutText": {
+        "bio": {
           "type": "string",
           "minLength": 0,
           "maxLength": 4000
         },
-        "servicesOverview": {
+        "education": {
           "type": "string",
           "minLength": 0,
-          "maxLength": 2000
+          "maxLength": 500
         },
-        "workingHours": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 240
-        },
-        "contactInfo": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 400
-        },
-        "toneNotes": {
+        "skills": {
           "type": "string",
           "minLength": 0,
           "maxLength": 1000
         },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["profileId", "ownerId", "companyName", "aboutText", "createdAt", "updatedAt"]
-    },
-    "BusinessRule": {
-      "title": "BusinessRule",
-      "description": "User-owned commercial rule (rates, refunds, SLAs, scope) used to verify replies.",
-      "type": "object",
-      "properties": {
-        "ruleId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "title": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 140
-        },
-        "content": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 2000
-        },
-        "category": {
-          "type": "string",
-          "enum": ["rate_card", "refund", "sla", "scope"]
-        },
-        "ownerName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 120
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["ruleId", "ownerId", "title", "content", "category", "ownerName", "createdAt", "updatedAt"]
-    },
-    "ProjectSchedule": {
-      "title": "ProjectSchedule",
-      "description": "User-owned project or client task with status (Pending, Working, Done) and optional due date.",
-      "type": "object",
-      "properties": {
-        "scheduleId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "title": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 160
-        },
-        "status": {
-          "type": "string",
-          "enum": ["Pending", "Working", "Done", "In Progress", "Scheduled", "Blocked", "Review"]
-        },
-        "approvedDueDate": {
-          "type": "string",
-          "minLength": 10,
-          "maxLength": 10,
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
-        },
-        "clientName": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 160
-        },
-        "notes": {
+        "achievements": {
           "type": "string",
           "minLength": 0,
           "maxLength": 2000
         },
+        "goals": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "links": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600
+        },
+        "tonePreference": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -196,14 +111,14 @@
           "format": "date-time"
         }
       },
-      "required": ["scheduleId", "ownerId", "title", "status", "approvedDueDate", "createdAt", "updatedAt"]
+      "required": ["profileId", "ownerId", "fullName", "bio", "createdAt", "updatedAt"]
     },
-    "BusinessProduct": {
-      "title": "BusinessProduct",
-      "description": "User-owned product or service catalog entry with price, availability, and details used by the assistant agent.",
+    "AgentConfig": {
+      "title": "AgentConfig",
+      "description": "User preferences for single-AI vs dual-AI (Scout + Writer) outreach orchestration and accessible models.",
       "type": "object",
       "properties": {
-        "productId": {
+        "configId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 64,
@@ -214,30 +129,228 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["single", "dual"]
+        },
+        "primaryModel": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        },
+        "scoutModel": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        },
+        "writerModel": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        },
+        "defaultLeadCount": {
+          "type": "number"
+        },
+        "dailySendLimit": {
+          "type": "number"
+        },
+        "autoIncludeSignature": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "configId",
+        "ownerId",
+        "mode",
+        "primaryModel",
+        "scoutModel",
+        "writerModel",
+        "defaultLeadCount",
+        "dailySendLimit",
+        "autoIncludeSignature",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OutreachCampaign": {
+      "title": "OutreachCampaign",
+      "description": "A user-launched outreach campaign prompt and model execution metadata.",
+      "type": "object",
+      "properties": {
+        "campaignId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "targetAudience": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["single", "dual"]
+        },
+        "scoutModel": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        },
+        "writerModel": {
+          "type": "string",
+          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+        },
+        "leadCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "campaignId",
+        "ownerId",
+        "prompt",
+        "mode",
+        "scoutModel",
+        "writerModel",
+        "leadCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OutreachLead": {
+      "title": "OutreachLead",
+      "description": "Discovered or manually added recipient (professor, researcher, founder, mentor) with tailored cold email draft and source citations.",
+      "type": "object",
+      "properties": {
+        "leadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "campaignId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
         },
         "name": {
           "type": "string",
           "minLength": 1,
           "maxLength": 140
         },
-        "price": {
+        "role": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 80
+          "minLength": 0,
+          "maxLength": 160
         },
-        "availability": {
+        "organization": {
           "type": "string",
-          "enum": ["in_stock", "pre_order", "custom_quote", "unavailable"]
+          "minLength": 0,
+          "maxLength": 160
         },
-        "category": {
+        "email": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 80
+          "minLength": 0,
+          "maxLength": 200
         },
-        "description": {
+        "emailVerifiedFromSource": {
+          "type": "boolean"
+        },
+        "focusArea": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 2000
+          "minLength": 0,
+          "maxLength": 400
+        },
+        "matchReason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600
+        },
+        "sourceUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "sourceTitle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "sources": {
+          "type": "array"
+        },
+        "draftSubject": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "draftBody": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 5000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["discovered", "draft_ready", "gmail_draft", "sent", "replied", "skipped"]
+        },
+        "slopPassed": {
+          "type": "boolean"
+        },
+        "slopHits": {
+          "type": "number"
+        },
+        "wordCount": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "sentAt": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "gmailMessageId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "gmailDraftId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
         },
         "createdAt": {
           "type": "string",
@@ -248,14 +361,25 @@
           "format": "date-time"
         }
       },
-      "required": ["productId", "ownerId", "name", "price", "availability", "category", "description", "createdAt", "updatedAt"]
+      "required": [
+        "leadId",
+        "ownerId",
+        "name",
+        "status",
+        "emailVerifiedFromSource",
+        "slopPassed",
+        "slopHits",
+        "wordCount",
+        "createdAt",
+        "updatedAt"
+      ]
     },
-    "ApprovedReplyRecord": {
-      "title": "ApprovedReplyRecord",
-      "description": "Persisted history of approved and sent replies for a user.",
+    "OutreachLog": {
+      "title": "OutreachLog",
+      "description": "Immutable record of sent, drafted, or copied outreach messages.",
       "type": "object",
       "properties": {
-        "approvalId": {
+        "logId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 64,
@@ -267,28 +391,123 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "channel": {
+        "leadId": {
           "type": "string",
-          "enum": ["email", "message"]
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "recipientEmail": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "recipientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
         },
         "subject": {
           "type": "string",
           "minLength": 1,
           "maxLength": 240
         },
-        "replyText": {
+        "action": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 2500
+          "enum": ["sent", "gmail_draft", "copied"]
         },
-        "managerSigner": {
+        "modelUsed": {
           "type": "string",
-          "maxLength": 120
+          "minLength": 0,
+          "maxLength": 80
         },
         "createdAt": {
           "type": "string",
           "format": "date-time"
         }
+      },
+      "required": ["logId", "ownerId", "recipientName", "subject", "action", "createdAt"]
+    },
+    "BusinessProfile": {
+      "title": "BusinessProfile",
+      "description": "Legacy business profile retained for backward compatibility.",
+      "type": "object",
+      "properties": {
+        "profileId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "companyName": { "type": "string", "minLength": 0, "maxLength": 140 },
+        "tagline": { "type": "string", "minLength": 0, "maxLength": 240 },
+        "aboutText": { "type": "string", "minLength": 0, "maxLength": 4000 },
+        "servicesOverview": { "type": "string", "minLength": 0, "maxLength": 2000 },
+        "workingHours": { "type": "string", "minLength": 0, "maxLength": 240 },
+        "contactInfo": { "type": "string", "minLength": 0, "maxLength": 400 },
+        "toneNotes": { "type": "string", "minLength": 0, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["profileId", "ownerId", "companyName", "aboutText", "createdAt", "updatedAt"]
+    },
+    "BusinessRule": {
+      "title": "BusinessRule",
+      "description": "Legacy rule retained for backward compatibility.",
+      "type": "object",
+      "properties": {
+        "ruleId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "category": { "type": "string", "enum": ["rate_card", "refund", "sla", "scope"] },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ruleId", "ownerId", "title", "content", "category", "ownerName", "createdAt", "updatedAt"]
+    },
+    "ProjectSchedule": {
+      "title": "ProjectSchedule",
+      "description": "Legacy project schedule retained for backward compatibility.",
+      "type": "object",
+      "properties": {
+        "scheduleId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["Pending", "Working", "Done", "In Progress", "Scheduled", "Blocked", "Review"] },
+        "approvedDueDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "clientName": { "type": "string", "minLength": 0, "maxLength": 160 },
+        "notes": { "type": "string", "minLength": 0, "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["scheduleId", "ownerId", "title", "status", "approvedDueDate", "createdAt", "updatedAt"]
+    },
+    "BusinessProduct": {
+      "title": "BusinessProduct",
+      "description": "Legacy product catalog retained for backward compatibility.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "price": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "availability": { "type": "string", "enum": ["in_stock", "pre_order", "custom_quote", "unavailable"] },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "ownerId", "name", "price", "availability", "category", "description", "createdAt", "updatedAt"]
+    },
+    "ApprovedReplyRecord": {
+      "title": "ApprovedReplyRecord",
+      "description": "Legacy approved reply log retained for backward compatibility.",
+      "type": "object",
+      "properties": {
+        "approvalId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["email", "message"] },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "replyText": { "type": "string", "minLength": 1, "maxLength": 2500 },
+        "managerSigner": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["approvalId", "ownerId", "channel", "subject", "replyText", "managerSigner", "createdAt"]
     }
@@ -298,25 +517,45 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user profile isolated by Firebase Auth UID."
     },
+    "/users/{userId}/profile/{profileId}": {
+      "schema": { "$ref": "#/entities/OutreachProfile" },
+      "description": "Persistent user memory used by Scout & Writer AI agents and editable via natural-language chat."
+    },
+    "/users/{userId}/agentConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AgentConfig" },
+      "description": "Single vs Dual AI configuration and model preferences."
+    },
+    "/users/{userId}/campaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/OutreachCampaign" },
+      "description": "Saved outreach campaigns launched by the user."
+    },
+    "/users/{userId}/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/OutreachLead" },
+      "description": "Discovered and manual outreach contacts with drafts, sources, and send status."
+    },
+    "/users/{userId}/outreachLogs/{logId}": {
+      "schema": { "$ref": "#/entities/OutreachLog" },
+      "description": "Immutable history of drafted, copied, and sent outreach emails."
+    },
     "/users/{userId}/business/{profileId}": {
       "schema": { "$ref": "#/entities/BusinessProfile" },
-      "description": "User's business description, services overview, hours, and communication tone notes."
+      "description": "Legacy business profile."
     },
     "/users/{userId}/rules/{ruleId}": {
       "schema": { "$ref": "#/entities/BusinessRule" },
-      "description": "User's persisted business rules and rate cards."
+      "description": "Legacy business rules."
     },
     "/users/{userId}/schedules/{scheduleId}": {
       "schema": { "$ref": "#/entities/ProjectSchedule" },
-      "description": "User's persisted projects and delivery deadlines."
+      "description": "Legacy projects and delivery deadlines."
     },
     "/users/{userId}/products/{productId}": {
       "schema": { "$ref": "#/entities/BusinessProduct" },
-      "description": "User's persisted business products, prices, and info."
+      "description": "Legacy products catalog."
     },
     "/users/{userId}/approvals/{approvalId}": {
       "schema": { "$ref": "#/entities/ApprovedReplyRecord" },
-      "description": "User's approved and sent reply history."
+      "description": "Legacy approved reply log."
     }
   }
 }

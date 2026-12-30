@@ -4,11 +4,141 @@ export type ChannelId = 'email' | 'message';
 
 export type ToneProfile = 'direct' | 'warm-firm';
 
+export type AccessibleModelId =
+  | 'gemini-helium'
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.5-flash-lite';
+
+export type AgentMode = 'single' | 'dual';
+
+export type LeadStatus =
+  | 'discovered'
+  | 'draft_ready'
+  | 'gmail_draft'
+  | 'sent'
+  | 'replied'
+  | 'skipped';
+
+export interface SourceCitation {
+  title: string;
+  url: string;
+}
+
+export interface AgentConfig {
+  mode: AgentMode;
+  primaryModel: AccessibleModelId;
+  scoutModel: AccessibleModelId;
+  writerModel: AccessibleModelId;
+  defaultLeadCount: number;
+  dailySendLimit: number;
+  autoIncludeSignature: boolean;
+  updatedAt: string;
+}
+
+export interface ServerAiStatus {
+  primaryKeyConfigured: boolean;
+  scoutKeyConfigured: boolean;
+  models: Array<{
+    id: AccessibleModelId;
+    label: string;
+    tier: 'free';
+    strength: string;
+    supportsSearch: boolean;
+  }>;
+}
+
+export interface OutreachProfile {
+  fullName: string;
+  headline: string;
+  bio: string;
+  education: string;
+  skills: string;
+  achievements: string;
+  goals: string;
+  links: string;
+  tonePreference: string;
+  signature: string;
+  updatedAt: string;
+}
+
+export type ProfileEditableField = Exclude<keyof OutreachProfile, 'updatedAt'>;
+
+export interface ProfileUpdateProposal {
+  assistantMessage: string;
+  changesSummary: string[];
+  updatedFields: Partial<Record<ProfileEditableField, string>>;
+}
+
+export interface OutreachLead {
+  leadId: string;
+  campaignId: string;
+  name: string;
+  role: string;
+  organization: string;
+  email: string;
+  emailVerifiedFromSource: boolean;
+  focusArea: string;
+  matchReason: string;
+  sourceUrl: string;
+  sourceTitle: string;
+  sources: SourceCitation[];
+  draftSubject: string;
+  draftBody: string;
+  status: LeadStatus;
+  slopPassed: boolean;
+  slopHits: number;
+  wordCount: number;
+  notes: string;
+  sentAt: string;
+  gmailMessageId: string;
+  gmailDraftId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutreachCampaign {
+  campaignId: string;
+  prompt: string;
+  targetAudience: string;
+  mode: AgentMode;
+  scoutModel: AccessibleModelId;
+  writerModel: AccessibleModelId;
+  leadCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutreachLogEntry {
+  logId: string;
+  leadId: string;
+  recipientEmail: string;
+  recipientName: string;
+  subject: string;
+  action: 'sent' | 'gmail_draft' | 'copied';
+  modelUsed: string;
+  createdAt: string;
+}
+
+export interface SlopMetrics {
+  wordCount: number;
+  sentenceCount: number;
+  fleschKincaidGrade: number;
+  tier1Hits: string[];
+  tier2Hits: string[];
+  fillerHits: string[];
+  openerHits: string[];
+  negativeParallelismHits: string[];
+  commitmentTokens: string[];
+  passed: boolean;
+  rewrittenDeterministically: boolean;
+  latencyMs: number;
+}
+
+// Legacy compatibility types for existing server modules/routes
 export type CommitmentType = 'DEADLINE' | 'RATE' | 'DELIVERABLE' | 'GUARANTEE' | 'REFUND' | 'SCOPE';
-
 export type JudgeVerdict = 'CLEAN' | 'NEEDS_APPROVAL' | 'CONTRADICTION';
-
 export type ProjectStatus = 'Pending' | 'Working' | 'Done';
+export type ProductAvailability = 'in_stock' | 'pre_order' | 'custom_quote' | 'unavailable';
 
 export interface BusinessProfile {
   companyName: string;
@@ -31,8 +161,6 @@ export interface PolicyDocument {
   category: 'rate_card' | 'refund' | 'sla' | 'scope';
   content: string;
 }
-
-export type ProductAvailability = 'in_stock' | 'pre_order' | 'custom_quote' | 'unavailable';
 
 export interface ProductItem {
   product_id: string;
@@ -79,21 +207,6 @@ export interface PiiScrubResult {
   maskedCount: number;
   maskedTypes: string[];
   promptHash: string;
-}
-
-export interface SlopMetrics {
-  wordCount: number;
-  sentenceCount: number;
-  fleschKincaidGrade: number;
-  tier1Hits: string[];
-  tier2Hits: string[];
-  fillerHits: string[];
-  openerHits: string[];
-  negativeParallelismHits: string[];
-  commitmentTokens: string[];
-  passed: boolean;
-  rewrittenDeterministically: boolean;
-  latencyMs: number;
 }
 
 export interface ExtractedClaim {

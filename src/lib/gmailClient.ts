@@ -474,3 +474,70 @@ export async function createGmailDraft(
     lang
   );
 }
+
+const OUTREACH_EMAIL_REGEX = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
+
+function buildOutreachRawMessage(params: {
+  to: string;
+  subject: string;
+  body: string;
+}): string {
+  const cleanTo = sanitizeHeaderValue(params.to);
+  if (!OUTREACH_EMAIL_REGEX.test(cleanTo)) {
+    throw new Error('Valid recipient email address is required.');
+  }
+  const cleanSubject = sanitizeHeaderValue(params.subject || 'Quick question').replace(/^re:\s*/i, '').trim() || 'Quick question';
+  const headers = [
+    `To: ${cleanTo}`,
+    `Subject: ${cleanSubject}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+  ];
+  const mimeMessage = `${headers.join('\r\n')}\r\n\r\n${params.body.trim()}`;
+  return encodeBase64Url(mimeMessage);
+}
+
+export async function sendGmailOutreach(
+  accessToken: string,
+  params: {
+    to: string;
+    subject: string;
+    body: string;
+  },
+  lang: AppLang = 'en'
+): Promise<{ id: string; threadId: string }> {
+  const raw = buildOutreachRawMessage(params);
+  return gmailFetch<{ id: string; threadId: string }>(
+    'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ raw }),
+    },
+    lang
+  );
+}
+
+export async function createGmailOutreachDraft(
+  accessToken: string,
+  params: {
+    to: string;
+    subject: string;
+    body: string;
+  },
+  lang: AppLang = 'en'
+): Promise<{ id: string }> {
+  const raw = buildOutreachRawMessage(params);
+  return gmailFetch<{ id: string }>(
+    'https://gmail.googleapis.com/gmail/v1/users/me/drafts',
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        message: { raw },
+      }),
+    },
+    lang
+  );
+}
+

@@ -36,6 +36,10 @@ service cloud.firestore {
       return isEmailVerified() && request.auth.uid == userId;
     }
 
+    function isAccessibleModel(m) {
+      return m in ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+    }
+
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'displayName', 'email', 'gmailConnected', 'createdAt', 'updatedAt'])
@@ -54,18 +58,21 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidBusinessProfile(data, userId, profileId) {
-      return data.keys().hasAll(['profileId', 'ownerId', 'companyName', 'aboutText', 'createdAt', 'updatedAt'])
+    function isValidOutreachProfile(data, userId, profileId) {
+      return data.keys().hasAll(['profileId', 'ownerId', 'fullName', 'bio', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'profileId',
           'ownerId',
-          'companyName',
-          'tagline',
-          'aboutText',
-          'servicesOverview',
-          'workingHours',
-          'contactInfo',
-          'toneNotes',
+          'fullName',
+          'headline',
+          'bio',
+          'education',
+          'skills',
+          'achievements',
+          'goals',
+          'links',
+          'tonePreference',
+          'signature',
           'createdAt',
           'updatedAt'
         ])
@@ -76,123 +83,281 @@ service cloud.firestore {
         && data.ownerId == userId
         && data.ownerId == request.auth.uid
         && isValidId(data.ownerId)
-        && data.companyName is string
-        && data.companyName.size() <= 140
+        && data.fullName is string && data.fullName.size() <= 120
+        && (!('headline' in data) || (data.headline is string && data.headline.size() <= 200))
+        && data.bio is string && data.bio.size() <= 4000
+        && (!('education' in data) || (data.education is string && data.education.size() <= 500))
+        && (!('skills' in data) || (data.skills is string && data.skills.size() <= 1000))
+        && (!('achievements' in data) || (data.achievements is string && data.achievements.size() <= 2000))
+        && (!('goals' in data) || (data.goals is string && data.goals.size() <= 1000))
+        && (!('links' in data) || (data.links is string && data.links.size() <= 600))
+        && (!('tonePreference' in data) || (data.tonePreference is string && data.tonePreference.size() <= 600))
+        && (!('signature' in data) || (data.signature is string && data.signature.size() <= 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentConfig(data, userId, configId) {
+      return data.keys().hasAll([
+          'configId',
+          'ownerId',
+          'mode',
+          'primaryModel',
+          'scoutModel',
+          'writerModel',
+          'defaultLeadCount',
+          'dailySendLimit',
+          'autoIncludeSignature',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId',
+          'ownerId',
+          'mode',
+          'primaryModel',
+          'scoutModel',
+          'writerModel',
+          'defaultLeadCount',
+          'dailySendLimit',
+          'autoIncludeSignature',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.configId is string
+        && data.configId == configId
+        && isValidSubId(data.configId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.mode in ['single', 'dual']
+        && isAccessibleModel(data.primaryModel)
+        && isAccessibleModel(data.scoutModel)
+        && isAccessibleModel(data.writerModel)
+        && data.defaultLeadCount is number && data.defaultLeadCount >= 1 && data.defaultLeadCount <= 10
+        && data.dailySendLimit is number && data.dailySendLimit >= 1 && data.dailySendLimit <= 100
+        && data.autoIncludeSignature is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOutreachCampaign(data, userId, campaignId) {
+      return data.keys().hasAll([
+          'campaignId',
+          'ownerId',
+          'prompt',
+          'mode',
+          'scoutModel',
+          'writerModel',
+          'leadCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'campaignId',
+          'ownerId',
+          'prompt',
+          'targetAudience',
+          'mode',
+          'scoutModel',
+          'writerModel',
+          'leadCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.campaignId is string
+        && data.campaignId == campaignId
+        && isValidSubId(data.campaignId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 2000
+        && (!('targetAudience' in data) || (data.targetAudience is string && data.targetAudience.size() <= 200))
+        && data.mode in ['single', 'dual']
+        && isAccessibleModel(data.scoutModel)
+        && isAccessibleModel(data.writerModel)
+        && data.leadCount is number && data.leadCount >= 0 && data.leadCount <= 50
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSourcesList(sources) {
+      return sources is list
+        && sources.size() <= 8
+        && (sources.size() == 0 || (sources[0] is map && sources[0].url is string && sources[0].url.size() <= 500));
+    }
+
+    function isValidOutreachLead(data, userId, leadId) {
+      return data.keys().hasAll([
+          'leadId',
+          'ownerId',
+          'name',
+          'status',
+          'emailVerifiedFromSource',
+          'slopPassed',
+          'slopHits',
+          'wordCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'leadId',
+          'ownerId',
+          'campaignId',
+          'name',
+          'role',
+          'organization',
+          'email',
+          'emailVerifiedFromSource',
+          'focusArea',
+          'matchReason',
+          'sourceUrl',
+          'sourceTitle',
+          'sources',
+          'draftSubject',
+          'draftBody',
+          'status',
+          'slopPassed',
+          'slopHits',
+          'wordCount',
+          'notes',
+          'sentAt',
+          'gmailMessageId',
+          'gmailDraftId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.leadId is string
+        && data.leadId == leadId
+        && isValidSubId(data.leadId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && (!('campaignId' in data) || (data.campaignId is string && data.campaignId.size() <= 64))
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && (!('role' in data) || (data.role is string && data.role.size() <= 160))
+        && (!('organization' in data) || (data.organization is string && data.organization.size() <= 160))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && data.emailVerifiedFromSource is bool
+        && (!('focusArea' in data) || (data.focusArea is string && data.focusArea.size() <= 400))
+        && (!('matchReason' in data) || (data.matchReason is string && data.matchReason.size() <= 600))
+        && (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 500))
+        && (!('sourceTitle' in data) || (data.sourceTitle is string && data.sourceTitle.size() <= 200))
+        && (!('sources' in data) || isValidSourcesList(data.sources))
+        && (!('draftSubject' in data) || (data.draftSubject is string && data.draftSubject.size() <= 240))
+        && (!('draftBody' in data) || (data.draftBody is string && data.draftBody.size() <= 5000))
+        && data.status in ['discovered', 'draft_ready', 'gmail_draft', 'sent', 'replied', 'skipped']
+        && data.slopPassed is bool
+        && data.slopHits is number && data.slopHits >= 0 && data.slopHits <= 200
+        && data.wordCount is number && data.wordCount >= 0 && data.wordCount <= 5000
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && (!('sentAt' in data) || (data.sentAt is string && data.sentAt.size() <= 64))
+        && (!('gmailMessageId' in data) || (data.gmailMessageId is string && data.gmailMessageId.size() <= 120))
+        && (!('gmailDraftId' in data) || (data.gmailDraftId is string && data.gmailDraftId.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOutreachLog(data, userId, logId) {
+      return data.keys().hasAll(['logId', 'ownerId', 'recipientName', 'subject', 'action', 'createdAt'])
+        && data.keys().hasOnly([
+          'logId',
+          'ownerId',
+          'leadId',
+          'recipientEmail',
+          'recipientName',
+          'subject',
+          'action',
+          'modelUsed',
+          'createdAt'
+        ])
+        && data.logId is string
+        && data.logId == logId
+        && isValidSubId(data.logId)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && (!('leadId' in data) || (data.leadId is string && data.leadId.size() <= 64))
+        && (!('recipientEmail' in data) || (data.recipientEmail is string && data.recipientEmail.size() <= 200))
+        && data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 140
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240
+        && data.action in ['sent', 'gmail_draft', 'copied']
+        && (!('modelUsed' in data) || (data.modelUsed is string && data.modelUsed.size() <= 80))
+        && data.createdAt is timestamp;
+    }
+
+    // Legacy validators retained for existing collections
+    function isValidBusinessProfile(data, userId, profileId) {
+      return data.keys().hasAll(['profileId', 'ownerId', 'companyName', 'aboutText', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'profileId', 'ownerId', 'companyName', 'tagline', 'aboutText',
+          'servicesOverview', 'workingHours', 'contactInfo', 'toneNotes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.profileId is string && data.profileId == profileId && isValidSubId(data.profileId)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.companyName is string && data.companyName.size() <= 140
         && (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 240))
-        && data.aboutText is string
-        && data.aboutText.size() <= 4000
+        && data.aboutText is string && data.aboutText.size() <= 4000
         && (!('servicesOverview' in data) || (data.servicesOverview is string && data.servicesOverview.size() <= 2000))
         && (!('workingHours' in data) || (data.workingHours is string && data.workingHours.size() <= 240))
         && (!('contactInfo' in data) || (data.contactInfo is string && data.contactInfo.size() <= 400))
         && (!('toneNotes' in data) || (data.toneNotes is string && data.toneNotes.size() <= 1000))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.createdAt is timestamp && data.updatedAt is timestamp;
     }
 
     function isValidRule(data, userId, ruleId) {
       return data.keys().hasAll(['ruleId', 'ownerId', 'title', 'content', 'category', 'ownerName', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['ruleId', 'ownerId', 'title', 'content', 'category', 'ownerName', 'createdAt', 'updatedAt'])
-        && data.ruleId is string
-        && data.ruleId == ruleId
-        && isValidSubId(data.ruleId)
-        && data.ownerId is string
-        && data.ownerId == userId
-        && data.ownerId == request.auth.uid
-        && isValidId(data.ownerId)
-        && data.title is string
-        && data.title.size() >= 1
-        && data.title.size() <= 140
-        && data.content is string
-        && data.content.size() >= 1
-        && data.content.size() <= 2000
+        && data.ruleId is string && data.ruleId == ruleId && isValidSubId(data.ruleId)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 2000
         && data.category in ['rate_card', 'refund', 'sla', 'scope']
-        && data.ownerName is string
-        && data.ownerName.size() >= 1
-        && data.ownerName.size() <= 120
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
+        && data.createdAt is timestamp && data.updatedAt is timestamp;
     }
 
     function isValidSchedule(data, userId, scheduleId) {
       return data.keys().hasAll(['scheduleId', 'ownerId', 'title', 'status', 'approvedDueDate', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly([
-          'scheduleId',
-          'ownerId',
-          'title',
-          'status',
-          'approvedDueDate',
-          'clientName',
-          'notes',
-          'createdAt',
-          'updatedAt'
-        ])
-        && data.scheduleId is string
-        && data.scheduleId == scheduleId
-        && isValidSubId(data.scheduleId)
-        && data.ownerId is string
-        && data.ownerId == userId
-        && data.ownerId == request.auth.uid
-        && isValidId(data.ownerId)
-        && data.title is string
-        && data.title.size() >= 1
-        && data.title.size() <= 160
+        && data.keys().hasOnly(['scheduleId', 'ownerId', 'title', 'status', 'approvedDueDate', 'clientName', 'notes', 'createdAt', 'updatedAt'])
+        && data.scheduleId is string && data.scheduleId == scheduleId && isValidSubId(data.scheduleId)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
         && data.status in ['Pending', 'Working', 'Done', 'In Progress', 'Scheduled', 'Blocked', 'Review']
-        && data.approvedDueDate is string
-        && data.approvedDueDate.size() == 10
-        && data.approvedDueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.approvedDueDate is string && data.approvedDueDate.size() == 10 && data.approvedDueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
         && (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 160))
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.createdAt is timestamp && data.updatedAt is timestamp;
     }
 
     function isValidApproval(data, userId, approvalId) {
       return data.keys().hasAll(['approvalId', 'ownerId', 'channel', 'subject', 'replyText', 'managerSigner', 'createdAt'])
         && data.keys().hasOnly(['approvalId', 'ownerId', 'channel', 'subject', 'replyText', 'managerSigner', 'createdAt'])
-        && data.approvalId is string
-        && data.approvalId == approvalId
-        && isValidSubId(data.approvalId)
-        && data.ownerId is string
-        && data.ownerId == userId
-        && data.ownerId == request.auth.uid
-        && isValidId(data.ownerId)
+        && data.approvalId is string && data.approvalId == approvalId && isValidSubId(data.approvalId)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
         && data.channel in ['email', 'message']
-        && data.subject is string
-        && data.subject.size() >= 1
-        && data.subject.size() <= 240
-        && data.replyText is string
-        && data.replyText.size() >= 1
-        && data.replyText.size() <= 2500
-        && data.managerSigner is string
-        && data.managerSigner.size() <= 120
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240
+        && data.replyText is string && data.replyText.size() >= 1 && data.replyText.size() <= 2500
+        && data.managerSigner is string && data.managerSigner.size() <= 120
         && data.createdAt is timestamp;
     }
 
     function isValidProduct(data, userId, productId) {
       return data.keys().hasAll(['productId', 'ownerId', 'name', 'price', 'availability', 'category', 'description', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['productId', 'ownerId', 'name', 'price', 'availability', 'category', 'description', 'createdAt', 'updatedAt'])
-        && data.productId is string
-        && data.productId == productId
-        && isValidSubId(data.productId)
-        && data.ownerId is string
-        && data.ownerId == userId
-        && data.ownerId == request.auth.uid
-        && isValidId(data.ownerId)
-        && data.name is string
-        && data.name.size() >= 1
-        && data.name.size() <= 140
-        && data.price is string
-        && data.price.size() >= 1
-        && data.price.size() <= 80
+        && data.productId is string && data.productId == productId && isValidSubId(data.productId)
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.price is string && data.price.size() >= 1 && data.price.size() <= 80
         && data.availability in ['in_stock', 'pre_order', 'custom_quote', 'unavailable']
-        && data.category is string
-        && data.category.size() >= 1
-        && data.category.size() <= 80
-        && data.description is string
-        && data.description.size() >= 1
-        && data.description.size() <= 2000
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 2000
+        && data.createdAt is timestamp && data.updatedAt is timestamp;
     }
 
     match /users/{userId} {
@@ -212,29 +377,23 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow delete: if false;
 
-      match /business/{profileId} {
+      match /profile/{profileId} {
         allow get: if isValidId(userId) && isValidSubId(profileId) && isVerifiedOwner(userId);
         allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isValidId(userId)
           && isValidSubId(profileId)
           && isVerifiedOwner(userId)
+          && isValidOutreachProfile(incoming(), userId, profileId)
           && exists(/databases/$(database)/documents/users/$(userId))
-          && isValidBusinessProfile(incoming(), userId, profileId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId)
           && isValidSubId(profileId)
           && isVerifiedOwner(userId)
-          && isValidBusinessProfile(incoming(), userId, profileId)
+          && isValidOutreachProfile(incoming(), userId, profileId)
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'companyName',
-            'tagline',
-            'aboutText',
-            'servicesOverview',
-            'workingHours',
-            'contactInfo',
-            'toneNotes',
-            'updatedAt'
+            'fullName', 'headline', 'bio', 'education', 'skills',
+            'achievements', 'goals', 'links', 'tonePreference', 'signature', 'updatedAt'
           ])
           && incoming().profileId == existing().profileId
           && incoming().ownerId == existing().ownerId
@@ -243,80 +402,161 @@ service cloud.firestore {
         allow delete: if isValidId(userId) && isValidSubId(profileId) && isVerifiedOwner(userId);
       }
 
-      match /rules/{ruleId} {
-        allow get: if isValidId(userId) && isValidSubId(ruleId) && isVerifiedOwner(userId);
+      match /agentConfig/{configId} {
+        allow get: if isValidId(userId) && isValidSubId(configId) && isVerifiedOwner(userId);
         allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
         allow create: if isValidId(userId)
-          && isValidSubId(ruleId)
+          && isValidSubId(configId)
           && isVerifiedOwner(userId)
+          && isValidAgentConfig(incoming(), userId, configId)
           && exists(/databases/$(database)/documents/users/$(userId))
-          && isValidRule(incoming(), userId, ruleId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId)
-          && isValidSubId(ruleId)
+          && isValidSubId(configId)
           && isVerifiedOwner(userId)
-          && isValidRule(incoming(), userId, ruleId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'ownerName', 'updatedAt'])
-          && incoming().ruleId == existing().ruleId
+          && isValidAgentConfig(incoming(), userId, configId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'mode', 'primaryModel', 'scoutModel', 'writerModel',
+            'defaultLeadCount', 'dailySendLimit', 'autoIncludeSignature', 'updatedAt'
+          ])
+          && incoming().configId == existing().configId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(configId) && isVerifiedOwner(userId);
+      }
+
+      match /campaigns/{campaignId} {
+        allow get: if isValidId(userId) && isValidSubId(campaignId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(campaignId)
+          && isVerifiedOwner(userId)
+          && isValidOutreachCampaign(incoming(), userId, campaignId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidSubId(campaignId)
+          && isVerifiedOwner(userId)
+          && isValidOutreachCampaign(incoming(), userId, campaignId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'prompt', 'targetAudience', 'leadCount', 'updatedAt'
+          ])
+          && incoming().campaignId == existing().campaignId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(campaignId) && isVerifiedOwner(userId);
+      }
+
+      match /leads/{leadId} {
+        allow get: if isValidId(userId) && isValidSubId(leadId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(leadId)
+          && isVerifiedOwner(userId)
+          && isValidOutreachLead(incoming(), userId, leadId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidSubId(leadId)
+          && isVerifiedOwner(userId)
+          && isValidOutreachLead(incoming(), userId, leadId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'role', 'organization', 'email', 'emailVerifiedFromSource',
+            'focusArea', 'matchReason', 'sourceUrl', 'sourceTitle', 'sources',
+            'draftSubject', 'draftBody', 'status', 'slopPassed', 'slopHits',
+            'wordCount', 'notes', 'sentAt', 'gmailMessageId', 'gmailDraftId', 'updatedAt'
+          ])
+          && incoming().leadId == existing().leadId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(leadId) && isVerifiedOwner(userId);
+      }
+
+      match /outreachLogs/{logId} {
+        allow get: if isValidId(userId) && isValidSubId(logId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(logId)
+          && isVerifiedOwner(userId)
+          && isValidOutreachLog(incoming(), userId, logId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /business/{profileId} {
+        allow get: if isValidId(userId) && isValidSubId(profileId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidSubId(profileId) && isVerifiedOwner(userId)
+          && isValidBusinessProfile(incoming(), userId, profileId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidSubId(profileId) && isVerifiedOwner(userId)
+          && isValidBusinessProfile(incoming(), userId, profileId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'tagline', 'aboutText', 'servicesOverview', 'workingHours', 'contactInfo', 'toneNotes', 'updatedAt'])
+          && incoming().profileId == existing().profileId && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(profileId) && isVerifiedOwner(userId);
+      }
+
+      match /rules/{ruleId} {
+        allow get: if isValidId(userId) && isValidSubId(ruleId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidSubId(ruleId) && isVerifiedOwner(userId)
+          && isValidRule(incoming(), userId, ruleId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidSubId(ruleId) && isVerifiedOwner(userId)
+          && isValidRule(incoming(), userId, ruleId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'ownerName', 'updatedAt'])
+          && incoming().ruleId == existing().ruleId && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
         allow delete: if isValidId(userId) && isValidSubId(ruleId) && isVerifiedOwner(userId);
       }
 
       match /schedules/{scheduleId} {
         allow get: if isValidId(userId) && isValidSubId(scheduleId) && isVerifiedOwner(userId);
         allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
-        allow create: if isValidId(userId)
-          && isValidSubId(scheduleId)
-          && isVerifiedOwner(userId)
-          && exists(/databases/$(database)/documents/users/$(userId))
+        allow create: if isValidId(userId) && isValidSubId(scheduleId) && isVerifiedOwner(userId)
           && isValidSchedule(incoming(), userId, scheduleId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
-        allow update: if isValidId(userId)
-          && isValidSubId(scheduleId)
-          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidSubId(scheduleId) && isVerifiedOwner(userId)
           && isValidSchedule(incoming(), userId, scheduleId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'approvedDueDate', 'clientName', 'notes', 'updatedAt'])
-          && incoming().scheduleId == existing().scheduleId
-          && incoming().ownerId == existing().ownerId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time;
+          && incoming().scheduleId == existing().scheduleId && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
         allow delete: if isValidId(userId) && isValidSubId(scheduleId) && isVerifiedOwner(userId);
       }
 
       match /products/{productId} {
         allow get: if isValidId(userId) && isValidSubId(productId) && isVerifiedOwner(userId);
         allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
-        allow create: if isValidId(userId)
-          && isValidSubId(productId)
-          && isVerifiedOwner(userId)
-          && exists(/databases/$(database)/documents/users/$(userId))
+        allow create: if isValidId(userId) && isValidSubId(productId) && isVerifiedOwner(userId)
           && isValidProduct(incoming(), userId, productId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
-        allow update: if isValidId(userId)
-          && isValidSubId(productId)
-          && isVerifiedOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidSubId(productId) && isVerifiedOwner(userId)
           && isValidProduct(incoming(), userId, productId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'price', 'availability', 'category', 'description', 'updatedAt'])
-          && incoming().productId == existing().productId
-          && incoming().ownerId == existing().ownerId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time;
+          && incoming().productId == existing().productId && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
         allow delete: if isValidId(userId) && isValidSubId(productId) && isVerifiedOwner(userId);
       }
 
       match /approvals/{approvalId} {
         allow get: if isValidId(userId) && isValidSubId(approvalId) && isVerifiedOwner(userId);
         allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
-        allow create: if isValidId(userId)
-          && isValidSubId(approvalId)
-          && isVerifiedOwner(userId)
-          && exists(/databases/$(database)/documents/users/$(userId))
+        allow create: if isValidId(userId) && isValidSubId(approvalId) && isVerifiedOwner(userId)
           && isValidApproval(incoming(), userId, approvalId)
+          && exists(/databases/$(database)/documents/users/$(userId))
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if false;

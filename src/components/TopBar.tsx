@@ -1,17 +1,16 @@
 import React from 'react';
 import type { User } from 'firebase/auth';
 import {
-  FolderKanban,
   LogOut,
-  Mail,
-  MessageSquare,
-  Package,
-  ShieldCheck,
+  Send,
+  SlidersHorizontal,
+  UserCircle2,
+  Users,
 } from 'lucide-react';
 import { LanguageToggle, tr, useI18n } from '../lib/i18n.tsx';
 import { GoogleSignInButton } from './GoogleSignInButton.tsx';
 
-export type ActiveTab = 'email' | 'message' | 'products' | 'projects' | 'rules';
+export type ActiveTab = 'studio' | 'contacts' | 'profile' | 'agents';
 
 interface TopBarProps {
   user: User | null;
@@ -20,6 +19,7 @@ interface TopBarProps {
   onSignIn: () => void;
   onSignOut: () => void;
   signingIn?: boolean;
+  contactsCount?: number;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -29,6 +29,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSignIn,
   onSignOut,
   signingIn = false,
+  contactsCount = 0,
 }) => {
   const { lang } = useI18n();
 
@@ -100,37 +101,33 @@ export const TopBar: React.FC<TopBarProps> = ({
     id: ActiveTab;
     label: string;
     mobileLabel: string;
+    count?: number;
     Icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
   }> = [
     {
-      id: 'email',
-      label: tr(lang, { en: 'Email Replies', ru: 'Ответы на письма', uz: 'Email javoblari' }),
-      mobileLabel: tr(lang, { en: 'Email', ru: 'Почта', uz: 'Email' }),
-      Icon: Mail,
+      id: 'studio',
+      label: tr(lang, { en: 'Studio', ru: 'Студия', uz: 'Studiya' }),
+      mobileLabel: tr(lang, { en: 'Studio', ru: 'Студия', uz: 'Studiya' }),
+      Icon: Send,
     },
     {
-      id: 'message',
-      label: tr(lang, { en: 'Quick Messages', ru: 'Быстрые сообщения', uz: 'Tezkor xabarlar' }),
-      mobileLabel: tr(lang, { en: 'Chats', ru: 'Чаты', uz: 'Chatlar' }),
-      Icon: MessageSquare,
+      id: 'contacts',
+      label: tr(lang, { en: 'Contacts', ru: 'Контакты', uz: 'Kontaktlar' }),
+      mobileLabel: tr(lang, { en: 'Contacts', ru: 'Контакты', uz: 'Kontaktlar' }),
+      count: contactsCount > 0 ? contactsCount : undefined,
+      Icon: Users,
     },
     {
-      id: 'products',
-      label: tr(lang, { en: 'Products', ru: 'Продукты', uz: 'Mahsulotlar' }),
-      mobileLabel: tr(lang, { en: 'Catalog', ru: 'Каталог', uz: 'Katalog' }),
-      Icon: Package,
+      id: 'profile',
+      label: tr(lang, { en: 'Profile', ru: 'Профиль', uz: 'Profil' }),
+      mobileLabel: tr(lang, { en: 'Profile', ru: 'Профиль', uz: 'Profil' }),
+      Icon: UserCircle2,
     },
     {
-      id: 'projects',
-      label: tr(lang, { en: 'Projects', ru: 'Проекты', uz: 'Loyihalar' }),
-      mobileLabel: tr(lang, { en: 'Projects', ru: 'Проекты', uz: 'Loyiha' }),
-      Icon: FolderKanban,
-    },
-    {
-      id: 'rules',
-      label: tr(lang, { en: 'Business & Rules', ru: 'Бизнес и правила', uz: 'Biznes va qoidalar' }),
-      mobileLabel: tr(lang, { en: 'Rules', ru: 'Правила', uz: 'Qoidalar' }),
-      Icon: ShieldCheck,
+      id: 'agents',
+      label: tr(lang, { en: 'AI Setup', ru: 'Настройка ИИ', uz: 'AI sozlama' }),
+      mobileLabel: tr(lang, { en: 'AI Setup', ru: 'ИИ', uz: 'AI' }),
+      Icon: SlidersHorizontal,
     },
   ];
 
@@ -140,7 +137,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div className="mx-auto flex h-13 max-w-6xl items-center justify-between gap-3 px-4 sm:h-auto sm:gap-8 sm:px-6 sm:py-3">
           <button
             type="button"
-            onClick={() => onSelectTab('email')}
+            onClick={() => onSelectTab('studio')}
             className="text-left text-base font-bold tracking-tight text-slate-950 whitespace-nowrap shrink-0 sm:text-lg"
           >
             CommitGuard
@@ -153,26 +150,34 @@ export const TopBar: React.FC<TopBarProps> = ({
               ru: 'Навигация по рабочему пространству',
               uz: 'Ish maydoni navigatsiyasi',
             })}
-            className="hidden md:flex items-center gap-6"
+            className="hidden md:flex items-center gap-7"
           >
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onSelectTab(item.id)}
-                className={`relative py-1 text-sm font-medium whitespace-nowrap shrink-0 transition-colors ${
-                  activeTab === item.id ? 'text-slate-950' : 'text-slate-500 hover:text-slate-950'
-                }`}
-              >
-                {item.label}
-                {activeTab === item.id && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-slate-950"
-                  />
-                )}
-              </button>
-            ))}
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelectTab(item.id)}
+                  className={`relative flex items-center gap-1.5 py-1 text-sm font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    active ? 'text-slate-950' : 'text-slate-500 hover:text-slate-950'
+                  }`}
+                >
+                  <span>{item.label}</span>
+                  {item.count !== undefined && (
+                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                      {item.count}
+                    </span>
+                  )}
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-slate-950"
+                    />
+                  )}
+                </button>
+              );
+            })}
           </nav>
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
@@ -195,7 +200,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       </header>
 
-      {/* Mobile Fixed Thumb-Zone Bottom Tab Bar */}
+      {/* Mobile Fixed Thumb-Zone Bottom Tab Bar (4 tabs, compact height) */}
       <nav
         aria-label={tr(lang, {
           en: 'Mobile workspace navigation',
@@ -204,8 +209,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         })}
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-5 items-stretch">
-          {navItems.map(({ id, mobileLabel, Icon }) => {
+        <div className="grid grid-cols-4 items-stretch">
+          {navItems.map(({ id, mobileLabel, count, Icon }) => {
             const active = activeTab === id;
             return (
               <button
@@ -220,10 +225,17 @@ export const TopBar: React.FC<TopBarProps> = ({
                 {active && (
                   <span
                     aria-hidden="true"
-                    className="absolute top-0 inset-x-3 h-0.5 rounded-b-full bg-blue-700"
+                    className="absolute top-0 inset-x-4 h-0.5 rounded-b-full bg-blue-700"
                   />
                 )}
-                <Icon className="h-[19px] w-[19px] shrink-0" aria-hidden={true} />
+                <div className="relative">
+                  <Icon className="h-[19px] w-[19px] shrink-0" aria-hidden={true} />
+                  {count !== undefined && (
+                    <span className="absolute -top-1 -right-2.5 font-mono text-[9px] font-semibold text-blue-700 tabular-nums">
+                      {count > 99 ? '99+' : count}
+                    </span>
+                  )}
+                </div>
                 <span className="max-w-full truncate text-[10px] font-semibold tracking-tight leading-tight">
                   {mobileLabel}
                 </span>

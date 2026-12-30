@@ -46,9 +46,9 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (typeof document === 'undefined') return;
     document.documentElement.lang = lang;
     const desc = tr(lang, {
-      en: 'Automation, but with human factor. Business reply assistant and commitment guardrail.',
-      ru: 'Автоматизация с человеческим фактором. Бизнес-ассистент для надежных ответов клиентам.',
-      uz: 'Avtomatlashtirish, lekin inson omili bilan. Mijozlarga ishonchli javob yozish biznes yordamchisi.',
+      en: 'Automation, but with human factor. Dual-AI outreach platform that finds real contacts, remembers your profile, and drafts emails you approve.',
+      ru: 'Автоматизация с человеческим фактором. Платформа из двух ИИ, которая находит реальные контакты, помнит ваш профиль и готовит письма под вашим контролем.',
+      uz: 'Avtomatlashtirish, lekin inson omili bilan. Haqiqiy kontaktlarni topadigan, profilingizni eslab qoladigan va xatlarni sizning tasdig‘ingiz bilan tayyorlaydigan ikki AI platformasi.',
     });
     const metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) metaDesc.setAttribute('content', desc);
