@@ -390,8 +390,31 @@ export async function callOpenAiCompatJson(params: {
     maxTokens: params.maxTokens,
   });
 
-  if (first.ok) {
+  if (first.ok && first.text.trim()) {
     return { text: first.text, modelUsed: params.modelId, keySource: target.keySource };
+  }
+
+  // Some free/reasoning models return empty content when tight max_tokens or json_object conflicts. Retry once.
+  if (first.ok && !first.text.trim()) {
+    const retry = await postChatCompletion({
+      endpoint: target.endpoint,
+      apiKey: target.apiKey,
+      remoteModel: target.remoteModel,
+      systemInstruction: params.systemInstruction,
+      userPrompt: params.userPrompt,
+      extraHeaders: target.extraHeaders,
+      useJsonFormat: false,
+      timeoutMs,
+      lang: params.lang,
+      providerLabel,
+      maxTokens: params.maxTokens ? Math.max(params.maxTokens * 2, 2048) : undefined,
+    });
+    if (retry.ok && retry.text.trim()) {
+      return { text: retry.text, modelUsed: params.modelId, keySource: target.keySource };
+    }
+    const err = new Error(`${providerLabel} returned empty output (502).`) as Error & { status?: number };
+    err.status = 502;
+    throw err;
   }
 
   // Some free open-weight models reject strict response_format=json_object. Retry once plainly.

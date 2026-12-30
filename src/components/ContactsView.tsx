@@ -71,11 +71,21 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Local edit fields for active lead
+  // Local controlled edit fields for active lead (unlocks Send via Gmail immediately while typing)
   const activeLead = useMemo(
     () => leads.find((l) => l.leadId === activeLeadId) ?? null,
     [leads, activeLeadId]
   );
+  const [emailInput, setEmailInput] = useState('');
+  const [subjectInput, setSubjectInput] = useState('');
+  const [bodyInput, setBodyInput] = useState('');
+  const [findingEmail, setFindingEmail] = useState(false);
+
+  React.useEffect(() => {
+    setEmailInput(activeLead?.email ?? '');
+    setSubjectInput(activeLead?.draftSubject ?? '');
+    setBodyInput(activeLead?.draftBody ?? '');
+  }, [activeLead?.leadId, activeLead?.updatedAt]);
 
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
@@ -200,6 +210,57 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       setError(err instanceof Error ? err.message : 'Could not generate draft.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleFindEmail = async (lead: OutreachLead) => {
+    setFindingEmail(true);
+    setError(null);
+    try {
+      const res = await authedAiFetch('/api/v1/contacts/find-email', {
+        method: 'POST',
+        body: JSON.stringify({ name: lead.name, organization: lead.organization }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        found?: { email: string; sourceUrl: string; sourceTitle: string } | null;
+      };
+      if (data.found?.email) {
+        setEmailInput(data.found.email);
+        const mergedSources = lead.sources.some((s) => s.url === data.found!.sourceUrl)
+          ? lead.sources
+          : [...lead.sources, { title: data.found.sourceTitle, url: data.found.sourceUrl }].slice(0, 6);
+        await onSaveLead({
+          ...lead,
+          email: data.found.email,
+          emailVerifiedFromSource: true,
+          sources: mergedSources,
+        });
+        showTempNotice(
+          tr(lang, {
+            en: `Found public email: ${data.found.email}`,
+            ru: `Найден публичный email: ${data.found.email}`,
+            uz: `Ochiq email topildi: ${data.found.email}`,
+          })
+        );
+      } else {
+        setError(
+          tr(lang, {
+            en: 'No public email appeared in search snippets. Use the Google link to check their faculty page and paste it in.',
+            ru: 'Публичный email не найден в сниппетах. Откройте поиск Google, найдите страницу факультета и вставьте адрес.',
+            uz: 'Qidiruv natijalarida ochiq email topilmadi. Google havolasidan fakultet sahifasini ochib, emailni kiriting.',
+          })
+        );
+      }
+    } catch {
+      setError(
+        tr(lang, {
+          en: 'Could not look up email right now.',
+          ru: 'Не удалось выполнить поиск email.',
+          uz: 'Email qidirib bo‘lmadi.',
+        })
+      );
+    } finally {
+      setFindingEmail(false);
     }
   };
 
@@ -543,16 +604,41 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  {tr(lang, { en: 'Email', ru: 'Email', uz: 'Email' })}
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    {tr(lang, { en: 'Email', ru: 'Email', uz: 'Email' })}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={findingEmail || busy}
+                      onClick={() => void handleFindEmail(activeLead)}
+                      className="text-[11px] font-semibold text-blue-700 hover:underline disabled:opacity-50"
+                    >
+                      {findingEmail
+                        ? tr(lang, { en: 'Searching...', ru: 'Поиск...', uz: 'Qidirilmoqda...' })
+                        : tr(lang, { en: 'Find Email', ru: 'Найти email', uz: 'Email topish' })}
+                    </button>
+                    <a
+                      href={`https://www.google.com/search?q=${encodeURIComponent(`"${activeLead.name}" "${activeLead.organization}" email`)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[11px] font-medium text-slate-500 hover:text-slate-900 hover:underline"
+                    >
+                      Google
+                    </a>
+                  </div>
+                </div>
                 <input
                   type="email"
-                  key={`email-${activeLead.leadId}-${activeLead.updatedAt}`}
-                  defaultValue={activeLead.email}
-                  onBlur={(e) =>
-                    void onSaveLead({ ...activeLead, email: e.target.value.trim() })
-                  }
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  onBlur={() => {
+                    const clean = emailInput.trim();
+                    if (clean !== activeLead.email) {
+                      void onSaveLead({ ...activeLead, email: clean });
+                    }
+                  }}
                   placeholder="name@university.edu"
                   className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-300 bg-slate-50 px-3 text-base sm:text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
                 />
@@ -590,11 +676,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 </label>
                 <input
                   type="text"
-                  key={`sub-${activeLead.leadId}-${activeLead.updatedAt}`}
-                  defaultValue={activeLead.draftSubject}
-                  onBlur={(e) =>
-                    void onSaveLead({ ...activeLead, draftSubject: e.target.value.trim() })
-                  }
+                  value={subjectInput}
+                  onChange={(e) => setSubjectInput(e.target.value)}
+                  onBlur={() => {
+                    const clean = subjectInput.trim();
+                    if (clean !== activeLead.draftSubject) {
+                      void onSaveLead({ ...activeLead, draftSubject: clean });
+                    }
+                  }}
                   className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 px-3 text-base sm:text-sm font-medium text-slate-950 focus:border-blue-600 focus:outline-none"
                 />
               </div>
@@ -604,15 +693,17 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 </label>
                 <textarea
                   rows={7}
-                  key={`body-${activeLead.leadId}-${activeLead.updatedAt}`}
-                  defaultValue={activeLead.draftBody}
-                  onBlur={(e) =>
-                    void onSaveLead({
-                      ...activeLead,
-                      draftBody: e.target.value,
-                      wordCount: e.target.value.split(/\s+/).filter(Boolean).length,
-                    })
-                  }
+                  value={bodyInput}
+                  onChange={(e) => setBodyInput(e.target.value)}
+                  onBlur={() => {
+                    if (bodyInput !== activeLead.draftBody) {
+                      void onSaveLead({
+                        ...activeLead,
+                        draftBody: bodyInput,
+                        wordCount: bodyInput.split(/\s+/).filter(Boolean).length,
+                      });
+                    }
+                  }}
                   placeholder={tr(lang, {
                     en: 'Click Rewrite to draft a personalized email from your profile...',
                     ru: 'Нажмите «Написать», чтобы создать письмо по вашему профилю...',
@@ -653,16 +744,42 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               </div>
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4">
+            {(!isValidEmailAddress(emailInput) || !bodyInput.trim()) && (
+              <p className="mt-3 text-[11px] font-medium text-amber-700">
+                {!isValidEmailAddress(emailInput)
+                  ? tr(lang, {
+                      en: 'Add a recipient email address above (or click Find Email) to unlock Send via Gmail and Gmail Draft.',
+                      ru: 'Добавьте email получателя выше (или нажмите «Найти email»), чтобы включить отправку и черновик Gmail.',
+                      uz: 'Gmail orqali yuborish va qoralama uchun yuqoriga email kiriting (yoki «Email topish» ni bosing).',
+                    })
+                  : tr(lang, {
+                      en: 'Write or generate an email body above to unlock Send via Gmail.',
+                      ru: 'Напишите или сгенерируйте текст письма выше, чтобы отправить его.',
+                      uz: 'Yuborish uchun yuqorida xat matnini yozing yoki yarating.',
+                    })}
+              </p>
+            )}
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   disabled={
                     busy ||
-                    !isValidEmailAddress(activeLead.email) ||
-                    !activeLead.draftBody.trim()
+                    !isValidEmailAddress(emailInput) ||
+                    !bodyInput.trim()
                   }
-                  onClick={() => setConfirmSendBatch([activeLead])}
+                  onClick={() => {
+                    const updated: OutreachLead = {
+                      ...activeLead,
+                      email: emailInput.trim(),
+                      draftSubject: subjectInput.trim(),
+                      draftBody: bodyInput,
+                      wordCount: bodyInput.split(/\s+/).filter(Boolean).length,
+                    };
+                    void onSaveLead(updated);
+                    setConfirmSendBatch([updated]);
+                  }}
                   className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-slate-950 px-4 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-45"
                 >
                   <Send className="h-3.5 w-3.5" aria-hidden="true" />
@@ -672,8 +789,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   type="button"
                   disabled={
                     busy ||
-                    !isValidEmailAddress(activeLead.email) ||
-                    !activeLead.draftBody.trim()
+                    !isValidEmailAddress(emailInput) ||
+                    !bodyInput.trim()
                   }
                   onClick={async () => {
                     setBusy(true);
@@ -682,7 +799,15 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                         const token = await onConnectGmail();
                         if (!token) return;
                       }
-                      await onSaveGmailDraft(activeLead);
+                      const updated: OutreachLead = {
+                        ...activeLead,
+                        email: emailInput.trim(),
+                        draftSubject: subjectInput.trim(),
+                        draftBody: bodyInput,
+                        wordCount: bodyInput.split(/\s+/).filter(Boolean).length,
+                      };
+                      await onSaveLead(updated);
+                      await onSaveGmailDraft(updated);
                       showTempNotice(
                         tr(lang, {
                           en: 'Saved in Gmail drafts.',

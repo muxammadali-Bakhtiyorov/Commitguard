@@ -8,6 +8,7 @@ import {
   runCommitGuardPipeline,
   runCommitGuardPipelineStream,
 } from './guardrailPipeline.ts';
+import { lookupPublicEmailForPerson } from './freeSearch.ts';
 import {
   getServerAiStatus,
   normalizeModel,
@@ -128,6 +129,22 @@ app.post('/api/v1/keys/test', requireFirebaseAuth, async (req, res) => {
       userKeys.customApiKey,
     ]);
     return res.status(400).json({ ok: false, error: safeMsg });
+  }
+});
+
+// Free, zero-AI-token public email lookup from live web snippets
+app.post('/api/v1/contacts/find-email', requireFirebaseAuth, async (req, res) => {
+  const body = (req.body ?? {}) as { name?: string; organization?: string };
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 140) : '';
+  const organization = typeof body.organization === 'string' ? body.organization.trim().slice(0, 160) : '';
+  if (!name) {
+    return res.status(400).json({ error: 'Contact name is required.' });
+  }
+  try {
+    const found = await lookupPublicEmailForPerson({ name, organization });
+    return res.json({ found });
+  } catch {
+    return res.json({ found: null });
   }
 });
 
@@ -307,23 +324,67 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
         });
       }
     } catch (batchErr) {
-      // Graceful fallback: notify user and keep discovered leads instead of losing Scout results
-      const safeErrMsg = localizedError(
+      // Automatic fallback: if a batch call hits truncation/model limits, draft 1-by-1 so the user still gets emails
+      const safeBatchMsg = localizedError(
         batchErr,
         lang,
-        'Could not draft emails right now.',
-        'Не удалось создать письма сейчас.',
-        'Hozircha xatlarni yaratib bo‘lmadi.',
+        'Batch drafting failed; retrying one by one.',
+        'Пакетная генерация не удалась; пишем по одному.',
+        'Birgalikda yozish ishlamadi; birma-bir yozilmoqda.',
         userKeySecrets(userKeys)
       );
+      console.warn('[CommitGuard] Batch writer failed; falling back to sequential drafting.', safeBatchMsg.slice(0, 160));
       for (let i = 0; i < scoutResult.leads.length; i += 1) {
-        draftedLeads.push(scoutResult.leads[i]);
+        if (closed) break;
+        const lead = scoutResult.leads[i];
+        try {
+          const single = await runWriterDraft({
+            lead,
+            campaignGoal: prompt,
+            profile: body.profile,
+            model: actualWriterModel,
+            includeSignature,
+            lang,
+            userKeys,
+          });
+          actualWriterModel = single.modelUsed;
+          if (single.fallbackUsed) fallbackUsed = true;
+          if (single.fallbackNotice && !fallbackNotices.includes(single.fallbackNotice)) {
+            fallbackNotices.push(single.fallbackNotice);
+          }
+          const updatedLead: OutreachLead = {
+            ...lead,
+            draftSubject: single.subject,
+            draftBody: single.body,
+            status: 'draft_ready',
+            slopPassed: single.slopPassed,
+            slopHits: single.slopHits,
+            wordCount: single.wordCount,
+            updatedAt: new Date().toISOString(),
+          };
+          draftedLeads.push(updatedLead);
+          sendSse('lead_drafted', {
+            index: i,
+            total: scoutResult.leads.length,
+            lead: updatedLead,
+            modelUsed: single.modelUsed,
+          });
+        } catch (draftErr) {
+          draftedLeads.push(lead);
+          sendSse('lead_error', {
+            index: i,
+            leadId: lead.leadId,
+            error: localizedError(
+              draftErr,
+              lang,
+              'Could not draft email for this contact.',
+              'Не удалось написать письмо для этого контакта.',
+              'Bu kontakt uchun xat yozib bo‘lmadi.',
+              userKeySecrets(userKeys)
+            ),
+          });
+        }
       }
-      sendSse('lead_error', {
-        index: 0,
-        leadId: scoutResult.leads[0]?.leadId || '',
-        error: safeErrMsg,
-      });
     }
 
     sendSse('done', {
