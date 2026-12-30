@@ -21,6 +21,11 @@ import type {
 } from '../shared/types.ts';
 import { redactApiKeysFromText } from './auth.ts';
 import {
+  extractSearchKeywords,
+  isAcademicPrompt,
+  runFreeLiveResearch,
+} from './freeSearch.ts';
+import {
   callOpenAiCompatJson,
   getOpenAiCompatEnvStatus,
   type OpenAiCompatUserCredentials,
@@ -51,9 +56,10 @@ const serverClientCache = new Map<string, GoogleGenAI>();
 
 // Short circuit-breaker cooldowns keyed by SHA-256 hash prefix (never raw API keys).
 const endpointCooldowns = new Map<string, number>();
-const MAX_FALLBACK_ATTEMPTS = 5;
-const COOLDOWN_TRANSIENT_MS = 60_000; // 60s for 429 / 5xx / timeouts
-const COOLDOWN_HARD_MS = 300_000; // 5m for 401 / 403 / 404
+const apiKeyCooldowns = new Map<string, number>();
+const MAX_FALLBACK_ATTEMPTS = 8;
+const COOLDOWN_TRANSIENT_MS = 60_000; // 60s for transient 429 / 5xx / timeouts
+const COOLDOWN_HARD_MS = 300_000; // 5m for 401 / 403 / 404 / billing-quota exhaustion
 
 export type FallbackKeySource =
   | 'user_scout'
@@ -125,42 +131,132 @@ function cooldownKey(provider: AiProviderId, model: AccessibleModelId, apiKey: s
   return createHash('sha256').update(`${provider}:${model}:${apiKey}`).digest('hex').slice(0, 16);
 }
 
+function keyOnlyHash(provider: AiProviderId, apiKey: string): string {
+  return createHash('sha256').update(`${provider}:key:${apiKey}`).digest('hex').slice(0, 16);
+}
+
 function isInCooldown(candidate: FallbackCandidate): boolean {
+  const now = Date.now();
+  const kHash = keyOnlyHash(candidate.provider, candidate.apiKey);
+  const kUntil = apiKeyCooldowns.get(kHash);
+  if (kUntil) {
+    if (now < kUntil) return true;
+    apiKeyCooldowns.delete(kHash);
+  }
   const key = cooldownKey(candidate.provider, candidate.model, candidate.apiKey);
   const until = endpointCooldowns.get(key);
   if (!until) return false;
-  if (Date.now() >= until) {
+  if (now >= until) {
     endpointCooldowns.delete(key);
     return false;
   }
   return true;
 }
 
-function recordCooldown(candidate: FallbackCandidate, err: unknown): void {
+function isKeyWideFailure(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
+  if (status === 401 || status === 403) return true;
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  const isHard =
-    status === 401 ||
-    status === 403 ||
-    status === 404 ||
+  return (
     msg.includes('401') ||
     msg.includes('403') ||
-    msg.includes('404') ||
     msg.includes('api_key_invalid') ||
     msg.includes('invalid api key') ||
     msg.includes('unauthorized') ||
     msg.includes('permission_denied') ||
+    msg.includes('exceeded your current quota') ||
+    msg.includes('check your plan and billing') ||
+    msg.includes('insufficient_quota') ||
+    msg.includes('billing')
+  );
+}
+
+function recordCooldown(candidate: FallbackCandidate, err: unknown): void {
+  const status = (err as { status?: number })?.status;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const keyWide = isKeyWideFailure(err);
+  const isHard =
+    keyWide ||
+    status === 404 ||
+    msg.includes('404') ||
     msg.includes('model_not_found') ||
     msg.includes('decommissioned');
 
   const duration = isHard ? COOLDOWN_HARD_MS : COOLDOWN_TRANSIENT_MS;
+  const now = Date.now();
   if (endpointCooldowns.size > 200) {
-    const now = Date.now();
     for (const [k, v] of endpointCooldowns.entries()) {
       if (now >= v) endpointCooldowns.delete(k);
     }
   }
-  endpointCooldowns.set(cooldownKey(candidate.provider, candidate.model, candidate.apiKey), Date.now() + duration);
+  if (apiKeyCooldowns.size > 200) {
+    for (const [k, v] of apiKeyCooldowns.entries()) {
+      if (now >= v) apiKeyCooldowns.delete(k);
+    }
+  }
+  endpointCooldowns.set(cooldownKey(candidate.provider, candidate.model, candidate.apiKey), now + duration);
+  if (keyWide) {
+    apiKeyCooldowns.set(keyOnlyHash(candidate.provider, candidate.apiKey), now + COOLDOWN_HARD_MS);
+  }
+}
+
+function labelKeySource(source: FallbackKeySource): string {
+  switch (source) {
+    case 'user_primary':
+      return 'Your Gemini';
+    case 'user_scout':
+      return 'Your Gemini Scout';
+    case 'user_groq':
+      return 'Your Groq';
+    case 'user_openrouter':
+      return 'Your OpenRouter';
+    case 'user_custom':
+      return 'Your Custom AI';
+    case 'primary':
+      return 'App Gemini';
+    case 'scout':
+      return 'App Gemini Scout';
+    case 'groq':
+      return 'App Groq';
+    case 'openrouter':
+      return 'App OpenRouter';
+    case 'custom':
+      return 'App Custom AI';
+  }
+}
+
+function shortFailReason(err: unknown): string {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (msg.includes('exceeded your current quota') || msg.includes('insufficient_quota') || msg.includes('billing')) {
+    return 'quota exceeded';
+  }
+  if (msg.includes('429') || msg.includes('rate limit') || msg.includes('resource_exhausted')) {
+    return 'rate limited';
+  }
+  if (msg.includes('401') || msg.includes('403') || msg.includes('api_key_invalid') || msg.includes('invalid api key') || msg.includes('unauthorized') || msg.includes('permission_denied')) {
+    return 'invalid or denied key';
+  }
+  if (msg.includes('404') || msg.includes('not found') || msg.includes('decommissioned')) {
+    return 'model unavailable';
+  }
+  if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('aborted')) {
+    return 'timed out';
+  }
+  if (msg.includes('503') || msg.includes('502') || msg.includes('500') || msg.includes('overloaded') || msg.includes('unavailable')) {
+    return 'temporarily down';
+  }
+  return 'failed';
+}
+
+function formatAllFailedMessage(attempts: string[], lang: AppLang): string {
+  const summary = attempts.slice(0, 6).join(' · ');
+  if (lang === 'ru') {
+    return `Все доступные ключи не ответили (${summary}). Добавьте рабочий ключ Groq, OpenRouter или новый Gemini в разделе «Настройка ИИ».`;
+  }
+  if (lang === 'uz') {
+    return `Barcha mavjud kalitlar ishlamadi (${summary}). «AI sozlamalari» bo‘limida ishlaydigan Groq, OpenRouter yoki yangi Gemini kalit qo‘shing.`;
+  }
+  return `All available API keys failed (${summary}). Add a working Groq, OpenRouter, or fresh Gemini key in AI Setup.`;
 }
 
 function getGeminiClient(apiKey: string, isUserKey: boolean): GoogleGenAI {
@@ -688,8 +784,12 @@ async function callGeminiWithKeyFallback(params: {
   const secrets = allSecretValues(params.userKeys);
 
   let lastErr: unknown = null;
+  const attemptSummaries: string[] = [];
   for (let i = 0; i < queue.length; i += 1) {
     const candidate = queue[i];
+    if (i > 0 && isInCooldown(candidate)) {
+      continue;
+    }
     const ai = getGeminiClient(candidate.apiKey, candidate.isUserKey);
     const timeoutMs = i === 0 ? (params.timeoutMs ?? 28000) : (params.fallbackTimeoutMs ?? 22000);
     try {
@@ -718,23 +818,27 @@ async function callGeminiWithKeyFallback(params: {
     } catch (err) {
       lastErr = err;
       const safeErr = redactApiKeysFromText(err instanceof Error ? err.message : String(err), secrets);
-      if (shouldTryNextCandidate(err) && i < queue.length - 1) {
+      attemptSummaries.push(`${labelKeySource(candidate.keySource)} (${candidate.model}): ${shortFailReason(err)}`);
+      if (shouldTryNextCandidate(err)) {
         recordCooldown(candidate, err);
         console.warn(
           `[CommitGuard] ${params.role} candidate ${candidate.keySource}/${candidate.model} unavailable; switching to next key/model.`,
           safeErr.slice(0, 180)
         );
-        continue;
+        if (i < queue.length - 1) continue;
+      } else {
+        const cleaned = new Error(safeErr || 'Request failed');
+        cleaned.name = err instanceof Error ? err.name : 'Error';
+        throw cleaned;
       }
-      if (shouldTryNextCandidate(err)) {
-        recordCooldown(candidate, err);
-      }
-      const cleaned = new Error(safeErr || 'Request failed');
-      cleaned.name = err instanceof Error ? err.name : 'Error';
-      throw cleaned;
     }
   }
 
+  if (attemptSummaries.length > 0) {
+    const summaryErr = new Error(formatAllFailedMessage(attemptSummaries, params.lang));
+    summaryErr.name = lastErr instanceof Error ? lastErr.name : 'QuotaError';
+    throw summaryErr;
+  }
   const fallbackMsg = redactApiKeysFromText(
     lastErr instanceof Error ? lastErr.message : 'All Gemini API keys/models are unavailable.',
     secrets
@@ -779,8 +883,12 @@ async function callTextJsonWithAutoFallback(params: {
   const compatCreds = toCompatUserCreds(params.userKeys);
 
   let lastErr: unknown = null;
+  const attemptSummaries: string[] = [];
   for (let i = 0; i < queue.length; i += 1) {
     const candidate = queue[i];
+    if (i > 0 && isInCooldown(candidate)) {
+      continue;
+    }
     const timeoutMs = i === 0 ? (params.timeoutMs ?? 24000) : (params.fallbackTimeoutMs ?? 19000);
     try {
       let text = '';
@@ -844,23 +952,27 @@ async function callTextJsonWithAutoFallback(params: {
     } catch (err) {
       lastErr = err;
       const safeErr = redactApiKeysFromText(err instanceof Error ? err.message : String(err), secrets);
-      if (shouldTryNextCandidate(err) && i < queue.length - 1) {
+      attemptSummaries.push(`${labelKeySource(candidate.keySource)} (${candidate.model}): ${shortFailReason(err)}`);
+      if (shouldTryNextCandidate(err)) {
         recordCooldown(candidate, err);
         console.warn(
           `[CommitGuard] ${params.role} candidate ${candidate.keySource}/${candidate.model} unavailable; switching to next key/model.`,
           safeErr.slice(0, 180)
         );
-        continue;
+        if (i < queue.length - 1) continue;
+      } else {
+        const cleaned = new Error(safeErr || 'Request failed');
+        cleaned.name = err instanceof Error ? err.name : 'Error';
+        throw cleaned;
       }
-      if (shouldTryNextCandidate(err)) {
-        recordCooldown(candidate, err);
-      }
-      const cleaned = new Error(safeErr || 'Request failed');
-      cleaned.name = err instanceof Error ? err.name : 'Error';
-      throw cleaned;
     }
   }
 
+  if (attemptSummaries.length > 0) {
+    const summaryErr = new Error(formatAllFailedMessage(attemptSummaries, params.lang));
+    summaryErr.name = lastErr instanceof Error ? lastErr.name : 'QuotaError';
+    throw summaryErr;
+  }
   const msg = redactApiKeysFromText(
     lastErr instanceof Error ? lastErr.message : 'All configured AI keys/models are unavailable.',
     secrets
@@ -896,6 +1008,7 @@ export async function testUserApiKey(params: {
       );
       // Clear any previous cooldown for this key now that it verified healthy
       endpointCooldowns.delete(cooldownKey('gemini', 'gemini-3.5-flash-lite', candidateKey));
+      apiKeyCooldowns.delete(keyOnlyHash('gemini', candidateKey));
       return {
         ok: true,
         slot: params.slot,
@@ -1072,56 +1185,294 @@ export async function runScoutSearch(params: {
       process.env.GEMINI_SCOUT_API_KEY?.trim() ||
       process.env.GEMINI_API_KEY?.trim()
   );
-  if (requestedProvider !== 'gemini' && !hasAnyGeminiKey) {
-    throw makeNoKeyError(true, params.lang);
+  const hasAnyNonGeminiKey = Boolean(
+    params.userKeys?.groq?.trim() ||
+      params.userKeys?.openrouter?.trim() ||
+      (params.userKeys?.customApiKey?.trim() && params.userKeys?.customBaseUrl?.trim()) ||
+      process.env.GROQ_API_KEY?.trim() ||
+      process.env.OPENROUTER_API_KEY?.trim() ||
+      (process.env.CUSTOM_AI_API_KEY?.trim() && process.env.CUSTOM_AI_BASE_URL?.trim())
+  );
+
+  // If NO Gemini key exists at all, jump straight to free live search + non-Gemini LLM fallback
+  if (!hasAnyGeminiKey && !hasAnyNonGeminiKey) {
+    throw makeNoKeyError(false, params.lang);
   }
   const campaignId = (params.campaignId || '').slice(0, 64);
 
-  // 1-pass structured search prompt: cuts Scout AI calls in HALF (1 call instead of 2)
-  const searchPrompt = [
-    `REQUEST: ${params.prompt}`,
-    `COUNT: up to ${targetCount} real, currently active people.`,
-    `SENDER:\n${formatProfileMemory(params.profile, 'scout')}`,
-    '',
-    'Use Google Search to find real people matching the request. NEVER guess or fabricate emails.',
-    'If no public email literally appears in search results, write "EMAIL: NONE".',
-    'Reply strictly using this compact format (no intro/outro):',
-    'SUMMARY: <1 concise sentence>',
-    '---',
-    'NAME: <full name>',
-    'ROLE: <title>',
-    'ORG: <university/company/lab>',
-    'EMAIL: <exact public email or NONE>',
-    'FOCUS: <short focus area, <= 20 words>',
-    'WHY: <short match reason, <= 20 words>',
-    'URL: <exact http(s) source URL>',
-    'TITLE: <short source title>',
-    '---',
-    `(Repeat block up to ${targetCount} times.)`,
-  ].join('\n');
+  let step1: {
+    interaction: unknown;
+    modelUsed: AccessibleModelId;
+    keySource: FallbackKeySource;
+    fallbackUsed: boolean;
+    fallbackNotice?: string;
+  } | null = null;
+  let geminiSearchError: unknown = null;
 
-  const step1 = await callGeminiWithKeyFallback({
-    role: 'scout',
-    model,
-    lang: params.lang,
-    userKeys: params.userKeys,
-    buildPayload: (targetModel) => ({
-      model: targetModel,
-      system_instruction: [
-        'You are Scout AI inside CommitGuard. Report ONLY real people verified by Google Search.',
-        'NEVER fabricate or extrapolate email addresses (write NONE if absent).',
-        'Follow the exact key-value template concisely to minimize tokens.',
-        formatLanguageDirective(params.lang),
-      ].join('\n'),
-      input: searchPrompt,
-      tools: [{ type: 'google_search' }],
-      generation_config: {
-        // Use minimal/low reasoning for fast, lower-token search extraction
-        thinking_level: thinkingLevelFor(targetModel, 'fast'),
-      },
-      store: false,
-    }),
-  });
+  if (hasAnyGeminiKey) {
+    // 1-pass structured search prompt: cuts Scout AI calls in HALF (1 call instead of 2)
+    const searchPrompt = [
+      `REQUEST: ${params.prompt}`,
+      `COUNT: up to ${targetCount} real, currently active people.`,
+      `SENDER:\n${formatProfileMemory(params.profile, 'scout')}`,
+      '',
+      'Use Google Search to find real people matching the request. NEVER guess or fabricate emails.',
+      'If no public email literally appears in search results, write "EMAIL: NONE".',
+      'Reply strictly using this compact format (no intro/outro):',
+      'SUMMARY: <1 concise sentence>',
+      '---',
+      'NAME: <full name>',
+      'ROLE: <title>',
+      'ORG: <university/company/lab>',
+      'EMAIL: <exact public email or NONE>',
+      'FOCUS: <short focus area, <= 20 words>',
+      'WHY: <short match reason, <= 20 words>',
+      'URL: <exact http(s) source URL>',
+      'TITLE: <short source title>',
+      '---',
+      `(Repeat block up to ${targetCount} times.)`,
+    ].join('\n');
+
+    try {
+      step1 = await callGeminiWithKeyFallback({
+        role: 'scout',
+        model,
+        lang: params.lang,
+        userKeys: params.userKeys,
+        buildPayload: (targetModel) => ({
+          model: targetModel,
+          system_instruction: [
+            'You are Scout AI inside CommitGuard. Report ONLY real people verified by Google Search.',
+            'NEVER fabricate or extrapolate email addresses (write NONE if absent).',
+            'Follow the exact key-value template concisely to minimize tokens.',
+            formatLanguageDirective(params.lang),
+          ].join('\n'),
+          input: searchPrompt,
+          tools: [{ type: 'google_search' }],
+          generation_config: {
+            thinking_level: thinkingLevelFor(targetModel, 'fast'),
+          },
+          store: false,
+        }),
+      });
+    } catch (err) {
+      geminiSearchError = err;
+      console.warn('[CommitGuard] All Gemini Scout keys unavailable; activating free live search fallback.');
+    }
+  }
+
+  // Fallback path when ALL Gemini keys are unavailable/quota-exceeded (or no Gemini key is added)
+  if (!step1) {
+    const academicQuery = extractSearchKeywords(params.prompt, 5);
+    const findings = await runFreeLiveResearch({
+      prompt: params.prompt,
+      academicQuery,
+      targetCount,
+    });
+
+    if (findings.length === 0) {
+      if (geminiSearchError instanceof Error) throw geminiSearchError;
+      throw makeNoKeyError(true, params.lang);
+    }
+
+    const nowIso = new Date().toISOString();
+    const citations: SourceCitation[] = findings.slice(0, 12).map((f) => ({
+      title: f.title,
+      url: f.url,
+    }));
+    const rawSnippets = findings
+      .map(
+        (f, i) =>
+          `[${i + 1}] ${f.title}\nURL: ${f.url}\n${f.snippet}`
+      )
+      .join('\n\n');
+    const snippetsLower = rawSnippets.toLowerCase();
+
+    // If a non-Gemini key exists (Groq / OpenRouter / Custom), structure real contacts with it
+    if (hasAnyNonGeminiKey) {
+      const preferredNonGemini: AccessibleModelId =
+        params.userKeys?.groq?.trim() || process.env.GROQ_API_KEY?.trim()
+          ? 'openai/gpt-oss-20b'
+          : params.userKeys?.openrouter?.trim() || process.env.OPENROUTER_API_KEY?.trim()
+            ? 'openrouter/free'
+            : 'custom-openai';
+
+      try {
+        const schema = {
+          type: 'object',
+          properties: {
+            summary: { type: 'string' },
+            contacts: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  role: { type: 'string' },
+                  organization: { type: 'string' },
+                  email: { type: 'string' },
+                  focusArea: { type: 'string' },
+                  matchReason: { type: 'string' },
+                  sourceUrl: { type: 'string' },
+                  sourceTitle: { type: 'string' },
+                },
+                required: ['name', 'role', 'organization', 'email', 'focusArea', 'matchReason', 'sourceUrl', 'sourceTitle'],
+              },
+            },
+          },
+          required: ['summary', 'contacts'],
+        };
+
+        const extracted = await callTextJsonWithAutoFallback({
+          role: 'scout',
+          model: preferredNonGemini,
+          lang: params.lang,
+          userKeys: params.userKeys,
+          thinkingDepth: 'minimal',
+          maxTokens: 1200,
+          systemInstruction: [
+            'Extract real people ONLY from the live search results below.',
+            'NEVER invent names, universities, URLs, or email addresses.',
+            'If no email literally appears in a result snippet, set "email" to "".',
+            formatLanguageDirective(params.lang),
+          ].join('\n'),
+          userPrompt: [
+            `REQUEST: ${params.prompt}`,
+            `MAX: ${targetCount}`,
+            `SENDER:\n${formatProfileMemory(params.profile, 'scout')}`,
+            'LIVE SEARCH RESULTS:',
+            rawSnippets.slice(0, 6500),
+          ].join('\n'),
+          geminiSchema: schema,
+          jsonHint:
+            'Return ONLY valid JSON {"summary": string, "contacts": [{name, role, organization, email, focusArea, matchReason, sourceUrl, sourceTitle}]}.',
+        });
+
+        const parsed = parseJsonSafely<{ summary?: string; contacts?: Array<Record<string, unknown>> }>(
+          extracted.text
+        );
+        const contacts = Array.isArray(parsed.contacts) ? parsed.contacts.slice(0, targetCount) : [];
+        const leads: OutreachLead[] = [];
+
+        contacts.forEach((item, idx) => {
+          const name = String(item.name || '').trim().slice(0, 140);
+          if (!name) return;
+          const candidateEmail = String(item.email || '').trim().slice(0, 200);
+          const literallyInSearch =
+            EMAIL_REGEX.test(candidateEmail) &&
+            snippetsLower.includes(candidateEmail.toLowerCase());
+          const safeUrl = safeHttpUrl(item.sourceUrl) || citations[idx]?.url || citations[0]?.url || '';
+          const safeTitle = (String(item.sourceTitle || '').trim() || citations[idx]?.title || safeUrl).slice(0, 200);
+
+          leads.push({
+            leadId: makeLeadId(idx),
+            campaignId,
+            name,
+            role: String(item.role || '').trim().slice(0, 160),
+            organization: String(item.organization || '').trim().slice(0, 160),
+            email: literallyInSearch ? candidateEmail : '',
+            emailVerifiedFromSource: literallyInSearch,
+            focusArea: String(item.focusArea || '').trim().slice(0, 400),
+            matchReason: String(item.matchReason || '').trim().slice(0, 600),
+            sourceUrl: safeUrl,
+            sourceTitle: safeTitle,
+            sources: safeUrl ? [{ title: safeTitle, url: safeUrl }] : [],
+            draftSubject: '',
+            draftBody: '',
+            status: 'discovered',
+            slopPassed: true,
+            slopHits: 0,
+            wordCount: 0,
+            notes: '',
+            sentAt: '',
+            gmailMessageId: '',
+            gmailDraftId: '',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        });
+
+        if (leads.length > 0) {
+          return {
+            leads,
+            citations,
+            modelUsed: extracted.modelUsed,
+            keySource: extracted.keySource,
+            summary:
+              String(parsed.summary || '').trim().slice(0, 500) ||
+              (isAcademicPrompt(params.prompt)
+                ? 'Found active researchers from live academic & web sources.'
+                : 'Found contacts from live web search results.'),
+            fallbackUsed: true,
+            fallbackNotice:
+              params.lang === 'ru'
+                ? `Gemini недоступен — выполнен живой поиск через резервный ключ (${labelKeySource(extracted.keySource)}).`
+                : params.lang === 'uz'
+                  ? `Gemini ishlamadi — zaxira kalit (${labelKeySource(extracted.keySource)}) bilan jonli qidiruv bajarildi.`
+                  : `Gemini unavailable — searched live sources using ${labelKeySource(extracted.keySource)}.`,
+          };
+        }
+      } catch (compatErr) {
+        console.warn(
+          '[CommitGuard] Non-Gemini Scout fallback failed; using direct OpenAlex results.',
+          redactApiKeysFromText(compatErr instanceof Error ? compatErr.message : String(compatErr), allSecretValues(params.userKeys)).slice(0, 160)
+        );
+      }
+    }
+
+    // Last-resort deterministic academic fallback (zero LLM tokens needed, real researchers & URLs!)
+    const directOpenAlex = findings.filter((f) => f.source === 'openalex' && f.authorName).slice(0, targetCount);
+    if (directOpenAlex.length > 0) {
+      const leads: OutreachLead[] = directOpenAlex.map((f, idx) => ({
+        leadId: makeLeadId(idx),
+        campaignId,
+        name: f.authorName || f.title,
+        role: 'Researcher / Faculty Author',
+        organization: f.institution || '',
+        email: '',
+        emailVerifiedFromSource: false,
+        focusArea: (f.topics || academicQuery || 'Research').slice(0, 400),
+        matchReason: f.snippet.slice(0, 600),
+        sourceUrl: f.url,
+        sourceTitle: f.title,
+        sources: [{ title: f.title, url: f.url }],
+        draftSubject: '',
+        draftBody: '',
+        status: 'discovered',
+        slopPassed: true,
+        slopHits: 0,
+        wordCount: 0,
+        notes: '',
+        sentAt: '',
+        gmailMessageId: '',
+        gmailDraftId: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }));
+      return {
+        leads,
+        citations,
+        modelUsed: requestedModel,
+        keySource: 'primary',
+        summary:
+          params.lang === 'ru'
+            ? 'Найдены реальные исследователи через OpenAlex (Gemini сейчас недоступен).'
+            : params.lang === 'uz'
+              ? 'OpenAlex orqali haqiqiy tadqiqotchilar topildi (Gemini hozir mavjud emas).'
+              : 'Found real researchers via OpenAlex while Gemini quota is unavailable.',
+        fallbackUsed: true,
+        fallbackNotice:
+          params.lang === 'ru'
+            ? 'Квота Gemini исчерпана — использован бесплатный поиск OpenAlex. Добавьте ключ Groq/OpenRouter для автонаписания писем.'
+            : params.lang === 'uz'
+              ? 'Gemini kvotasi tugagan — bepul OpenAlex qidiruvi ishlatildi. Xat yozish uchun Groq/OpenRouter kalitini qo‘shing.'
+              : 'Gemini quota reached — used free OpenAlex live lookup. Add a Groq or OpenRouter key in AI Setup to keep drafting automatically.',
+      };
+    }
+
+    if (geminiSearchError instanceof Error) throw geminiSearchError;
+    throw makeNoKeyError(true, params.lang);
+  }
 
   const groundedText = extractOutputText(step1.interaction);
   const allCitations = extractCitationsFromInteraction(step1.interaction);
