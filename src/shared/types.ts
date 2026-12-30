@@ -43,6 +43,37 @@ export interface ServerAiStatus {
   models: AccessibleModelSpec[];
 }
 
+export type ApiKeySlotId = 'gemini' | 'gemini_scout' | 'openrouter' | 'groq' | 'custom';
+
+export interface UserApiKeys {
+  gemini?: string;
+  geminiScout?: string;
+  openrouter?: string;
+  groq?: string;
+  customApiKey?: string;
+  customBaseUrl?: string;
+  customModel?: string;
+}
+
+export interface EncryptedApiKeyPayload {
+  apiKey: string;
+  baseUrl?: string;
+  model?: string;
+}
+
+export interface SavedApiKeyVaultRecord {
+  slotId: ApiKeySlotId;
+  version: 1;
+  ciphertext: string;
+  iv: string;
+  salt: string;
+  iterations: number;
+  maskedKey: string;
+  metaLabel?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface OutreachProfile {
   fullName: string;
   headline: string;

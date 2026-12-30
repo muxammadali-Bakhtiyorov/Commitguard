@@ -14,6 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { authedAiFetch } from '../lib/apiClient.ts';
 import { tr, useI18n } from '../lib/i18n.tsx';
 import {
   getLeadStatusClass,
@@ -158,9 +159,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     try {
       const writerModel =
         agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
-      const res = await fetch('/api/v1/outreach/write', {
+      const res = await authedAiFetch('/api/v1/outreach/write', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           lead,
           campaignGoal:

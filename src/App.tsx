@@ -15,6 +15,7 @@ import {
   initAuth,
   logout,
 } from './lib/firebase.ts';
+import { clearInMemoryUserKeys } from './lib/keyVault.ts';
 import {
   defaultAgentConfig,
   deleteOutreachLead,
@@ -90,6 +91,7 @@ function AppContent() {
 
   useEffect(() => {
     if (!authReady || !user) {
+      clearInMemoryUserKeys();
       setProfile(emptyOutreachProfile());
       setAgentConfig(defaultAgentConfig());
       setLeads([]);
@@ -157,6 +159,7 @@ function AppContent() {
   }, [lang]);
 
   const handleSignOut = useCallback(async () => {
+    clearInMemoryUserKeys();
     await logout();
     setUser(null);
     setGmailAccessToken(null);

@@ -6,6 +6,7 @@ import {
 } from '../shared/models.ts';
 import type {
   AccessibleModelId,
+  ApiKeySlotId,
   AppLang,
   OutreachLead,
   OutreachProfile,
@@ -13,8 +14,14 @@ import type {
   ProfileUpdateProposal,
   ServerAiStatus,
   SourceCitation,
+  UserApiKeys,
 } from '../shared/types.ts';
-import { callOpenAiCompatJson, getOpenAiCompatEnvStatus } from './openaiCompat.ts';
+import { redactApiKeysFromText } from './auth.ts';
+import {
+  callOpenAiCompatJson,
+  getOpenAiCompatEnvStatus,
+  type OpenAiCompatUserCredentials,
+} from './openaiCompat.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
 
 export { ACCESSIBLE_MODELS };
@@ -57,19 +64,67 @@ export function getServerAiStatus(): ServerAiStatus {
   };
 }
 
-function getClientForRole(role: 'scout' | 'writer', lang: AppLang): { ai: GoogleGenAI; keySource: 'scout' | 'primary' } {
+type KeySource = 'user_scout' | 'user_primary' | 'scout' | 'primary';
+
+function toCompatUserCreds(userKeys?: UserApiKeys): OpenAiCompatUserCredentials | undefined {
+  if (!userKeys) return undefined;
+  return {
+    openrouterKey: userKeys.openrouter,
+    groqKey: userKeys.groq,
+    customApiKey: userKeys.customApiKey,
+    customBaseUrl: userKeys.customBaseUrl,
+    customModel: userKeys.customModel,
+  };
+}
+
+function getClientForRole(
+  role: 'scout' | 'writer',
+  lang: AppLang,
+  userKeys?: UserApiKeys
+): { ai: GoogleGenAI; keySource: KeySource; activeKey: string } {
+  // User-supplied keys ALWAYS take priority over server environment keys
+  const userPrimary = userKeys?.gemini?.trim() || '';
+  const userScout = userKeys?.geminiScout?.trim() || '';
+
+  if (role === 'scout' && userScout) {
+    return {
+      ai: new GoogleGenAI({
+        apiKey: userScout,
+        httpOptions: {
+          headers: { 'User-Agent': 'aistudio-build' },
+          retryOptions: { attempts: 1 },
+        },
+      }),
+      keySource: 'user_scout',
+      activeKey: userScout,
+    };
+  }
+  if (userPrimary) {
+    return {
+      ai: new GoogleGenAI({
+        apiKey: userPrimary,
+        httpOptions: {
+          headers: { 'User-Agent': 'aistudio-build' },
+          retryOptions: { attempts: 1 },
+        },
+      }),
+      keySource: 'user_primary',
+      activeKey: userPrimary,
+    };
+  }
+
   const primaryKey = process.env.GEMINI_API_KEY?.trim() || '';
   const scoutKey = process.env.GEMINI_SCOUT_API_KEY?.trim() || '';
   const chosenKey = role === 'scout' && scoutKey ? scoutKey : primaryKey;
-  const keySource: 'scout' | 'primary' = role === 'scout' && scoutKey ? 'scout' : 'primary';
+  const keySource: KeySource = role === 'scout' && scoutKey ? 'scout' : 'primary';
 
   if (!chosenKey) {
     const err = new Error(
       lang === 'ru'
-        ? 'GEMINI_API_KEY не настроен. Добавьте ключ в Settings > Secrets и повторите попытку.'
+        ? 'Добавьте свой Gemini API-ключ в разделе «Настройка ИИ», чтобы запускать поиск и генерацию писем.'
         : lang === 'uz'
-          ? 'GEMINI_API_KEY sozlanmagan. Kalitni Settings > Secrets bo‘limiga qo‘shib, qayta urinib ko‘ring.'
-          : 'GEMINI_API_KEY is not configured. Add your key in Settings > Secrets and try again.'
+          ? 'Qidiruv va xat yozish uchun «AI sozlamalari» bo‘limida o‘z Gemini API kalitingizni qo‘shing.'
+          : 'Add your own Gemini API key in AI Setup to run live web search and drafting.'
     );
     err.name = 'ConfigError';
     throw err;
@@ -83,8 +138,6 @@ function getClientForRole(role: 'scout' | 'writer', lang: AppLang): { ai: Google
         headers: {
           'User-Agent': 'aistudio-build',
         },
-        // Fail fast so our own fallback handler can switch models immediately
-        // instead of silently sleeping through 5x exponential backoff retries.
         retryOptions: {
           attempts: 1,
         },
@@ -93,7 +146,7 @@ function getClientForRole(role: 'scout' | 'writer', lang: AppLang): { ai: Google
     clientCache.set(chosenKey, client);
   }
 
-  return { ai: client, keySource };
+  return { ai: client, keySource, activeKey: chosenKey };
 }
 
 function shouldFallbackToFastModel(err: unknown): boolean {
@@ -284,9 +337,9 @@ async function callInteractionWithFallback(
   model: AccessibleModelId,
   lang: AppLang,
   buildPayload: (targetModel: AccessibleModelId) => Record<string, unknown>,
-  options?: { timeoutMs?: number; fallbackTimeoutMs?: number }
-): Promise<{ interaction: unknown; modelUsed: AccessibleModelId; keySource: 'scout' | 'primary' }> {
-  const { ai, keySource } = getClientForRole(role, lang);
+  options?: { timeoutMs?: number; fallbackTimeoutMs?: number; userKeys?: UserApiKeys }
+): Promise<{ interaction: unknown; modelUsed: AccessibleModelId; keySource: KeySource }> {
+  const { ai, keySource, activeKey } = getClientForRole(role, lang, options?.userKeys);
   const timeoutMs = options?.timeoutMs ?? 30000;
   const fallbackTimeoutMs = options?.fallbackTimeoutMs ?? 22000;
   try {
@@ -299,20 +352,120 @@ async function callInteractionWithFallback(
     return { interaction, modelUsed: model, keySource };
   } catch (err) {
     if (shouldFallbackToFastModel(err) && model !== 'gemini-3.5-flash-lite') {
+      const safeErr = redactApiKeysFromText(err instanceof Error ? err.message : String(err), [activeKey]);
       console.warn(
         `[CommitGuard] ${role} model "${model}" failed or timed out; falling back to gemini-3.5-flash-lite.`,
-        err instanceof Error ? err.message : String(err)
+        safeErr
       );
-      const interaction = await runSingleInteractionWithTimeout(
-        ai,
-        buildPayload('gemini-3.5-flash-lite'),
-        fallbackTimeoutMs,
-        lang
-      );
-      return { interaction, modelUsed: 'gemini-3.5-flash-lite', keySource };
+      try {
+        const interaction = await runSingleInteractionWithTimeout(
+          ai,
+          buildPayload('gemini-3.5-flash-lite'),
+          fallbackTimeoutMs,
+          lang
+        );
+        return { interaction, modelUsed: 'gemini-3.5-flash-lite', keySource };
+      } catch (fallbackErr) {
+        const msg = redactApiKeysFromText(
+          fallbackErr instanceof Error ? fallbackErr.message : 'Request failed',
+          [activeKey]
+        );
+        const cleaned = new Error(msg);
+        cleaned.name = fallbackErr instanceof Error ? fallbackErr.name : 'Error';
+        throw cleaned;
+      }
     }
-    throw err;
+    const msg = redactApiKeysFromText(
+      err instanceof Error ? err.message : 'Request failed',
+      [activeKey]
+    );
+    const cleaned = new Error(msg);
+    cleaned.name = err instanceof Error ? err.name : 'Error';
+    throw cleaned;
   }
+}
+
+export async function testUserApiKey(params: {
+  slot: ApiKeySlotId;
+  userKeys: UserApiKeys;
+  lang: AppLang;
+}): Promise<{ ok: boolean; slot: ApiKeySlotId; message: string }> {
+  if (params.slot === 'gemini' || params.slot === 'gemini_scout') {
+    const candidateKey =
+      params.slot === 'gemini_scout'
+        ? params.userKeys.geminiScout?.trim() || ''
+        : params.userKeys.gemini?.trim() || '';
+    if (!candidateKey) {
+      throw new Error('Enter a Gemini API key first.');
+    }
+    const ai = new GoogleGenAI({
+      apiKey: candidateKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
+      },
+    });
+    try {
+      await runSingleInteractionWithTimeout(
+        ai,
+        {
+          model: 'gemini-3.5-flash-lite',
+          input: 'Reply with OK.',
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+        },
+        15000,
+        params.lang
+      );
+      return {
+        ok: true,
+        slot: params.slot,
+        message:
+          params.lang === 'ru'
+            ? 'Ключ Gemini работает.'
+            : params.lang === 'uz'
+              ? 'Gemini kaliti ishlayapti.'
+              : 'Gemini key verified.',
+      };
+    } catch (err) {
+      const safeMsg = redactApiKeysFromText(
+        err instanceof Error ? err.message : 'Verification failed',
+        [candidateKey]
+      );
+      throw new Error(safeMsg);
+    }
+  }
+
+  const provider = params.slot === 'openrouter' ? 'openrouter' : params.slot === 'groq' ? 'groq' : 'custom';
+  const testModel: AccessibleModelId =
+    provider === 'openrouter'
+      ? 'openrouter/free'
+      : provider === 'groq'
+        ? 'openai/gpt-oss-20b'
+        : 'custom-openai';
+
+  await callOpenAiCompatJson({
+    provider,
+    modelId: testModel,
+    systemInstruction: 'Reply with OK.',
+    userPrompt: 'Ping',
+    timeoutMs: 15000,
+    lang: params.lang,
+    userCredentials: toCompatUserCreds(params.userKeys),
+    useJsonFormat: false,
+    maxTokens: 16,
+  });
+
+  return {
+    ok: true,
+    slot: params.slot,
+    message:
+      params.lang === 'ru'
+        ? 'Ключ проверен и готов к работе.'
+        : params.lang === 'uz'
+          ? 'Kalit tasdiqlandi va ishlashga tayyor.'
+          : 'API key verified and ready.',
+  };
 }
 
 export interface ScoutCandidate {
@@ -335,11 +488,12 @@ export async function runScoutSearch(params: {
   count: number;
   lang: AppLang;
   campaignId?: string;
+  userKeys?: UserApiKeys;
 }): Promise<{
   leads: OutreachLead[];
   citations: SourceCitation[];
   modelUsed: AccessibleModelId;
-  keySource: 'scout' | 'primary';
+  keySource: KeySource;
   summary: string;
 }> {
   const targetCount = Math.max(1, Math.min(8, Math.round(params.count || 4)));
@@ -348,15 +502,18 @@ export async function runScoutSearch(params: {
   const model: AccessibleModelId =
     requestedProvider === 'gemini' ? requestedModel : 'gemini-helium';
   const hasGeminiScoutKey = Boolean(
-    process.env.GEMINI_SCOUT_API_KEY?.trim() || process.env.GEMINI_API_KEY?.trim()
+    params.userKeys?.geminiScout?.trim() ||
+      params.userKeys?.gemini?.trim() ||
+      process.env.GEMINI_SCOUT_API_KEY?.trim() ||
+      process.env.GEMINI_API_KEY?.trim()
   );
   if (requestedProvider !== 'gemini' && !hasGeminiScoutKey) {
     const err = new Error(
       params.lang === 'ru'
-        ? 'Для живого веб-поиска Scout AI нужен GEMINI_API_KEY или GEMINI_SCOUT_API_KEY в Settings > Secrets. Модели OpenRouter, Groq и Custom работают для Writer AI и чата профиля.'
+        ? 'Для живого веб-поиска Scout AI добавьте свой Gemini API-ключ в разделе «Настройка ИИ». Модели OpenRouter, Groq и Custom работают для Writer AI и чата профиля.'
         : params.lang === 'uz'
-          ? 'Scout AI jonli veb-qidiruvi uchun Settings > Secrets bo‘limida GEMINI_API_KEY yoki GEMINI_SCOUT_API_KEY kerak. OpenRouter, Groq va Custom modellari Writer AI va profil chatida ishlaydi.'
-          : 'Scout AI live web search requires GEMINI_API_KEY or GEMINI_SCOUT_API_KEY in Settings > Secrets. OpenRouter, Groq, and Custom models work natively for Writer AI and Profile Chat.'
+          ? 'Scout AI jonli veb-qidiruvi uchun «AI sozlamalari» bo‘limida Gemini API kalitingizni qo‘shing. OpenRouter, Groq va Custom modellari Writer AI va profil chatida ishlaydi.'
+          : 'Scout AI live web search requires your Gemini API key in AI Setup. OpenRouter, Groq, and Custom models work natively for Writer AI and Profile Chat.'
     );
     err.name = 'ConfigError';
     throw err;
@@ -392,7 +549,7 @@ export async function runScoutSearch(params: {
       thinking_level: thinkingLevelFor(targetModel, 'balanced'),
     },
     store: false,
-  }));
+  }), { userKeys: params.userKeys });
 
   const groundedText = extractOutputText(step1.interaction);
   const allCitations = extractCitationsFromInteraction(step1.interaction);
@@ -464,7 +621,7 @@ export async function runScoutSearch(params: {
       thinking_level: 'low',
     },
     store: false,
-  }));
+  }), { userKeys: params.userKeys });
 
   const structured = parseJsonSafely<{ summary?: string; contacts?: Array<Record<string, unknown>> }>(
     extractOutputText(step2.interaction)
@@ -550,6 +707,7 @@ export async function runWriterDraft(params: {
   customInstruction?: string;
   includeSignature?: boolean;
   lang: AppLang;
+  userKeys?: UserApiKeys;
 }): Promise<{
   subject: string;
   body: string;
@@ -625,7 +783,7 @@ export async function runWriterDraft(params: {
         thinking_level: thinkingLevelFor(targetModel, 'balanced'),
       },
       store: false,
-    }));
+    }), { userKeys: params.userKeys });
     rawTextOutput = extractOutputText(res.interaction);
     modelUsed = res.modelUsed;
   } else {
@@ -636,6 +794,7 @@ export async function runWriterDraft(params: {
       userPrompt: prompt,
       timeoutMs: 28000,
       lang: params.lang,
+      userCredentials: toCompatUserCreds(params.userKeys),
     });
     rawTextOutput = res.text;
     modelUsed = res.modelUsed;
@@ -683,6 +842,7 @@ export async function runProfileChatUpdate(params: {
   currentProfile: Partial<OutreachProfile>;
   model: AccessibleModelId;
   lang: AppLang;
+  userKeys?: UserApiKeys;
 }): Promise<ProfileUpdateProposal & { modelUsed: AccessibleModelId }> {
   const model = normalizeModel(params.model, 'gemini-helium');
 
@@ -762,7 +922,7 @@ export async function runProfileChatUpdate(params: {
         },
         store: false,
       }),
-      { timeoutMs: 20000, fallbackTimeoutMs: 18000 }
+      { timeoutMs: 20000, fallbackTimeoutMs: 18000, userKeys: params.userKeys }
     );
     rawTextOutput = extractOutputText(res.interaction);
     modelUsed = res.modelUsed;
@@ -774,6 +934,7 @@ export async function runProfileChatUpdate(params: {
       userPrompt,
       timeoutMs: 25000,
       lang: params.lang,
+      userCredentials: toCompatUserCreds(params.userKeys),
     });
     rawTextOutput = res.text;
     modelUsed = res.modelUsed;
@@ -828,6 +989,7 @@ export async function runProfilePdfImport(params: {
   mode?: 'merge' | 'replace';
   model: AccessibleModelId;
   lang: AppLang;
+  userKeys?: UserApiKeys;
 }): Promise<ProfileUpdateProposal & { modelUsed: AccessibleModelId }> {
   const cleanBase64 = params.pdfBase64
     .replace(/^data:application\/pdf;base64,/i, '')
@@ -888,13 +1050,17 @@ export async function runProfilePdfImport(params: {
   const requestedProvider = getProviderForModel(requestedModel);
   const model: AccessibleModelId =
     requestedProvider === 'gemini' ? requestedModel : 'gemini-helium';
-  if (requestedProvider !== 'gemini' && !process.env.GEMINI_API_KEY?.trim()) {
+  if (
+    requestedProvider !== 'gemini' &&
+    !params.userKeys?.gemini?.trim() &&
+    !process.env.GEMINI_API_KEY?.trim()
+  ) {
     const err = new Error(
       params.lang === 'ru'
-        ? 'Чтение PDF-резюме требует GEMINI_API_KEY в Settings > Secrets. Обычный чат профиля работает с OpenRouter, Groq и Custom.'
+        ? 'Чтение PDF-резюме требует Gemini API-ключ в разделе «Настройка ИИ». Обычный чат профиля работает с OpenRouter, Groq и Custom.'
         : params.lang === 'uz'
-          ? 'PDF rezyume o‘qish uchun Settings > Secrets bo‘limida GEMINI_API_KEY kerak. Oddiy profil chati OpenRouter, Groq va Custom bilan ishlaydi.'
-          : 'PDF resume scanning requires GEMINI_API_KEY in Settings > Secrets. Profile chat works with OpenRouter, Groq, and Custom models.'
+          ? 'PDF rezyume o‘qish uchun «AI sozlamalari» bo‘limida Gemini API kaliti kerak. Oddiy profil chati OpenRouter, Groq va Custom bilan ishlaydi.'
+          : 'PDF resume scanning requires your Gemini API key in AI Setup. Profile chat works with OpenRouter, Groq, and Custom models.'
     );
     err.name = 'ConfigError';
     throw err;
@@ -988,7 +1154,7 @@ export async function runProfilePdfImport(params: {
       },
       store: false,
     }),
-    { timeoutMs: 35000, fallbackTimeoutMs: 28000 }
+    { timeoutMs: 35000, fallbackTimeoutMs: 28000, userKeys: params.userKeys }
   );
 
   const raw = parseJsonSafely<{

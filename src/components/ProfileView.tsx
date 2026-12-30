@@ -9,6 +9,7 @@ import {
   Save,
   Sparkles,
 } from 'lucide-react';
+import { authedAiFetch } from '../lib/apiClient.ts';
 import { tr, useI18n } from '../lib/i18n.tsx';
 import { countFilledProfileFields, getProfileFieldLabel } from '../lib/outreachUtils.ts';
 import type {
@@ -193,9 +194,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     try {
       const model =
         agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
-      const res = await fetch('/api/v1/profile/chat', {
+      const res = await authedAiFetch('/api/v1/profile/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           message,
@@ -319,9 +319,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       const model =
         agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
 
-      const res = await fetch('/api/v1/profile/import-pdf', {
+      const res = await authedAiFetch('/api/v1/profile/import-pdf', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           pdfBase64: base64,

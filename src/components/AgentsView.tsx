@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
-  KeyRound,
   Loader2,
   MailCheck,
   Save,
@@ -11,6 +10,7 @@ import {
 import { tr, useI18n } from '../lib/i18n.tsx';
 import { getModelLabel } from '../lib/outreachUtils.ts';
 import { ACCESSIBLE_MODELS } from '../shared/models.ts';
+import { ApiKeysPanel } from './ApiKeysPanel.tsx';
 import type {
   AccessibleModelId,
   AccessibleModelSpec,
@@ -429,178 +429,19 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
           </div>
         </section>
 
-        {/* Read-only Server Key Configuration Status */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-slate-700" aria-hidden="true" />
-            <h2 className="text-base font-bold text-slate-950">
-              {tr(lang, {
-                en: 'API Key Connections (Bring Your Own Keys)',
-                ru: 'Подключение своих ключей API',
-                uz: 'O‘z API kalitlaringiz ulanishi',
-              })}
-            </h2>
-          </div>
-          <p className="mt-1 text-xs leading-relaxed text-slate-600">
-            {tr(lang, {
-              en: 'For security, keys are never entered in the browser or stored in your profile. Add your own keys in Settings > Secrets and our server routes every request privately.',
-              ru: 'Для безопасности ключи не вводятся в браузере и не сохраняются в профиле. Добавляйте свои ключи в Settings > Secrets — сервер отправляет запросы напрямую.',
-              uz: 'Xavfsizlik uchun kalitlar brauzerga kiritilmaydi va profilda saqlanmaydi. O‘z kalitlaringizni Settings > Secrets bo‘limiga qo‘shing — server so‘rovlarni xavfsiz yuboradi.',
-            })}
-          </p>
+        {/* Per-User Bring Your Own API Keys Vault */}
+        <ApiKeysPanel
+          serverStatus={status}
+          serverStatusLoaded={statusLoaded}
+        />
 
-          <div className="mt-4 divide-y divide-slate-100 rounded-xl border border-slate-200 text-xs">
-            <div className="flex items-center justify-between gap-3 px-4 py-3">
-              <div>
-                <p className="font-mono font-semibold text-slate-900">GEMINI_API_KEY</p>
-                <p className="text-slate-500">
-                  {tr(lang, {
-                    en: 'Gemini primary key (web search, PDF reading, writing)',
-                    ru: 'Основной ключ Gemini (веб-поиск, чтение PDF, письма)',
-                    uz: 'Asosiy Gemini kaliti (qidiruv, PDF o‘qish, xatlar)',
-                  })}
-                </p>
-              </div>
-              <span
-                className={`shrink-0 font-semibold ${
-                  !statusLoaded
-                    ? 'text-slate-400'
-                    : status.primaryKeyConfigured
-                      ? 'text-emerald-700'
-                      : 'text-amber-700'
-                }`}
-              >
-                {!statusLoaded
-                  ? '...'
-                  : status.primaryKeyConfigured
-                    ? tr(lang, { en: 'Attached', ru: 'Подключен', uz: 'Ulangan' })
-                    : tr(lang, { en: 'Add in Settings > Secrets', ru: 'Добавьте в Secrets', uz: 'Secrets ga qo‘shing' })}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 px-4 py-3">
-              <div>
-                <p className="font-mono font-semibold text-slate-900">GEMINI_SCOUT_API_KEY</p>
-                <p className="text-slate-500">
-                  {tr(lang, {
-                    en: 'Optional second Gemini key dedicated to Scout AI search',
-                    ru: 'Опциональный второй ключ Gemini для поиска Scout AI',
-                    uz: 'Scout AI qidiruvi uchun ixtiyoriy ikkinchi Gemini kaliti',
-                  })}
-                </p>
-              </div>
-              <span
-                className={`shrink-0 font-semibold ${
-                  !statusLoaded
-                    ? 'text-slate-400'
-                    : status.scoutKeyConfigured
-                      ? 'text-emerald-700'
-                      : 'text-slate-500'
-                }`}
-              >
-                {!statusLoaded
-                  ? '...'
-                  : status.scoutKeyConfigured
-                    ? tr(lang, { en: 'Separate key attached', ru: 'Отдельный ключ', uz: 'Alohida kalit' })
-                    : tr(lang, { en: 'Optional', ru: 'Опционально', uz: 'Ixtiyoriy' })}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 px-4 py-3">
-              <div>
-                <p className="font-mono font-semibold text-slate-900">OPENROUTER_API_KEY</p>
-                <p className="text-slate-500">
-                  {tr(lang, {
-                    en: 'Free open-weight models (Gemma 4, Nemotron, GLM, Auto-Free)',
-                    ru: 'Бесплатные open-weight модели (Gemma 4, Nemotron, GLM, Auto-Free)',
-                    uz: 'Bepul ochiq modellar (Gemma 4, Nemotron, GLM, Auto-Free)',
-                  })}
-                </p>
-              </div>
-              <span
-                className={`shrink-0 font-semibold ${
-                  !statusLoaded
-                    ? 'text-slate-400'
-                    : status.openrouterKeyConfigured
-                      ? 'text-emerald-700'
-                      : 'text-slate-500'
-                }`}
-              >
-                {!statusLoaded
-                  ? '...'
-                  : status.openrouterKeyConfigured
-                    ? tr(lang, { en: 'Attached', ru: 'Подключен', uz: 'Ulangan' })
-                    : tr(lang, { en: 'Optional', ru: 'Опционально', uz: 'Ixtiyoriy' })}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 px-4 py-3">
-              <div>
-                <p className="font-mono font-semibold text-slate-900">GROQ_API_KEY</p>
-                <p className="text-slate-500">
-                  {tr(lang, {
-                    en: 'Fast free-tier open-weight models (GPT-OSS 120B/20B, Qwen 3.8)',
-                    ru: 'Быстрые бесплатные модели (GPT-OSS 120B/20B, Qwen 3.8)',
-                    uz: 'Tez bepul modellar (GPT-OSS 120B/20B, Qwen 3.8)',
-                  })}
-                </p>
-              </div>
-              <span
-                className={`shrink-0 font-semibold ${
-                  !statusLoaded
-                    ? 'text-slate-400'
-                    : status.groqKeyConfigured
-                      ? 'text-emerald-700'
-                      : 'text-slate-500'
-                }`}
-              >
-                {!statusLoaded
-                  ? '...'
-                  : status.groqKeyConfigured
-                    ? tr(lang, { en: 'Attached', ru: 'Подключен', uz: 'Ulangan' })
-                    : tr(lang, { en: 'Optional', ru: 'Опционально', uz: 'Ixtiyoriy' })}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 px-4 py-3">
-              <div>
-                <p className="font-mono font-semibold text-slate-900">
-                  CUSTOM_AI_BASE_URL · CUSTOM_AI_API_KEY
-                </p>
-                <p className="text-slate-500">
-                  {tr(lang, {
-                    en: 'Any HTTPS OpenAI-compatible open-source host (plus optional CUSTOM_AI_MODEL)',
-                    ru: 'Любой HTTPS OpenAI-совместимый сервер (и опционально CUSTOM_AI_MODEL)',
-                    uz: 'Har qanday HTTPS OpenAI-mos ochiq server (va ixtiyoriy CUSTOM_AI_MODEL)',
-                  })}
-                </p>
-              </div>
-              <span
-                className={`shrink-0 font-semibold ${
-                  !statusLoaded
-                    ? 'text-slate-400'
-                    : status.customConfigured
-                      ? 'text-emerald-700'
-                      : 'text-slate-500'
-                }`}
-              >
-                {!statusLoaded
-                  ? '...'
-                  : status.customConfigured
-                    ? tr(lang, { en: 'Attached', ru: 'Подключен', uz: 'Ulangan' })
-                    : tr(lang, { en: 'Optional', ru: 'Опционально', uz: 'Ixtiyoriy' })}
-              </span>
-            </div>
-          </div>
-
-          <div className="mt-4 text-xs text-slate-500">
-            {tr(lang, {
-              en: `Active pairing: ${draft.mode === 'dual' ? `${getModelLabel(draft.scoutModel)} (Scout) + ${getModelLabel(draft.writerModel)} (Writer)` : `${getModelLabel(draft.primaryModel)} (All-in-One)`}`,
-              ru: `Активная связка: ${draft.mode === 'dual' ? `${getModelLabel(draft.scoutModel)} (Scout) + ${getModelLabel(draft.writerModel)} (Writer)` : `${getModelLabel(draft.primaryModel)} (один ИИ)`}`,
-              uz: `Faol juftlik: ${draft.mode === 'dual' ? `${getModelLabel(draft.scoutModel)} (Scout) + ${getModelLabel(draft.writerModel)} (Writer)` : `${getModelLabel(draft.primaryModel)} (bitta AI)`}`,
-            })}
-          </div>
-        </section>
+        <p className="text-xs text-slate-500">
+          {tr(lang, {
+            en: `Active pairing: ${draft.mode === 'dual' ? `${getModelLabel(draft.scoutModel)} (Scout) + ${getModelLabel(draft.writerModel)} (Writer)` : `${getModelLabel(draft.primaryModel)} (All-in-One)`}`,
+            ru: `Активная связка: ${draft.mode === 'dual' ? `${getModelLabel(draft.scoutModel)} (Scout) + ${getModelLabel(draft.writerModel)} (Writer)` : `${getModelLabel(draft.primaryModel)} (один ИИ)`}`,
+            uz: `Faol juftlik: ${draft.mode === 'dual' ? `${getModelLabel(draft.scoutModel)} (Scout) + ${getModelLabel(draft.writerModel)} (Writer)` : `${getModelLabel(draft.primaryModel)} (bitta AI)`}`,
+          })}
+        </p>
 
         {/* Gmail Connection */}
         <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">

@@ -510,6 +510,74 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["approvalId", "ownerId", "channel", "subject", "replyText", "managerSigner", "createdAt"]
+    },
+    "UserApiKeyVault": {
+      "title": "UserApiKeyVault",
+      "description": "Zero-knowledge client-encrypted (AES-256-GCM + PBKDF2) user API key record. Plaintext keys are never written to Firestore.",
+      "type": "object",
+      "properties": {
+        "slotId": {
+          "type": "string",
+          "enum": ["gemini", "gemini_scout", "openrouter", "groq", "custom"]
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "version": {
+          "type": "number"
+        },
+        "ciphertext": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 4096
+        },
+        "iv": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64
+        },
+        "salt": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64
+        },
+        "iterations": {
+          "type": "number"
+        },
+        "maskedKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "metaLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "slotId",
+        "ownerId",
+        "version",
+        "ciphertext",
+        "iv",
+        "salt",
+        "iterations",
+        "maskedKey",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -524,6 +592,10 @@
     "/users/{userId}/agentConfig/{configId}": {
       "schema": { "$ref": "#/entities/AgentConfig" },
       "description": "Single vs Dual AI configuration and model preferences."
+    },
+    "/users/{userId}/apiKeys/{slotId}": {
+      "schema": { "$ref": "#/entities/UserApiKeyVault" },
+      "description": "Passphrase-encrypted (AES-256-GCM) per-user API keys isolated strictly by verified owner UID."
     },
     "/users/{userId}/campaigns/{campaignId}": {
       "schema": { "$ref": "#/entities/OutreachCampaign" },

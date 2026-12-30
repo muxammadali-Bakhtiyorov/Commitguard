@@ -154,6 +154,53 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidApiKeyVault(data, userId, slotId) {
+      return data.keys().hasAll([
+          'slotId',
+          'ownerId',
+          'version',
+          'ciphertext',
+          'iv',
+          'salt',
+          'iterations',
+          'maskedKey',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'slotId',
+          'ownerId',
+          'version',
+          'ciphertext',
+          'iv',
+          'salt',
+          'iterations',
+          'maskedKey',
+          'metaLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.slotId is string
+        && data.slotId == slotId
+        && slotId in ['gemini', 'gemini_scout', 'openrouter', 'groq', 'custom']
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.version is number && data.version == 1
+        && data.ciphertext is string && data.ciphertext.size() >= 16 && data.ciphertext.size() <= 4096
+        && data.iv is string && data.iv.size() >= 12 && data.iv.size() <= 64
+        && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 64
+        && data.iterations is number && data.iterations >= 100000 && data.iterations <= 1000000
+        && data.maskedKey is string
+        && data.maskedKey.size() >= 4
+        && data.maskedKey.size() <= 20
+        && data.maskedKey.matches('^.{0,6}\\*\\*\\*\\*.{0,6}$')
+        && (!('metaLabel' in data) || (data.metaLabel is string && data.metaLabel.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidOutreachCampaign(data, userId, campaignId) {
       return data.keys().hasAll([
           'campaignId',
@@ -437,6 +484,30 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time;
         allow delete: if isValidId(userId) && isValidSubId(configId) && isVerifiedOwner(userId);
+      }
+
+      match /apiKeys/{slotId} {
+        allow get: if isValidId(userId) && isValidSubId(slotId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidSubId(slotId)
+          && isVerifiedOwner(userId)
+          && isValidApiKeyVault(incoming(), userId, slotId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidSubId(slotId)
+          && isVerifiedOwner(userId)
+          && isValidApiKeyVault(incoming(), userId, slotId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'version', 'ciphertext', 'iv', 'salt', 'iterations', 'maskedKey', 'metaLabel', 'updatedAt'
+          ])
+          && incoming().slotId == existing().slotId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidSubId(slotId) && isVerifiedOwner(userId);
       }
 
       match /campaigns/{campaignId} {

@@ -38,7 +38,10 @@ function isBlockedHostname(hostname: string): boolean {
   return false;
 }
 
-export function resolveSafeCustomBaseUrl(rawUrl?: string): string | null {
+export function resolveSafeCustomBaseUrl(
+  rawUrl?: string,
+  options?: { requireHttps?: boolean }
+): string | null {
   const trimmed = (rawUrl ?? '').trim();
   if (!trimmed) return null;
   let parsed: URL;
@@ -47,7 +50,8 @@ export function resolveSafeCustomBaseUrl(rawUrl?: string): string | null {
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+  const allowedProtocols = options?.requireHttps ? ['https:'] : ['https:', 'http:'];
+  if (!allowedProtocols.includes(parsed.protocol)) {
     return null;
   }
   if (parsed.username || parsed.password) {
@@ -89,20 +93,20 @@ function makeConfigError(message: string): Error {
 }
 
 function localizedMissingKey(provider: Exclude<AiProviderId, 'gemini'>, lang: AppLang): string {
-  const secretHint =
+  const providerName =
     provider === 'openrouter'
-      ? 'OPENROUTER_API_KEY'
+      ? 'OpenRouter'
       : provider === 'groq'
-        ? 'GROQ_API_KEY'
-        : 'CUSTOM_AI_BASE_URL + CUSTOM_AI_API_KEY';
+        ? 'Groq'
+        : 'Custom OpenAI-compatible';
 
   if (lang === 'ru') {
-    return `Секрет ${secretHint} не настроен. Добавьте его в Settings > Secrets и повторите попытку.`;
+    return `Ключ ${providerName} не добавлен. Укажите свой ключ в разделе «Настройка ИИ».`;
   }
   if (lang === 'uz') {
-    return `${secretHint} sozlanmagan. Uni Settings > Secrets bo‘limiga qo‘shib, qayta urinib ko‘ring.`;
+    return `${providerName} kaliti kiritilmagan. «AI sozlamalari» bo‘limida o‘z kalitingizni qo‘shing.`;
   }
-  return `${secretHint} is not configured. Add it in Settings > Secrets and try again.`;
+  return `No ${providerName} API key found. Add your own key in AI Setup.`;
 }
 
 function localizedTimeout(lang: AppLang, seconds: number, label: string): string {
@@ -115,13 +119,29 @@ function localizedTimeout(lang: AppLang, seconds: number, label: string): string
   return `${label} did not respond within ${seconds}s. Please try again or pick another model.`;
 }
 
+export interface OpenAiCompatUserCredentials {
+  openrouterKey?: string;
+  groqKey?: string;
+  customApiKey?: string;
+  customBaseUrl?: string;
+  customModel?: string;
+}
+
 function resolveProviderTarget(
   provider: Exclude<AiProviderId, 'gemini'>,
   modelId: AccessibleModelId,
-  lang: AppLang
-): { endpoint: string; apiKey: string; remoteModel: string; extraHeaders: Record<string, string> } {
+  lang: AppLang,
+  userCreds?: OpenAiCompatUserCredentials
+): {
+  endpoint: string;
+  apiKey: string;
+  remoteModel: string;
+  extraHeaders: Record<string, string>;
+  keySource: 'user' | 'server';
+} {
   if (provider === 'openrouter') {
-    const apiKey = process.env.OPENROUTER_API_KEY?.trim() || '';
+    const userKey = userCreds?.openrouterKey?.trim() || '';
+    const apiKey = userKey || process.env.OPENROUTER_API_KEY?.trim() || '';
     if (!apiKey) throw makeConfigError(localizedMissingKey('openrouter', lang));
     const extraHeaders: Record<string, string> = {
       'X-Title': 'CommitGuard',
@@ -142,17 +162,51 @@ function resolveProviderTarget(
       apiKey,
       remoteModel: modelId,
       extraHeaders,
+      keySource: userKey ? 'user' : 'server',
     };
   }
 
   if (provider === 'groq') {
-    const apiKey = process.env.GROQ_API_KEY?.trim() || '';
+    const userKey = userCreds?.groqKey?.trim() || '';
+    const apiKey = userKey || process.env.GROQ_API_KEY?.trim() || '';
     if (!apiKey) throw makeConfigError(localizedMissingKey('groq', lang));
     return {
       endpoint: 'https://api.groq.com/openai/v1/chat/completions',
       apiKey,
       remoteModel: modelId,
       extraHeaders: {},
+      keySource: userKey ? 'user' : 'server',
+    };
+  }
+
+  const userKey = userCreds?.customApiKey?.trim() || '';
+  const userBaseUrl = userCreds?.customBaseUrl?.trim() || '';
+  if (userKey || userBaseUrl) {
+    if (!userKey || !userBaseUrl) {
+      throw makeConfigError(
+        lang === 'ru'
+          ? 'Для своего сервера укажите и HTTPS URL, и API-ключ в разделе «Настройка ИИ».'
+          : lang === 'uz'
+            ? 'Maxsus server uchun «AI sozlamalari» bo‘limida HTTPS URL va API kalitni birga kiriting.'
+            : 'For a custom endpoint, enter both the HTTPS Base URL and API key in AI Setup.'
+      );
+    }
+    const userEndpoint = resolveSafeCustomBaseUrl(userBaseUrl, { requireHttps: true });
+    if (!userEndpoint) {
+      throw makeConfigError(
+        lang === 'ru'
+          ? 'Разрешены только публичные HTTPS-адреса (без localhost и внутренних IP).'
+          : lang === 'uz'
+            ? 'Faqat ochiq HTTPS manzillar ruxsat etiladi (localhost va ichki IP manzillarsiz).'
+            : 'Only public HTTPS endpoints are allowed for custom keys (no localhost or private IPs).'
+      );
+    }
+    return {
+      endpoint: userEndpoint,
+      apiKey: userKey,
+      remoteModel: userCreds?.customModel?.trim() || 'default',
+      extraHeaders: {},
+      keySource: 'user',
     };
   }
 
@@ -167,7 +221,13 @@ function resolveProviderTarget(
     apiKey,
     remoteModel,
     extraHeaders: {},
+    keySource: 'server',
   };
+}
+
+function redactKey(text: string, apiKey: string): string {
+  if (!apiKey || apiKey.length < 8) return text;
+  return text.split(apiKey).join('[REDACTED]');
 }
 
 function extractMessageText(payload: unknown): string {
@@ -200,6 +260,7 @@ async function postChatCompletion(params: {
   timeoutMs: number;
   lang: AppLang;
   providerLabel: string;
+  maxTokens?: number;
 }): Promise<{ ok: boolean; status: number; text: string; rawError: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), params.timeoutMs);
@@ -216,9 +277,13 @@ async function postChatCompletion(params: {
     if (params.useJsonFormat) {
       body.response_format = { type: 'json_object' };
     }
+    if (params.maxTokens) {
+      body.max_tokens = params.maxTokens;
+    }
 
     const res = await fetch(params.endpoint, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${params.apiKey}`,
@@ -242,7 +307,12 @@ async function postChatCompletion(params: {
       } catch {
         // Keep generic HTTP error text
       }
-      return { ok: false, status: res.status, text: '', rawError: errMsg };
+      return {
+        ok: false,
+        status: res.status,
+        text: '',
+        rawError: redactKey(errMsg, params.apiKey),
+      };
     }
 
     let parsed: unknown;
@@ -271,7 +341,8 @@ async function postChatCompletion(params: {
       timeoutErr.name = 'TimeoutError';
       throw timeoutErr;
     }
-    throw err;
+    const msg = err instanceof Error ? err.message : 'Request failed';
+    throw new Error(redactKey(msg, params.apiKey));
   } finally {
     clearTimeout(timer);
   }
@@ -284,8 +355,16 @@ export async function callOpenAiCompatJson(params: {
   userPrompt: string;
   timeoutMs?: number;
   lang: AppLang;
-}): Promise<{ text: string; modelUsed: AccessibleModelId }> {
-  const target = resolveProviderTarget(params.provider, params.modelId, params.lang);
+  userCredentials?: OpenAiCompatUserCredentials;
+  useJsonFormat?: boolean;
+  maxTokens?: number;
+}): Promise<{ text: string; modelUsed: AccessibleModelId; keySource: 'user' | 'server' }> {
+  const target = resolveProviderTarget(
+    params.provider,
+    params.modelId,
+    params.lang,
+    params.userCredentials
+  );
   const timeoutMs = params.timeoutMs ?? 25000;
   const providerLabel =
     params.provider === 'openrouter'
@@ -301,19 +380,21 @@ export async function callOpenAiCompatJson(params: {
     systemInstruction: params.systemInstruction,
     userPrompt: params.userPrompt,
     extraHeaders: target.extraHeaders,
-    useJsonFormat: true,
+    useJsonFormat: params.useJsonFormat !== false,
     timeoutMs,
     lang: params.lang,
     providerLabel,
+    maxTokens: params.maxTokens,
   });
 
   if (first.ok) {
-    return { text: first.text, modelUsed: params.modelId };
+    return { text: first.text, modelUsed: params.modelId, keySource: target.keySource };
   }
 
   // Some free open-weight models reject strict response_format=json_object. Retry once plainly.
   const lowerErr = first.rawError.toLowerCase();
   if (
+    params.useJsonFormat !== false &&
     first.status === 400 &&
     (lowerErr.includes('response_format') || lowerErr.includes('json_object') || lowerErr.includes('json mode'))
   ) {
@@ -328,9 +409,10 @@ export async function callOpenAiCompatJson(params: {
       timeoutMs,
       lang: params.lang,
       providerLabel,
+      maxTokens: params.maxTokens,
     });
     if (retry.ok) {
-      return { text: retry.text, modelUsed: params.modelId };
+      return { text: retry.text, modelUsed: params.modelId, keySource: target.keySource };
     }
     throw new Error(`${providerLabel} error (${retry.status}): ${retry.rawError}`);
   }

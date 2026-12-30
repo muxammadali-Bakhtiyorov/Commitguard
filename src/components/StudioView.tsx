@@ -16,6 +16,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { authedAiFetch } from '../lib/apiClient.ts';
 import { tr, useI18n } from '../lib/i18n.tsx';
 import {
   countFilledProfileFields,
@@ -196,9 +197,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
     const writerModel = agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
 
     try {
-      const response = await fetch('/api/v1/outreach/run', {
+      const response = await authedAiFetch('/api/v1/outreach/run', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: cleanPrompt,
           mode: agentConfig.mode,
@@ -339,9 +339,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
         err instanceof Error
           ? err.message
           : tr(lang, {
-              en: 'Outreach run failed. Check your server AI key configuration in Settings > Secrets.',
-              ru: 'Ошибка запроса. Проверьте ключ ИИ в Settings > Secrets.',
-              uz: 'So‘rov amalga oshmadi. AI kalitini Settings > Secrets bo‘limida tekshiring.',
+              en: 'Outreach run failed. Add your API key in AI Setup or check your connection.',
+              ru: 'Ошибка запроса. Добавьте свой API-ключ в разделе «Настройка ИИ».',
+              uz: 'So‘rov amalga oshmadi. «AI sozlamalari» bo‘limida o‘z API kalitingizni qo‘shing.',
             })
       );
     }
@@ -365,9 +365,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
     setErrorMessage(null);
     try {
       const writerModel = agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
-      const res = await fetch('/api/v1/outreach/write', {
+      const res = await authedAiFetch('/api/v1/outreach/write', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           lead,
           campaignGoal: prompt.trim() || lead.matchReason || 'Introduce myself and explore collaboration.',
@@ -458,9 +457,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 45000);
     try {
-      const res = await fetch('/api/v1/profile/chat', {
+      const res = await authedAiFetch('/api/v1/profile/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           message: note,

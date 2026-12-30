@@ -1,5 +1,10 @@
 import express from 'express';
 import {
+  extractUserApiKeys,
+  redactApiKeysFromText,
+  requireFirebaseAuth,
+} from './auth.ts';
+import {
   runCommitGuardPipeline,
   runCommitGuardPipelineStream,
 } from './guardrailPipeline.ts';
@@ -10,6 +15,7 @@ import {
   runProfilePdfImport,
   runScoutSearch,
   runWriterDraft,
+  testUserApiKey,
 } from './outreachPipeline.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
 import {
@@ -26,6 +32,7 @@ import {
 import type {
   AccessibleModelId,
   AgentMode,
+  ApiKeySlotId,
   AppLang,
   BusinessProfile,
   ChannelId,
@@ -54,13 +61,30 @@ function resolveLang(raw: unknown): AppLang {
   return 'en';
 }
 
-function localizedError(err: unknown, lang: AppLang, fallbackEn: string, fallbackRu: string, fallbackUz: string): string {
+function localizedError(
+  err: unknown,
+  lang: AppLang,
+  fallbackEn: string,
+  fallbackRu: string,
+  fallbackUz: string,
+  secrets: Array<string | undefined> = []
+): string {
   if (err instanceof Error && err.message.trim()) {
-    return err.message;
+    return secrets.length > 0 ? redactApiKeysFromText(err.message, secrets) : err.message;
   }
   if (lang === 'ru') return fallbackRu;
   if (lang === 'uz') return fallbackUz;
   return fallbackEn;
+}
+
+function userKeySecrets(userKeys: ReturnType<typeof extractUserApiKeys>): Array<string | undefined> {
+  return [
+    userKeys.gemini,
+    userKeys.geminiScout,
+    userKeys.openrouter,
+    userKeys.groq,
+    userKeys.customApiKey,
+  ];
 }
 
 // Health check
@@ -70,11 +94,45 @@ app.get('/api/health', (_req, res) => {
 
 // Read-only AI key presence & accessible models (never exposes secrets)
 app.get('/api/v1/ai/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json(getServerAiStatus());
 });
 
+// Verify a user-supplied BYOK API key without storing or logging it
+const VALID_KEY_SLOTS = new Set<ApiKeySlotId>([
+  'gemini',
+  'gemini_scout',
+  'openrouter',
+  'groq',
+  'custom',
+]);
+app.post('/api/v1/keys/test', requireFirebaseAuth, async (req, res) => {
+  const body = (req.body ?? {}) as { slot?: ApiKeySlotId; lang?: AppLang };
+  const lang = resolveLang(body.lang);
+  const slot = body.slot;
+  if (!slot || !VALID_KEY_SLOTS.has(slot)) {
+    return res.status(400).json({ error: 'Valid key slot is required.' });
+  }
+  const userKeys = extractUserApiKeys(req);
+  try {
+    const result = await testUserApiKey({ slot, userKeys, lang });
+    return res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Key verification failed.';
+    const safeMsg = redactApiKeysFromText(msg, [
+      userKeys.gemini,
+      userKeys.geminiScout,
+      userKeys.openrouter,
+      userKeys.groq,
+      userKeys.customApiKey,
+    ]);
+    return res.status(400).json({ ok: false, error: safeMsg });
+  }
+});
+
 // Full proactive outreach pipeline (SSE streaming: Scout AI -> Writer AI)
-app.post('/api/v1/outreach/run', async (req, res) => {
+app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
+  const userKeys = extractUserApiKeys(req);
   const body = (req.body ?? {}) as {
     prompt?: string;
     mode?: AgentMode;
@@ -153,6 +211,7 @@ app.post('/api/v1/outreach/run', async (req, res) => {
       count,
       lang,
       campaignId,
+      userKeys,
     });
 
     sendSse('scout_results', {
@@ -210,6 +269,7 @@ app.post('/api/v1/outreach/run', async (req, res) => {
           model: writerModel,
           includeSignature,
           lang,
+          userKeys,
         });
         actualWriterModel = draft.modelUsed;
         const updatedLead: OutreachLead = {
@@ -239,7 +299,8 @@ app.post('/api/v1/outreach/run', async (req, res) => {
             lang,
             'Could not draft email for this contact.',
             'Не удалось написать письмо для этого контакта.',
-            'Bu kontakt uchun xat yozib bo‘lmadi.'
+            'Bu kontakt uchun xat yozib bo‘lmadi.',
+            userKeySecrets(userKeys)
           ),
         });
       }
@@ -254,15 +315,20 @@ app.post('/api/v1/outreach/run', async (req, res) => {
       writerModelUsed: actualWriterModel,
     });
   } catch (err) {
-    console.error('[CommitGuard /api/v1/outreach/run]', err);
+    const safeErrMsg = localizedError(
+      err,
+      lang,
+      'Outreach run failed. Please try again.',
+      'Не удалось выполнить поиск и генерацию писем.',
+      'Qidiruv va xat yozish jarayoni amalga oshmadi.',
+      userKeySecrets(userKeys)
+    );
+    console.error('[CommitGuard /api/v1/outreach/run]', {
+      errorName: err instanceof Error ? err.name : 'Error',
+      message: safeErrMsg,
+    });
     sendSse('error', {
-      error: localizedError(
-        err,
-        lang,
-        'Outreach run failed. Please try again.',
-        'Не удалось выполнить поиск и генерацию писем.',
-        'Qidiruv va xat yozish jarayoni amalga oshmadi.'
-      ),
+      error: safeErrMsg,
     });
   } finally {
     if (!res.writableEnded) {
@@ -272,7 +338,8 @@ app.post('/api/v1/outreach/run', async (req, res) => {
 });
 
 // Scout-only search endpoint
-app.post('/api/v1/outreach/scout', async (req, res) => {
+app.post('/api/v1/outreach/scout', requireFirebaseAuth, async (req, res) => {
+  const userKeys = extractUserApiKeys(req);
   const body = (req.body ?? {}) as {
     prompt?: string;
     model?: AccessibleModelId;
@@ -302,24 +369,31 @@ app.post('/api/v1/outreach/scout', async (req, res) => {
       count: Math.max(1, Math.min(8, Number(body.count) || 4)),
       lang,
       campaignId: body.campaignId,
+      userKeys,
     });
     return res.json(result);
   } catch (err) {
-    console.error('[CommitGuard /api/v1/outreach/scout]', err);
+    const safeErrMsg = localizedError(
+      err,
+      lang,
+      'Scout search failed.',
+      'Ошибка поиска Scout AI.',
+      'Scout AI qidiruvida xatolik yuz berdi.',
+      userKeySecrets(userKeys)
+    );
+    console.error('[CommitGuard /api/v1/outreach/scout]', {
+      errorName: err instanceof Error ? err.name : 'Error',
+      message: safeErrMsg,
+    });
     return res.status(500).json({
-      error: localizedError(
-        err,
-        lang,
-        'Scout search failed.',
-        'Ошибка поиска Scout AI.',
-        'Scout AI qidiruvida xatolik yuz berdi.'
-      ),
+      error: safeErrMsg,
     });
   }
 });
 
 // Writer single draft / regenerate endpoint
-app.post('/api/v1/outreach/write', async (req, res) => {
+app.post('/api/v1/outreach/write', requireFirebaseAuth, async (req, res) => {
+  const userKeys = extractUserApiKeys(req);
   const body = (req.body ?? {}) as {
     lead?: Partial<OutreachLead>;
     campaignGoal?: string;
@@ -361,24 +435,31 @@ app.post('/api/v1/outreach/write', async (req, res) => {
       customInstruction: body.customInstruction,
       includeSignature: body.includeSignature !== false,
       lang,
+      userKeys,
     });
     return res.json(draft);
   } catch (err) {
-    console.error('[CommitGuard /api/v1/outreach/write]', err);
+    const safeErrMsg = localizedError(
+      err,
+      lang,
+      'Could not generate outreach draft.',
+      'Не удалось создать черновик письма.',
+      'Xat qoralamasini yaratib bo‘lmadi.',
+      userKeySecrets(userKeys)
+    );
+    console.error('[CommitGuard /api/v1/outreach/write]', {
+      errorName: err instanceof Error ? err.name : 'Error',
+      message: safeErrMsg,
+    });
     return res.status(500).json({
-      error: localizedError(
-        err,
-        lang,
-        'Could not generate outreach draft.',
-        'Не удалось создать черновик письма.',
-        'Xat qoralamasini yaratib bo‘lmadi.'
-      ),
+      error: safeErrMsg,
     });
   }
 });
 
 // Chat-to-Profile endpoint (returns structured diff proposal)
-app.post('/api/v1/profile/chat', async (req, res) => {
+app.post('/api/v1/profile/chat', requireFirebaseAuth, async (req, res) => {
+  const userKeys = extractUserApiKeys(req);
   const startedAt = Date.now();
   const body = (req.body ?? {}) as {
     message?: string;
@@ -407,6 +488,7 @@ app.post('/api/v1/profile/chat', async (req, res) => {
       currentProfile: body.currentProfile ?? {},
       model: requestedModel,
       lang,
+      userKeys,
     });
     console.info('[CommitGuard /api/v1/profile/chat]', {
       status: 200,
@@ -429,14 +511,16 @@ app.post('/api/v1/profile/chat', async (req, res) => {
         lang,
         'Could not prepare profile update.',
         'Не удалось подготовить обновление профиля.',
-        'Profil yangilanishini tayyorlab bo‘lmadi.'
+        'Profil yangilanishini tayyorlab bo‘lmadi.',
+        userKeySecrets(userKeys)
       ),
     });
   }
 });
 
 // PDF-to-Profile endpoint (stateless base64 PDF extraction via Gemini Interactions API)
-app.post('/api/v1/profile/import-pdf', async (req, res) => {
+app.post('/api/v1/profile/import-pdf', requireFirebaseAuth, async (req, res) => {
+  const userKeys = extractUserApiKeys(req);
   const startedAt = Date.now();
   const body = (req.body ?? {}) as {
     pdfBase64?: string;
@@ -469,6 +553,7 @@ app.post('/api/v1/profile/import-pdf', async (req, res) => {
       mode: body.mode === 'replace' ? 'replace' : 'merge',
       model: requestedModel,
       lang,
+      userKeys,
     });
     console.info('[CommitGuard /api/v1/profile/import-pdf]', {
       status: 200,
@@ -491,7 +576,8 @@ app.post('/api/v1/profile/import-pdf', async (req, res) => {
         lang,
         'Could not read that PDF file.',
         'Не удалось обработать PDF-файл.',
-        'PDF faylni o‘qib bo‘lmadi.'
+        'PDF faylni o‘qib bo‘lmadi.',
+        userKeySecrets(userKeys)
       ),
     });
   }
