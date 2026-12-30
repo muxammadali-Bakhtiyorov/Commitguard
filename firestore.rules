@@ -37,7 +37,19 @@ service cloud.firestore {
     }
 
     function isAccessibleModel(m) {
-      return m in ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+      return m in [
+        'gemini-helium',
+        'gemini-4-hydrogen',
+        'gemini-3.5-flash-lite',
+        'openrouter/free',
+        'google/gemma-4-31b-it:free',
+        'nvidia/nemotron-3-ultra-550b-a55b:free',
+        'z-ai/glm-5.3:free',
+        'openai/gpt-oss-120b',
+        'openai/gpt-oss-20b',
+        'qwen/qwen3.8-27b',
+        'custom-openai'
+      ];
     }
 
     function isValidUserProfile(data, userId) {

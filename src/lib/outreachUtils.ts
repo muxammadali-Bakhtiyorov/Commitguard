@@ -1,3 +1,4 @@
+import { MODEL_BY_ID } from '../shared/models.ts';
 import type { AccessibleModelId, AppLang, LeadStatus, ProfileEditableField } from '../shared/types.ts';
 import { tr } from './i18n.tsx';
 
@@ -22,9 +23,7 @@ export function isValidEmailAddress(raw?: string | null): boolean {
 }
 
 export function getModelLabel(modelId: AccessibleModelId): string {
-  if (modelId === 'gemini-4-hydrogen') return 'Gemini 4 Hydrogen';
-  if (modelId === 'gemini-3.5-flash-lite') return 'Gemini 3.5 Flash Lite';
-  return 'Gemini Helium';
+  return MODEL_BY_ID.get(modelId)?.label ?? modelId;
 }
 
 export function getLeadStatusLabel(status: LeadStatus, lang: AppLang): string {

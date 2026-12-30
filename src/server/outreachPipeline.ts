@@ -1,4 +1,9 @@
 import { GoogleGenAI } from '@google/genai';
+import {
+  ACCESSIBLE_MODELS,
+  getProviderForModel,
+  normalizeModelId,
+} from '../shared/models.ts';
 import type {
   AccessibleModelId,
   AppLang,
@@ -6,45 +11,13 @@ import type {
   OutreachProfile,
   ProfileEditableField,
   ProfileUpdateProposal,
+  ServerAiStatus,
   SourceCitation,
 } from '../shared/types.ts';
+import { callOpenAiCompatJson, getOpenAiCompatEnvStatus } from './openaiCompat.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
 
-export const ACCESSIBLE_MODELS: Array<{
-  id: AccessibleModelId;
-  label: string;
-  tier: 'free';
-  strength: string;
-  supportsSearch: boolean;
-}> = [
-  {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    tier: 'free',
-    strength: 'Fast, balanced research and natural cold outreach writing',
-    supportsSearch: true,
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    tier: 'free',
-    strength: 'Stronger reasoning for nuanced profile matching and tailored emails',
-    supportsSearch: true,
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    tier: 'free',
-    strength: 'Lightweight, high-headroom fallback for rapid drafts and edits',
-    supportsSearch: true,
-  },
-];
-
-const VALID_MODELS = new Set<AccessibleModelId>([
-  'gemini-helium',
-  'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
-]);
+export { ACCESSIBLE_MODELS };
 
 const PROFILE_MAX_LENGTHS: Record<ProfileEditableField, number> = {
   fullName: 120,
@@ -66,18 +39,20 @@ const EMAIL_REGEX = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
 const clientCache = new Map<string, GoogleGenAI>();
 
 export function normalizeModel(raw?: unknown, fallback: AccessibleModelId = 'gemini-helium'): AccessibleModelId {
-  if (typeof raw === 'string' && VALID_MODELS.has(raw as AccessibleModelId)) {
-    return raw as AccessibleModelId;
-  }
-  return fallback;
+  return normalizeModelId(raw, fallback);
 }
 
-export function getServerAiStatus() {
+export function getServerAiStatus(): ServerAiStatus {
   const primaryKeyConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
   const scoutKeyConfigured = Boolean(process.env.GEMINI_SCOUT_API_KEY?.trim());
+  const compat = getOpenAiCompatEnvStatus();
   return {
     primaryKeyConfigured,
     scoutKeyConfigured,
+    openrouterKeyConfigured: compat.openrouterKeyConfigured,
+    groqKeyConfigured: compat.groqKeyConfigured,
+    customConfigured: compat.customConfigured,
+    customModelLabel: compat.customModelLabel,
     models: ACCESSIBLE_MODELS,
   };
 }
@@ -368,7 +343,24 @@ export async function runScoutSearch(params: {
   summary: string;
 }> {
   const targetCount = Math.max(1, Math.min(8, Math.round(params.count || 4)));
-  const model = normalizeModel(params.model, 'gemini-helium');
+  const requestedModel = normalizeModel(params.model, 'gemini-helium');
+  const requestedProvider = getProviderForModel(requestedModel);
+  const model: AccessibleModelId =
+    requestedProvider === 'gemini' ? requestedModel : 'gemini-helium';
+  const hasGeminiScoutKey = Boolean(
+    process.env.GEMINI_SCOUT_API_KEY?.trim() || process.env.GEMINI_API_KEY?.trim()
+  );
+  if (requestedProvider !== 'gemini' && !hasGeminiScoutKey) {
+    const err = new Error(
+      params.lang === 'ru'
+        ? 'Для живого веб-поиска Scout AI нужен GEMINI_API_KEY или GEMINI_SCOUT_API_KEY в Settings > Secrets. Модели OpenRouter, Groq и Custom работают для Writer AI и чата профиля.'
+        : params.lang === 'uz'
+          ? 'Scout AI jonli veb-qidiruvi uchun Settings > Secrets bo‘limida GEMINI_API_KEY yoki GEMINI_SCOUT_API_KEY kerak. OpenRouter, Groq va Custom modellari Writer AI va profil chatida ishlaydi.'
+          : 'Scout AI live web search requires GEMINI_API_KEY or GEMINI_SCOUT_API_KEY in Settings > Secrets. OpenRouter, Groq, and Custom models work natively for Writer AI and Profile Chat.'
+    );
+    err.name = 'ConfigError';
+    throw err;
+  }
   const campaignId = (params.campaignId || '').slice(0, 64);
 
   const searchPrompt = [
@@ -605,30 +597,51 @@ export async function runWriterDraft(params: {
     .filter(Boolean)
     .join('\n');
 
-  const { interaction, modelUsed } = await callInteractionWithFallback('writer', model, params.lang, (targetModel) => ({
-    model: targetModel,
-    system_instruction: [
-      'You are Writer AI inside CommitGuard, a senior human-sounding cold outreach editor.',
-      'Never fabricate facts, grades, publications, or links that are not in the sender profile memory.',
-      'Never add "Re:" to the subject line.',
-      'Write the way a sharp, real person types an email from their laptop. Keep sentences short, plain, and direct.',
-      'Strict style guardrails: avoid semicolons (;), drastically limit colons (:) and dashes (— / – / spaced -), and cut stacked prepositions (of/in/for/with/about/through/on/at, or Russian/Uzbek equivalents) so clauses stay tight and active.',
-      'Keep writing concise, warm, direct, and under 135 words.',
-      formatLanguageDirective(params.lang),
-    ].join('\n'),
-    input: prompt,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema,
-    },
-    generation_config: {
-      thinking_level: thinkingLevelFor(targetModel, 'balanced'),
-    },
-    store: false,
-  }));
+  const systemInstruction = [
+    'You are Writer AI inside CommitGuard, a senior human-sounding cold outreach editor.',
+    'Never fabricate facts, grades, publications, or links that are not in the sender profile memory.',
+    'Never add "Re:" to the subject line.',
+    'Write the way a sharp, real person types an email from their laptop. Keep sentences short, plain, and direct.',
+    'Strict style guardrails: avoid semicolons (;), drastically limit colons (:) and dashes (— / – / spaced -), and cut stacked prepositions (of/in/for/with/about/through/on/at, or Russian/Uzbek equivalents) so clauses stay tight and active.',
+    'Keep writing concise, warm, direct, and under 135 words.',
+    formatLanguageDirective(params.lang),
+  ].join('\n');
 
-  const parsed = parseJsonSafely<{ subject?: string; body?: string }>(extractOutputText(interaction));
+  const provider = getProviderForModel(model);
+  let rawTextOutput = '';
+  let modelUsed: AccessibleModelId = model;
+
+  if (provider === 'gemini') {
+    const res = await callInteractionWithFallback('writer', model, params.lang, (targetModel) => ({
+      model: targetModel,
+      system_instruction: systemInstruction,
+      input: prompt,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema,
+      },
+      generation_config: {
+        thinking_level: thinkingLevelFor(targetModel, 'balanced'),
+      },
+      store: false,
+    }));
+    rawTextOutput = extractOutputText(res.interaction);
+    modelUsed = res.modelUsed;
+  } else {
+    const res = await callOpenAiCompatJson({
+      provider,
+      modelId: model,
+      systemInstruction: `${systemInstruction}\nReturn ONLY valid JSON with exact keys {"subject": string, "body": string}. No markdown fences.`,
+      userPrompt: prompt,
+      timeoutMs: 28000,
+      lang: params.lang,
+    });
+    rawTextOutput = res.text;
+    modelUsed = res.modelUsed;
+  }
+
+  const parsed = parseJsonSafely<{ subject?: string; body?: string }>(rawTextOutput);
   const rawSubject = String(parsed.subject || '')
     .replace(/^re:\s*/i, '')
     .replace(/[;—–]/g, ' ')
@@ -709,45 +722,68 @@ export async function runProfileChatUpdate(params: {
     2
   );
 
-  const { interaction, modelUsed } = await callInteractionWithFallback(
-    'writer',
-    model,
-    params.lang,
-    (targetModel) => ({
-      model: targetModel,
-      system_instruction: [
-        'You are the Profile Memory assistant inside CommitGuard.',
-        'Your job is to update ONLY the profile fields relevant to what the user just asked to add, update, or remove.',
-        'Merge new facts cleanly with existing field values unless the user explicitly asks to replace or clear them.',
-        'Do NOT include unchanged fields in updatedFields.',
-        'NEVER invent facts, GPAs, awards, projects, URLs, or credentials the user did not state.',
-        'Keep changesSummary concise (1 short bullet per changed field).',
-        formatLanguageDirective(params.lang),
-      ].join('\n'),
-      input: [
-        'CURRENT PROFILE JSON:',
-        existingProfileJson,
-        '',
-        `USER INSTRUCTION: ${params.message.trim()}`,
-      ].join('\n'),
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema,
-      },
-      generation_config: {
-        thinking_level: thinkingLevelFor(targetModel, 'minimal'),
-      },
-      store: false,
-    }),
-    { timeoutMs: 20000, fallbackTimeoutMs: 18000 }
-  );
+  const systemInstruction = [
+    'You are the Profile Memory assistant inside CommitGuard.',
+    'Your job is to update ONLY the profile fields relevant to what the user just asked to add, update, or remove.',
+    'Merge new facts cleanly with existing field values unless the user explicitly asks to replace or clear them.',
+    'Do NOT include unchanged fields in updatedFields.',
+    'NEVER invent facts, GPAs, awards, projects, URLs, or credentials the user did not state.',
+    'Keep changesSummary concise (1 short bullet per changed field).',
+    formatLanguageDirective(params.lang),
+  ].join('\n');
+
+  const userPrompt = [
+    'CURRENT PROFILE JSON:',
+    existingProfileJson,
+    '',
+    `USER INSTRUCTION: ${params.message.trim()}`,
+  ].join('\n');
+
+  const provider = getProviderForModel(model);
+  let rawTextOutput = '';
+  let modelUsed: AccessibleModelId = model;
+
+  if (provider === 'gemini') {
+    const res = await callInteractionWithFallback(
+      'writer',
+      model,
+      params.lang,
+      (targetModel) => ({
+        model: targetModel,
+        system_instruction: systemInstruction,
+        input: userPrompt,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema,
+        },
+        generation_config: {
+          thinking_level: thinkingLevelFor(targetModel, 'minimal'),
+        },
+        store: false,
+      }),
+      { timeoutMs: 20000, fallbackTimeoutMs: 18000 }
+    );
+    rawTextOutput = extractOutputText(res.interaction);
+    modelUsed = res.modelUsed;
+  } else {
+    const res = await callOpenAiCompatJson({
+      provider,
+      modelId: model,
+      systemInstruction: `${systemInstruction}\nReturn ONLY valid JSON with exact keys {"assistantMessage": string, "changesSummary": string[], "updatedFields": { optional keys: fullName, headline, bio, education, skills, achievements, goals, links, tonePreference, signature }}. No markdown fences.`,
+      userPrompt,
+      timeoutMs: 25000,
+      lang: params.lang,
+    });
+    rawTextOutput = res.text;
+    modelUsed = res.modelUsed;
+  }
 
   const raw = parseJsonSafely<{
     assistantMessage?: string;
     changesSummary?: unknown[];
     updatedFields?: Record<string, unknown>;
-  }>(extractOutputText(interaction));
+  }>(rawTextOutput);
 
   const cleanedUpdates: Partial<Record<ProfileEditableField, string>> = {};
   if (raw.updatedFields && typeof raw.updatedFields === 'object') {
@@ -848,7 +884,21 @@ export async function runProfilePdfImport(params: {
     throw err;
   }
 
-  const model = normalizeModel(params.model, 'gemini-helium');
+  const requestedModel = normalizeModel(params.model, 'gemini-helium');
+  const requestedProvider = getProviderForModel(requestedModel);
+  const model: AccessibleModelId =
+    requestedProvider === 'gemini' ? requestedModel : 'gemini-helium';
+  if (requestedProvider !== 'gemini' && !process.env.GEMINI_API_KEY?.trim()) {
+    const err = new Error(
+      params.lang === 'ru'
+        ? 'Чтение PDF-резюме требует GEMINI_API_KEY в Settings > Secrets. Обычный чат профиля работает с OpenRouter, Groq и Custom.'
+        : params.lang === 'uz'
+          ? 'PDF rezyume o‘qish uchun Settings > Secrets bo‘limida GEMINI_API_KEY kerak. Oddiy profil chati OpenRouter, Groq va Custom bilan ishlaydi.'
+          : 'PDF resume scanning requires GEMINI_API_KEY in Settings > Secrets. Profile chat works with OpenRouter, Groq, and Custom models.'
+    );
+    err.name = 'ConfigError';
+    throw err;
+  }
   const importMode = params.mode === 'replace' ? 'replace' : 'merge';
   const safeFileName = (params.fileName || 'document.pdf').replace(/[\r\n<>]/g, '').slice(0, 120);
 

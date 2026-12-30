@@ -14,6 +14,7 @@ import {
   where,
   type Timestamp,
 } from 'firebase/firestore';
+import { normalizeModelId } from '../shared/models.ts';
 import type {
   AccessibleModelId,
   AgentConfig,
@@ -29,12 +30,6 @@ import type {
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
 import { tr } from './i18n.tsx';
 import { safeHttpUrl } from './outreachUtils.ts';
-
-const VALID_MODELS = new Set<AccessibleModelId>([
-  'gemini-helium',
-  'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
-]);
 
 const VALID_STATUSES = new Set<LeadStatus>([
   'discovered',
@@ -92,10 +87,7 @@ function clampString(value: string, maxLength: number, fallback = ''): string {
 }
 
 function normalizeModel(raw: unknown, fallback: AccessibleModelId): AccessibleModelId {
-  if (typeof raw === 'string' && VALID_MODELS.has(raw as AccessibleModelId)) {
-    return raw as AccessibleModelId;
-  }
-  return fallback;
+  return normalizeModelId(raw, fallback);
 }
 
 function normalizeMode(raw: unknown): AgentMode {

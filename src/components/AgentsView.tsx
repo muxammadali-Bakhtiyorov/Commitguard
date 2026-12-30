@@ -10,9 +10,12 @@ import {
 } from 'lucide-react';
 import { tr, useI18n } from '../lib/i18n.tsx';
 import { getModelLabel } from '../lib/outreachUtils.ts';
+import { ACCESSIBLE_MODELS } from '../shared/models.ts';
 import type {
   AccessibleModelId,
+  AccessibleModelSpec,
   AgentConfig,
+  AiProviderId,
   OutreachLogEntry,
   ServerAiStatus,
 } from '../shared/types.ts';
@@ -26,27 +29,41 @@ interface AgentsViewProps {
   onConnectGmail: () => Promise<string | null>;
 }
 
-const FALLBACK_MODELS: ServerAiStatus['models'] = [
+const PROVIDER_GROUPS: Array<{
+  id: AiProviderId;
+  label: { en: string; ru: string; uz: string };
+}> = [
   {
-    id: 'gemini-helium',
-    label: 'Gemini Helium',
-    tier: 'free',
-    strength: 'Fast, balanced research and natural cold outreach writing',
-    supportsSearch: true,
+    id: 'gemini',
+    label: {
+      en: 'Gemini (Free Tier · Web Search + PDF)',
+      ru: 'Gemini (Бесплатный тариф · Поиск + PDF)',
+      uz: 'Gemini (Bepul tarif · Qidiruv + PDF)',
+    },
   },
   {
-    id: 'gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    tier: 'free',
-    strength: 'Stronger reasoning for nuanced profile matching and tailored emails',
-    supportsSearch: true,
+    id: 'openrouter',
+    label: {
+      en: 'OpenRouter (Free Open-Weight Models)',
+      ru: 'OpenRouter (Бесплатные open-weight модели)',
+      uz: 'OpenRouter (Bepul ochiq modellar)',
+    },
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    tier: 'free',
-    strength: 'Lightweight, high-headroom fallback for rapid drafts and edits',
-    supportsSearch: true,
+    id: 'groq',
+    label: {
+      en: 'Groq (Fast Free Open-Weight Models)',
+      ru: 'Groq (Быстрые бесплатные модели)',
+      uz: 'Groq (Tez bepul ochiq modellar)',
+    },
+  },
+  {
+    id: 'custom',
+    label: {
+      en: 'Custom OpenAI-Compatible Endpoint',
+      ru: 'Свой OpenAI-совместимый сервер',
+      uz: 'Maxsus OpenAI-mos server',
+    },
   },
 ];
 
@@ -66,7 +83,11 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
   const [status, setStatus] = useState<ServerAiStatus>({
     primaryKeyConfigured: false,
     scoutKeyConfigured: false,
-    models: FALLBACK_MODELS,
+    openrouterKeyConfigured: false,
+    groqKeyConfigured: false,
+    customConfigured: false,
+    customModelLabel: '',
+    models: ACCESSIBLE_MODELS,
   });
   const [statusLoaded, setStatusLoaded] = useState(false);
 
@@ -83,7 +104,12 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
         setStatus({
           primaryKeyConfigured: Boolean(data.primaryKeyConfigured),
           scoutKeyConfigured: Boolean(data.scoutKeyConfigured),
-          models: Array.isArray(data.models) && data.models.length > 0 ? data.models : FALLBACK_MODELS,
+          openrouterKeyConfigured: Boolean(data.openrouterKeyConfigured),
+          groqKeyConfigured: Boolean(data.groqKeyConfigured),
+          customConfigured: Boolean(data.customConfigured),
+          customModelLabel: typeof data.customModelLabel === 'string' ? data.customModelLabel : '',
+          models:
+            Array.isArray(data.models) && data.models.length > 0 ? data.models : ACCESSIBLE_MODELS,
         });
         setStatusLoaded(true);
       })
@@ -94,6 +120,25 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
       active = false;
     };
   }, []);
+
+  const renderGroupedModelOptions = (models: AccessibleModelSpec[], searchOnly = false) =>
+    PROVIDER_GROUPS.map((group) => {
+      const items = models.filter(
+        (m) => m.provider === group.id && (!searchOnly || m.supportsSearch)
+      );
+      if (items.length === 0) return null;
+      return (
+        <optgroup key={group.id} label={tr(lang, group.label)}>
+          {items.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.id === 'custom-openai' && status.customModelLabel
+                ? `${m.label} (${status.customModelLabel})`
+                : m.label}
+            </option>
+          ))}
+        </optgroup>
+      );
+    });
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -224,20 +269,23 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                     }
                     className="mt-1.5 min-h-[42px] w-full rounded-xl border border-slate-300 bg-white px-3 text-base sm:text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
                   >
-                    {status.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
+                    {renderGroupedModelOptions(status.models, true)}
                   </select>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {tr(lang, {
+                      en: 'Live web search uses Gemini grounding for verified public emails and links.',
+                      ru: 'Живой поиск использует Gemini для проверки публичных адресов и ссылок.',
+                      uz: 'Jonli veb-qidiruv ochiq email va havolalarni tekshirish uchun Geminidan foydalanadi.',
+                    })}
+                  </p>
                 </div>
                 <div>
                   <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                     <Sparkles className="h-3.5 w-3.5 text-blue-700" aria-hidden="true" />
                     {tr(lang, {
-                      en: 'Writer AI Model (Emails)',
-                      ru: 'Модель Writer AI (письма)',
-                      uz: 'Writer AI modeli (xatlar)',
+                      en: 'Writer AI Model (Emails & Profile)',
+                      ru: 'Модель Writer AI (письма и профиль)',
+                      uz: 'Writer AI modeli (xatlar va profil)',
                     })}
                   </label>
                   <select
@@ -250,12 +298,15 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                     }
                     className="mt-1.5 min-h-[42px] w-full rounded-xl border border-slate-300 bg-white px-3 text-base sm:text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
                   >
-                    {status.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
+                    {renderGroupedModelOptions(status.models, false)}
                   </select>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {tr(lang, {
+                      en: 'Supports Gemini, free OpenRouter open-weight models, Groq, or your own OpenAI-compatible server.',
+                      ru: 'Поддерживаются Gemini, бесплатные open-weight модели OpenRouter, Groq и свой OpenAI-совместимый сервер.',
+                      uz: 'Gemini, bepul OpenRouter ochiq modellari, Groq yoki maxsus OpenAI-mos serverni qo‘llab-quvvatlaydi.',
+                    })}
+                  </p>
                 </div>
               </>
             ) : (
@@ -277,12 +328,15 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                   }
                   className="mt-1.5 min-h-[42px] w-full rounded-xl border border-slate-300 bg-white px-3 text-base sm:text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
                 >
-                  {status.models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
+                  {renderGroupedModelOptions(status.models, false)}
                 </select>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  {tr(lang, {
+                    en: 'Non-Gemini models write emails and update your profile directly; live web search and PDF scanning still use Gemini if GEMINI_API_KEY is set.',
+                    ru: 'Сторонние модели пишут письма и обновляют профиль напрямую; веб-поиск и чтение PDF используют Gemini при наличии GEMINI_API_KEY.',
+                    uz: 'Boshqa modellar xat yozadi va profilni yangilaydi; jonli qidiruv va PDF o‘qish esa GEMINI_API_KEY bo‘lsa Geminida ishlaydi.',
+                  })}
+                </p>
               </div>
             )}
           </div>
@@ -381,34 +435,34 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
             <KeyRound className="h-4 w-4 text-slate-700" aria-hidden="true" />
             <h2 className="text-base font-bold text-slate-950">
               {tr(lang, {
-                en: 'API Key Connections',
-                ru: 'Подключение ключей API',
-                uz: 'API kalit ulanishi',
+                en: 'API Key Connections (Bring Your Own Keys)',
+                ru: 'Подключение своих ключей API',
+                uz: 'O‘z API kalitlaringiz ulanishi',
               })}
             </h2>
           </div>
           <p className="mt-1 text-xs leading-relaxed text-slate-600">
             {tr(lang, {
-              en: 'Keys are managed in Settings > Secrets on the server. Add GEMINI_API_KEY for Writer/Primary AI and optionally GEMINI_SCOUT_API_KEY to give Scout AI its own separate key.',
-              ru: 'Ключи хранятся на сервере в Settings > Secrets. Добавьте GEMINI_API_KEY для основного ИИ и при желании GEMINI_SCOUT_API_KEY для отдельного ключа Scout AI.',
-              uz: 'Kalitlar serverdagi Settings > Secrets bo‘limida saqlanadi. Asosiy AI uchun GEMINI_API_KEY, Scout AI uchun ixtiyoriy GEMINI_SCOUT_API_KEY qo‘shishingiz mumkin.',
+              en: 'For security, keys are never entered in the browser or stored in your profile. Add your own keys in Settings > Secrets and our server routes every request privately.',
+              ru: 'Для безопасности ключи не вводятся в браузере и не сохраняются в профиле. Добавляйте свои ключи в Settings > Secrets — сервер отправляет запросы напрямую.',
+              uz: 'Xavfsizlik uchun kalitlar brauzerga kiritilmaydi va profilda saqlanmaydi. O‘z kalitlaringizni Settings > Secrets bo‘limiga qo‘shing — server so‘rovlarni xavfsiz yuboradi.',
             })}
           </p>
 
           <div className="mt-4 divide-y divide-slate-100 rounded-xl border border-slate-200 text-xs">
-            <div className="flex items-center justify-between px-4 py-3">
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
               <div>
                 <p className="font-mono font-semibold text-slate-900">GEMINI_API_KEY</p>
                 <p className="text-slate-500">
                   {tr(lang, {
-                    en: 'Primary / Writer AI (and Scout fallback)',
-                    ru: 'Основной ИИ / Writer AI (и резерв для Scout)',
-                    uz: 'Asosiy / Writer AI (va Scout zaxirasi)',
+                    en: 'Gemini primary key (web search, PDF reading, writing)',
+                    ru: 'Основной ключ Gemini (веб-поиск, чтение PDF, письма)',
+                    uz: 'Asosiy Gemini kaliti (qidiruv, PDF o‘qish, xatlar)',
                   })}
                 </p>
               </div>
               <span
-                className={`font-semibold ${
+                className={`shrink-0 font-semibold ${
                   !statusLoaded
                     ? 'text-slate-400'
                     : status.primaryKeyConfigured
@@ -420,23 +474,23 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                   ? '...'
                   : status.primaryKeyConfigured
                     ? tr(lang, { en: 'Attached', ru: 'Подключен', uz: 'Ulangan' })
-                    : tr(lang, { en: 'Add in Settings > Secrets', ru: 'Добавьте в Settings > Secrets', uz: 'Settings > Secrets ga qo‘shing' })}
+                    : tr(lang, { en: 'Add in Settings > Secrets', ru: 'Добавьте в Secrets', uz: 'Secrets ga qo‘shing' })}
               </span>
             </div>
 
-            <div className="flex items-center justify-between px-4 py-3">
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
               <div>
                 <p className="font-mono font-semibold text-slate-900">GEMINI_SCOUT_API_KEY</p>
                 <p className="text-slate-500">
                   {tr(lang, {
-                    en: 'Optional second key dedicated to Scout AI search',
-                    ru: 'Опциональный второй ключ для поиска Scout AI',
-                    uz: 'Scout AI qidiruvi uchun ixtiyoriy ikkinchi kalit',
+                    en: 'Optional second Gemini key dedicated to Scout AI search',
+                    ru: 'Опциональный второй ключ Gemini для поиска Scout AI',
+                    uz: 'Scout AI qidiruvi uchun ixtiyoriy ikkinchi Gemini kaliti',
                   })}
                 </p>
               </div>
               <span
-                className={`font-semibold ${
+                className={`shrink-0 font-semibold ${
                   !statusLoaded
                     ? 'text-slate-400'
                     : status.scoutKeyConfigured
@@ -447,8 +501,94 @@ export const AgentsView: React.FC<AgentsViewProps> = ({
                 {!statusLoaded
                   ? '...'
                   : status.scoutKeyConfigured
-                    ? tr(lang, { en: 'Separate key attached', ru: 'Отдельный ключ подключен', uz: 'Alohida kalit ulangan' })
-                    : tr(lang, { en: 'Sharing primary key', ru: 'Использует основной ключ', uz: 'Asosiy kalit bilan ishlaydi' })}
+                    ? tr(lang, { en: 'Separate key attached', ru: 'Отдельный ключ', uz: 'Alohida kalit' })
+                    : tr(lang, { en: 'Optional', ru: 'Опционально', uz: 'Ixtiyoriy' })}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div>
+                <p className="font-mono font-semibold text-slate-900">OPENROUTER_API_KEY</p>
+                <p className="text-slate-500">
+                  {tr(lang, {
+                    en: 'Free open-weight models (Gemma 4, Nemotron, GLM, Auto-Free)',
+                    ru: 'Бесплатные open-weight модели (Gemma 4, Nemotron, GLM, Auto-Free)',
+                    uz: 'Bepul ochiq modellar (Gemma 4, Nemotron, GLM, Auto-Free)',
+                  })}
+                </p>
+              </div>
+              <span
+                className={`shrink-0 font-semibold ${
+                  !statusLoaded
+                    ? 'text-slate-400'
+                    : status.openrouterKeyConfigured
+                      ? 'text-emerald-700'
+                      : 'text-slate-500'
+                }`}
+              >
+                {!statusLoaded
+                  ? '...'
+                  : status.openrouterKeyConfigured
+                    ? tr(lang, { en: 'Attached', ru: 'Подключен', uz: 'Ulangan' })
+                    : tr(lang, { en: 'Optional', ru: 'Опционально', uz: 'Ixtiyoriy' })}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div>
+                <p className="font-mono font-semibold text-slate-900">GROQ_API_KEY</p>
+                <p className="text-slate-500">
+                  {tr(lang, {
+                    en: 'Fast free-tier open-weight models (GPT-OSS 120B/20B, Qwen 3.8)',
+                    ru: 'Быстрые бесплатные модели (GPT-OSS 120B/20B, Qwen 3.8)',
+                    uz: 'Tez bepul modellar (GPT-OSS 120B/20B, Qwen 3.8)',
+                  })}
+                </p>
+              </div>
+              <span
+                className={`shrink-0 font-semibold ${
+                  !statusLoaded
+                    ? 'text-slate-400'
+                    : status.groqKeyConfigured
+                      ? 'text-emerald-700'
+                      : 'text-slate-500'
+                }`}
+              >
+                {!statusLoaded
+                  ? '...'
+                  : status.groqKeyConfigured
+                    ? tr(lang, { en: 'Attached', ru: 'Подключен', uz: 'Ulangan' })
+                    : tr(lang, { en: 'Optional', ru: 'Опционально', uz: 'Ixtiyoriy' })}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div>
+                <p className="font-mono font-semibold text-slate-900">
+                  CUSTOM_AI_BASE_URL · CUSTOM_AI_API_KEY
+                </p>
+                <p className="text-slate-500">
+                  {tr(lang, {
+                    en: 'Any HTTPS OpenAI-compatible open-source host (plus optional CUSTOM_AI_MODEL)',
+                    ru: 'Любой HTTPS OpenAI-совместимый сервер (и опционально CUSTOM_AI_MODEL)',
+                    uz: 'Har qanday HTTPS OpenAI-mos ochiq server (va ixtiyoriy CUSTOM_AI_MODEL)',
+                  })}
+                </p>
+              </div>
+              <span
+                className={`shrink-0 font-semibold ${
+                  !statusLoaded
+                    ? 'text-slate-400'
+                    : status.customConfigured
+                      ? 'text-emerald-700'
+                      : 'text-slate-500'
+                }`}
+              >
+                {!statusLoaded
+                  ? '...'
+                  : status.customConfigured
+                    ? tr(lang, { en: 'Attached', ru: 'Подключен', uz: 'Ulangan' })
+                    : tr(lang, { en: 'Optional', ru: 'Опционально', uz: 'Ixtiyoriy' })}
               </span>
             </div>
           </div>

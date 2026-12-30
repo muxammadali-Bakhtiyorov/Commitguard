@@ -4,10 +4,8 @@ export type ChannelId = 'email' | 'message';
 
 export type ToneProfile = 'direct' | 'warm-firm';
 
-export type AccessibleModelId =
-  | 'gemini-helium'
-  | 'gemini-4-hydrogen'
-  | 'gemini-3.5-flash-lite';
+import type { AccessibleModelId, AccessibleModelSpec, AiProviderId } from './models.ts';
+export type { AccessibleModelId, AccessibleModelSpec, AiProviderId };
 
 export type AgentMode = 'single' | 'dual';
 
@@ -38,13 +36,11 @@ export interface AgentConfig {
 export interface ServerAiStatus {
   primaryKeyConfigured: boolean;
   scoutKeyConfigured: boolean;
-  models: Array<{
-    id: AccessibleModelId;
-    label: string;
-    tier: 'free';
-    strength: string;
-    supportsSearch: boolean;
-  }>;
+  openrouterKeyConfigured: boolean;
+  groqKeyConfigured: boolean;
+  customConfigured: boolean;
+  customModelLabel: string;
+  models: AccessibleModelSpec[];
 }
 
 export interface OutreachProfile {
