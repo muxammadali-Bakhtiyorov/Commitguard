@@ -131,7 +131,8 @@ function resolveProviderTarget(
   provider: Exclude<AiProviderId, 'gemini'>,
   modelId: AccessibleModelId,
   lang: AppLang,
-  userCreds?: OpenAiCompatUserCredentials
+  userCreds?: OpenAiCompatUserCredentials,
+  forceServerEnv?: boolean
 ): {
   endpoint: string;
   apiKey: string;
@@ -140,7 +141,7 @@ function resolveProviderTarget(
   keySource: 'user' | 'server';
 } {
   if (provider === 'openrouter') {
-    const userKey = userCreds?.openrouterKey?.trim() || '';
+    const userKey = forceServerEnv ? '' : userCreds?.openrouterKey?.trim() || '';
     const apiKey = userKey || process.env.OPENROUTER_API_KEY?.trim() || '';
     if (!apiKey) throw makeConfigError(localizedMissingKey('openrouter', lang));
     const extraHeaders: Record<string, string> = {
@@ -167,7 +168,7 @@ function resolveProviderTarget(
   }
 
   if (provider === 'groq') {
-    const userKey = userCreds?.groqKey?.trim() || '';
+    const userKey = forceServerEnv ? '' : userCreds?.groqKey?.trim() || '';
     const apiKey = userKey || process.env.GROQ_API_KEY?.trim() || '';
     if (!apiKey) throw makeConfigError(localizedMissingKey('groq', lang));
     return {
@@ -179,8 +180,8 @@ function resolveProviderTarget(
     };
   }
 
-  const userKey = userCreds?.customApiKey?.trim() || '';
-  const userBaseUrl = userCreds?.customBaseUrl?.trim() || '';
+  const userKey = forceServerEnv ? '' : userCreds?.customApiKey?.trim() || '';
+  const userBaseUrl = forceServerEnv ? '' : userCreds?.customBaseUrl?.trim() || '';
   if (userKey || userBaseUrl) {
     if (!userKey || !userBaseUrl) {
       throw makeConfigError(
@@ -358,12 +359,14 @@ export async function callOpenAiCompatJson(params: {
   userCredentials?: OpenAiCompatUserCredentials;
   useJsonFormat?: boolean;
   maxTokens?: number;
+  forceServerEnv?: boolean;
 }): Promise<{ text: string; modelUsed: AccessibleModelId; keySource: 'user' | 'server' }> {
   const target = resolveProviderTarget(
     params.provider,
     params.modelId,
     params.lang,
-    params.userCredentials
+    params.userCredentials,
+    params.forceServerEnv
   );
   const timeoutMs = params.timeoutMs ?? 25000;
   const providerLabel =
@@ -414,8 +417,12 @@ export async function callOpenAiCompatJson(params: {
     if (retry.ok) {
       return { text: retry.text, modelUsed: params.modelId, keySource: target.keySource };
     }
-    throw new Error(`${providerLabel} error (${retry.status}): ${retry.rawError}`);
+    const err = new Error(`${providerLabel} error (${retry.status}): ${retry.rawError}`) as Error & { status?: number };
+    err.status = retry.status;
+    throw err;
   }
 
-  throw new Error(`${providerLabel} error (${first.status}): ${first.rawError}`);
+  const err = new Error(`${providerLabel} error (${first.status}): ${first.rawError}`) as Error & { status?: number };
+  err.status = first.status;
+  throw err;
 }

@@ -15,6 +15,7 @@ import {
   runProfilePdfImport,
   runScoutSearch,
   runWriterDraft,
+  runWriterDraftBatch,
   testUserApiKey,
 } from './outreachPipeline.ts';
 import { runDeterministicSlopGate } from './slopGate.ts';
@@ -221,6 +222,8 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
       modelUsed: scoutResult.modelUsed,
       keySource: scoutResult.keySource,
       summary: scoutResult.summary,
+      fallbackUsed: Boolean(scoutResult.fallbackUsed),
+      fallbackNotice: scoutResult.fallbackNotice,
     });
 
     if (scoutResult.leads.length === 0) {
@@ -231,6 +234,8 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
         summary: scoutResult.summary,
         scoutModelUsed: scoutResult.modelUsed,
         writerModelUsed: writerModel,
+        fallbackUsed: Boolean(scoutResult.fallbackUsed),
+        fallbackNotice: scoutResult.fallbackNotice,
       });
       return;
     }
@@ -243,35 +248,46 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
       writerModel,
       message:
         lang === 'ru'
-          ? mode === 'dual'
-            ? `Writer AI пишет ${scoutResult.leads.length} персонализированных писем...`
-            : `AI пишет ${scoutResult.leads.length} персонализированных писем...`
+          ? `Writer AI пишет ${scoutResult.leads.length} писем одним запросом...`
           : lang === 'uz'
-            ? mode === 'dual'
-              ? `Writer AI ${scoutResult.leads.length} ta shaxsiylashtirilgan xat yozmoqda...`
-              : `AI ${scoutResult.leads.length} ta shaxsiylashtirilgan xat yozmoqda...`
-            : mode === 'dual'
-              ? `Writer AI is crafting ${scoutResult.leads.length} personalized cold emails from your profile...`
-              : `AI is crafting ${scoutResult.leads.length} personalized cold emails from your profile...`,
+            ? `Writer AI ${scoutResult.leads.length} ta xatni bitta so‘rovda yozmoqda...`
+            : `Writer AI is drafting all ${scoutResult.leads.length} personalized emails in one batch...`,
     });
 
     const draftedLeads: OutreachLead[] = [];
     let actualWriterModel = writerModel;
+    let fallbackUsed = Boolean(scoutResult.fallbackUsed);
+    const fallbackNotices: string[] = [];
+    if (scoutResult.fallbackNotice) fallbackNotices.push(scoutResult.fallbackNotice);
 
-    for (let i = 0; i < scoutResult.leads.length; i += 1) {
-      if (closed) break;
-      const lead = scoutResult.leads[i];
-      try {
-        const draft = await runWriterDraft({
-          lead,
-          campaignGoal: prompt,
-          profile: body.profile,
-          model: writerModel,
-          includeSignature,
-          lang,
-          userKeys,
-        });
-        actualWriterModel = draft.modelUsed;
+    if (closed) {
+      return;
+    }
+
+    try {
+      const batch = await runWriterDraftBatch({
+        leads: scoutResult.leads,
+        campaignGoal: prompt,
+        profile: body.profile,
+        model: writerModel,
+        includeSignature,
+        lang,
+        userKeys,
+      });
+      actualWriterModel = batch.modelUsed;
+      if (batch.fallbackUsed) fallbackUsed = true;
+      if (batch.fallbackNotice && !fallbackNotices.includes(batch.fallbackNotice)) {
+        fallbackNotices.push(batch.fallbackNotice);
+      }
+
+      const draftMap = new Map(batch.results.map((item) => [item.leadId, item]));
+      for (let i = 0; i < scoutResult.leads.length; i += 1) {
+        const lead = scoutResult.leads[i];
+        const draft = draftMap.get(lead.leadId);
+        if (!draft) {
+          draftedLeads.push(lead);
+          continue;
+        }
         const updatedLead: OutreachLead = {
           ...lead,
           draftSubject: draft.subject,
@@ -287,23 +303,27 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
           index: i,
           total: scoutResult.leads.length,
           lead: updatedLead,
-          modelUsed: draft.modelUsed,
-        });
-      } catch (draftErr) {
-        draftedLeads.push(lead);
-        sendSse('lead_error', {
-          index: i,
-          leadId: lead.leadId,
-          error: localizedError(
-            draftErr,
-            lang,
-            'Could not draft email for this contact.',
-            'Не удалось написать письмо для этого контакта.',
-            'Bu kontakt uchun xat yozib bo‘lmadi.',
-            userKeySecrets(userKeys)
-          ),
+          modelUsed: batch.modelUsed,
         });
       }
+    } catch (batchErr) {
+      // Graceful fallback: notify user and keep discovered leads instead of losing Scout results
+      const safeErrMsg = localizedError(
+        batchErr,
+        lang,
+        'Could not draft emails right now.',
+        'Не удалось создать письма сейчас.',
+        'Hozircha xatlarni yaratib bo‘lmadi.',
+        userKeySecrets(userKeys)
+      );
+      for (let i = 0; i < scoutResult.leads.length; i += 1) {
+        draftedLeads.push(scoutResult.leads[i]);
+      }
+      sendSse('lead_error', {
+        index: 0,
+        leadId: scoutResult.leads[0]?.leadId || '',
+        error: safeErrMsg,
+      });
     }
 
     sendSse('done', {
@@ -313,6 +333,8 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
       summary: scoutResult.summary,
       scoutModelUsed: scoutResult.modelUsed,
       writerModelUsed: actualWriterModel,
+      fallbackUsed,
+      fallbackNotice: fallbackNotices.join(' · ') || undefined,
     });
   } catch (err) {
     const safeErrMsg = localizedError(

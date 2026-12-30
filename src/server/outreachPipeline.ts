@@ -1,11 +1,14 @@
+import { createHash } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import {
   ACCESSIBLE_MODELS,
+  getModelSpec,
   getProviderForModel,
   normalizeModelId,
 } from '../shared/models.ts';
 import type {
   AccessibleModelId,
+  AiProviderId,
   ApiKeySlotId,
   AppLang,
   OutreachLead,
@@ -43,7 +46,34 @@ const ALLOWED_PROFILE_FIELDS = Object.keys(PROFILE_MAX_LENGTHS) as ProfileEditab
 
 const EMAIL_REGEX = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
 
-const clientCache = new Map<string, GoogleGenAI>();
+// Cache ONLY server-owned process.env GoogleGenAI clients; user keys are always ephemeral.
+const serverClientCache = new Map<string, GoogleGenAI>();
+
+// Short circuit-breaker cooldowns keyed by SHA-256 hash prefix (never raw API keys).
+const endpointCooldowns = new Map<string, number>();
+const MAX_FALLBACK_ATTEMPTS = 5;
+const COOLDOWN_TRANSIENT_MS = 60_000; // 60s for 429 / 5xx / timeouts
+const COOLDOWN_HARD_MS = 300_000; // 5m for 401 / 403 / 404
+
+export type FallbackKeySource =
+  | 'user_scout'
+  | 'user_primary'
+  | 'user_openrouter'
+  | 'user_groq'
+  | 'user_custom'
+  | 'scout'
+  | 'primary'
+  | 'openrouter'
+  | 'groq'
+  | 'custom';
+
+interface FallbackCandidate {
+  provider: AiProviderId;
+  model: AccessibleModelId;
+  keySource: FallbackKeySource;
+  apiKey: string;
+  isUserKey: boolean;
+}
 
 export function normalizeModel(raw?: unknown, fallback: AccessibleModelId = 'gemini-helium'): AccessibleModelId {
   return normalizeModelId(raw, fallback);
@@ -64,8 +94,6 @@ export function getServerAiStatus(): ServerAiStatus {
   };
 }
 
-type KeySource = 'user_scout' | 'user_primary' | 'scout' | 'primary';
-
 function toCompatUserCreds(userKeys?: UserApiKeys): OpenAiCompatUserCredentials | undefined {
   if (!userKeys) return undefined;
   return {
@@ -77,104 +105,337 @@ function toCompatUserCreds(userKeys?: UserApiKeys): OpenAiCompatUserCredentials 
   };
 }
 
-function getClientForRole(
-  role: 'scout' | 'writer',
-  lang: AppLang,
-  userKeys?: UserApiKeys
-): { ai: GoogleGenAI; keySource: KeySource; activeKey: string } {
-  // User-supplied keys ALWAYS take priority over server environment keys
-  const userPrimary = userKeys?.gemini?.trim() || '';
-  const userScout = userKeys?.geminiScout?.trim() || '';
-
-  if (role === 'scout' && userScout) {
-    return {
-      ai: new GoogleGenAI({
-        apiKey: userScout,
-        httpOptions: {
-          headers: { 'User-Agent': 'aistudio-build' },
-          retryOptions: { attempts: 1 },
-        },
-      }),
-      keySource: 'user_scout',
-      activeKey: userScout,
-    };
-  }
-  if (userPrimary) {
-    return {
-      ai: new GoogleGenAI({
-        apiKey: userPrimary,
-        httpOptions: {
-          headers: { 'User-Agent': 'aistudio-build' },
-          retryOptions: { attempts: 1 },
-        },
-      }),
-      keySource: 'user_primary',
-      activeKey: userPrimary,
-    };
-  }
-
-  const primaryKey = process.env.GEMINI_API_KEY?.trim() || '';
-  const scoutKey = process.env.GEMINI_SCOUT_API_KEY?.trim() || '';
-  const chosenKey = role === 'scout' && scoutKey ? scoutKey : primaryKey;
-  const keySource: KeySource = role === 'scout' && scoutKey ? 'scout' : 'primary';
-
-  if (!chosenKey) {
-    const err = new Error(
-      lang === 'ru'
-        ? 'Добавьте свой Gemini API-ключ в разделе «Настройка ИИ», чтобы запускать поиск и генерацию писем.'
-        : lang === 'uz'
-          ? 'Qidiruv va xat yozish uchun «AI sozlamalari» bo‘limida o‘z Gemini API kalitingizni qo‘shing.'
-          : 'Add your own Gemini API key in AI Setup to run live web search and drafting.'
-    );
-    err.name = 'ConfigError';
-    throw err;
-  }
-
-  let client = clientCache.get(chosenKey);
-  if (!client) {
-    client = new GoogleGenAI({
-      apiKey: chosenKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-        retryOptions: {
-          attempts: 1,
-        },
-      },
-    });
-    clientCache.set(chosenKey, client);
-  }
-
-  return { ai: client, keySource, activeKey: chosenKey };
+function allSecretValues(userKeys?: UserApiKeys, extraKey?: string): Array<string | undefined> {
+  return [
+    extraKey,
+    userKeys?.gemini,
+    userKeys?.geminiScout,
+    userKeys?.openrouter,
+    userKeys?.groq,
+    userKeys?.customApiKey,
+    process.env.GEMINI_API_KEY,
+    process.env.GEMINI_SCOUT_API_KEY,
+    process.env.OPENROUTER_API_KEY,
+    process.env.GROQ_API_KEY,
+    process.env.CUSTOM_AI_API_KEY,
+  ];
 }
 
-function shouldFallbackToFastModel(err: unknown): boolean {
+function cooldownKey(provider: AiProviderId, model: AccessibleModelId, apiKey: string): string {
+  return createHash('sha256').update(`${provider}:${model}:${apiKey}`).digest('hex').slice(0, 16);
+}
+
+function isInCooldown(candidate: FallbackCandidate): boolean {
+  const key = cooldownKey(candidate.provider, candidate.model, candidate.apiKey);
+  const until = endpointCooldowns.get(key);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    endpointCooldowns.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function recordCooldown(candidate: FallbackCandidate, err: unknown): void {
+  const status = (err as { status?: number })?.status;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const isHard =
+    status === 401 ||
+    status === 403 ||
+    status === 404 ||
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('404') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('invalid api key') ||
+    msg.includes('unauthorized') ||
+    msg.includes('permission_denied') ||
+    msg.includes('model_not_found') ||
+    msg.includes('decommissioned');
+
+  const duration = isHard ? COOLDOWN_HARD_MS : COOLDOWN_TRANSIENT_MS;
+  if (endpointCooldowns.size > 200) {
+    const now = Date.now();
+    for (const [k, v] of endpointCooldowns.entries()) {
+      if (now >= v) endpointCooldowns.delete(k);
+    }
+  }
+  endpointCooldowns.set(cooldownKey(candidate.provider, candidate.model, candidate.apiKey), Date.now() + duration);
+}
+
+function getGeminiClient(apiKey: string, isUserKey: boolean): GoogleGenAI {
+  if (isUserKey) {
+    // Ephemeral per-request client so user API keys are never cached globally.
+    return new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
+      },
+    });
+  }
+  let client = serverClientCache.get(apiKey);
+  if (!client) {
+    client = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
+      },
+    });
+    serverClientCache.set(apiKey, client);
+  }
+  return client;
+}
+
+function shouldTryNextCandidate(err: unknown): boolean {
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'ConfigError' || name === 'TimeoutError' || name === 'AbortError') {
+    return true;
+  }
+  const status = (err as { status?: number })?.status;
+  if (status && [401, 403, 404, 408, 429, 500, 502, 503, 504].includes(status)) {
+    return true;
+  }
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('404') ||
+    msg.includes('408') ||
     msg.includes('429') ||
+    msg.includes('500') ||
+    msg.includes('502') ||
     msg.includes('503') ||
     msg.includes('504') ||
-    msg.includes('500') ||
     msg.includes('resource_exhausted') ||
     msg.includes('rate limit') ||
+    msg.includes('quota') ||
     msg.includes('overloaded') ||
     msg.includes('unavailable') ||
+    msg.includes('not found') ||
+    msg.includes('decommissioned') ||
     msg.includes('timed out') ||
     msg.includes('timeout') ||
     msg.includes('aborted') ||
-    msg.includes('deadline')
+    msg.includes('deadline') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('invalid api key') ||
+    msg.includes('permission_denied') ||
+    msg.includes('unauthorized') ||
+    msg.includes('fetch failed') ||
+    msg.includes('econnreset')
   );
+}
+
+function buildFallbackCandidates(params: {
+  role: 'scout' | 'writer';
+  requestedModel: AccessibleModelId;
+  geminiOnly: boolean;
+  userKeys?: UserApiKeys;
+}): FallbackCandidate[] {
+  const { role, requestedModel, geminiOnly, userKeys } = params;
+  const requestedProvider = getProviderForModel(requestedModel);
+
+  const userGeminiPrimary = userKeys?.gemini?.trim() || '';
+  const userGeminiScout = userKeys?.geminiScout?.trim() || '';
+  const userGroq = userKeys?.groq?.trim() || '';
+  const userOpenrouter = userKeys?.openrouter?.trim() || '';
+  const userCustomKey = userKeys?.customApiKey?.trim() || '';
+  const userCustomUrl = userKeys?.customBaseUrl?.trim() || '';
+  const userCustomReady = Boolean(userCustomKey && userCustomUrl);
+
+  const envGeminiPrimary = process.env.GEMINI_API_KEY?.trim() || '';
+  const envGeminiScout = process.env.GEMINI_SCOUT_API_KEY?.trim() || '';
+  const envGroq = process.env.GROQ_API_KEY?.trim() || '';
+  const envOpenrouter = process.env.OPENROUTER_API_KEY?.trim() || '';
+  const envCustomKey = process.env.CUSTOM_AI_API_KEY?.trim() || '';
+  const envCustomReady = Boolean(envCustomKey && process.env.CUSTOM_AI_BASE_URL?.trim());
+
+  const userList: FallbackCandidate[] = [];
+  const serverList: FallbackCandidate[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (target: FallbackCandidate[], c: FallbackCandidate) => {
+    if (!c.apiKey) return;
+    if (geminiOnly && c.provider !== 'gemini') return;
+    const dedupeId = `${c.provider}:${c.model}:${createHash('sha256').update(c.apiKey).digest('hex').slice(0, 12)}`;
+    if (seen.has(dedupeId)) return;
+    seen.add(dedupeId);
+    target.push(c);
+  };
+
+  // Ordered Gemini keys (role-aware)
+  const userGeminiOrdered: Array<{ key: string; source: FallbackKeySource }> =
+    role === 'scout'
+      ? [
+          { key: userGeminiScout, source: 'user_scout' },
+          { key: userGeminiPrimary, source: 'user_primary' },
+        ]
+      : [
+          { key: userGeminiPrimary, source: 'user_primary' },
+          { key: userGeminiScout, source: 'user_scout' },
+        ];
+
+  const envGeminiOrdered: Array<{ key: string; source: FallbackKeySource }> =
+    role === 'scout'
+      ? [
+          { key: envGeminiScout, source: 'scout' },
+          { key: envGeminiPrimary, source: 'primary' },
+        ]
+      : [
+          { key: envGeminiPrimary, source: 'primary' },
+          { key: envGeminiScout, source: 'scout' },
+        ];
+
+  const geminiModelOrder: AccessibleModelId[] = [
+    ...(requestedProvider === 'gemini' ? [requestedModel] : ['gemini-3.5-flash-lite' as AccessibleModelId]),
+    ...(geminiOnly && requestedModel !== 'gemini-helium' ? ['gemini-helium' as AccessibleModelId] : []),
+    'gemini-3.5-flash-lite',
+  ];
+
+  // 1. Primary requested provider + model (user keys always ahead of server keys)
+  if (requestedProvider === 'gemini') {
+    for (const gk of userGeminiOrdered) {
+      if (gk.key) {
+        pushUnique(userList, {
+          provider: 'gemini',
+          model: requestedModel,
+          keySource: gk.source,
+          apiKey: gk.key,
+          isUserKey: true,
+        });
+      }
+    }
+    for (const gk of envGeminiOrdered) {
+      if (gk.key) {
+        pushUnique(serverList, {
+          provider: 'gemini',
+          model: requestedModel,
+          keySource: gk.source,
+          apiKey: gk.key,
+          isUserKey: false,
+        });
+      }
+    }
+  } else if (requestedProvider === 'groq') {
+    if (userGroq) pushUnique(userList, { provider: 'groq', model: requestedModel, keySource: 'user_groq', apiKey: userGroq, isUserKey: true });
+    if (envGroq) pushUnique(serverList, { provider: 'groq', model: requestedModel, keySource: 'groq', apiKey: envGroq, isUserKey: false });
+  } else if (requestedProvider === 'openrouter') {
+    if (userOpenrouter) pushUnique(userList, { provider: 'openrouter', model: requestedModel, keySource: 'user_openrouter', apiKey: userOpenrouter, isUserKey: true });
+    if (envOpenrouter) pushUnique(serverList, { provider: 'openrouter', model: requestedModel, keySource: 'openrouter', apiKey: envOpenrouter, isUserKey: false });
+  } else if (requestedProvider === 'custom') {
+    if (userCustomReady) pushUnique(userList, { provider: 'custom', model: 'custom-openai', keySource: 'user_custom', apiKey: userCustomKey, isUserKey: true });
+    if (envCustomReady) pushUnique(serverList, { provider: 'custom', model: 'custom-openai', keySource: 'custom', apiKey: envCustomKey, isUserKey: false });
+  }
+
+  // 2. Same-provider lightweight fallback models + alternate Gemini keys
+  for (const gm of geminiModelOrder) {
+    for (const gk of userGeminiOrdered) {
+      if (gk.key) pushUnique(userList, { provider: 'gemini', model: gm, keySource: gk.source, apiKey: gk.key, isUserKey: true });
+    }
+  }
+
+  if (!geminiOnly) {
+    // 3. Other user-owned providers (fast Groq first, then OpenRouter free, then Custom)
+    if (userGroq) {
+      pushUnique(userList, { provider: 'groq', model: 'openai/gpt-oss-20b', keySource: 'user_groq', apiKey: userGroq, isUserKey: true });
+      pushUnique(userList, { provider: 'groq', model: 'qwen/qwen3.8-27b', keySource: 'user_groq', apiKey: userGroq, isUserKey: true });
+    }
+    if (userOpenrouter) {
+      pushUnique(userList, { provider: 'openrouter', model: 'openrouter/free', keySource: 'user_openrouter', apiKey: userOpenrouter, isUserKey: true });
+    }
+    if (userCustomReady) {
+      pushUnique(userList, { provider: 'custom', model: 'custom-openai', keySource: 'user_custom', apiKey: userCustomKey, isUserKey: true });
+    }
+  }
+
+  // 4. Server-configured backup keys/models (only reached after all user keys fail or when none are provided)
+  for (const gm of geminiModelOrder) {
+    for (const gk of envGeminiOrdered) {
+      if (gk.key) pushUnique(serverList, { provider: 'gemini', model: gm, keySource: gk.source, apiKey: gk.key, isUserKey: false });
+    }
+  }
+
+  if (!geminiOnly) {
+    if (envGroq) {
+      pushUnique(serverList, { provider: 'groq', model: 'openai/gpt-oss-20b', keySource: 'groq', apiKey: envGroq, isUserKey: false });
+    }
+    if (envOpenrouter) {
+      pushUnique(serverList, { provider: 'openrouter', model: 'openrouter/free', keySource: 'openrouter', apiKey: envOpenrouter, isUserKey: false });
+    }
+    if (envCustomReady) {
+      pushUnique(serverList, { provider: 'custom', model: 'custom-openai', keySource: 'custom', apiKey: envCustomKey, isUserKey: false });
+    }
+  }
+
+  return [...userList, ...serverList];
+}
+
+function formatFallbackNotice(
+  requestedModel: AccessibleModelId,
+  usedModel: AccessibleModelId,
+  usedSource: FallbackKeySource,
+  fallbackUsed: boolean,
+  lang: AppLang
+): string | undefined {
+  if (!fallbackUsed) return undefined;
+  const label = getModelSpec(usedModel).label;
+  const sourceNote =
+    usedSource === 'user_scout' || usedSource === 'scout'
+      ? lang === 'ru'
+        ? 'резервный Scout-ключ'
+        : lang === 'uz'
+          ? 'zaxira Scout kaliti'
+          : 'backup Scout key'
+      : usedSource.startsWith('user_')
+        ? lang === 'ru'
+          ? 'ваш резервный ключ'
+          : lang === 'uz'
+            ? 'zaxira kalitingiz'
+            : 'your backup key'
+        : lang === 'ru'
+          ? 'резервный ключ сервера'
+          : lang === 'uz'
+            ? 'server zaxira kaliti'
+            : 'backup server key';
+
+  if (requestedModel === usedModel) {
+    if (lang === 'ru') return `Основной ключ был недоступен — использован ${sourceNote} (${label}).`;
+    if (lang === 'uz') return `Asosiy kalit ishlamadi — ${sourceNote} ishlatildi (${label}).`;
+    return `Primary key unavailable — switched automatically to ${sourceNote} (${label}).`;
+  }
+  if (lang === 'ru') return `Автопереключение на ${label} (${sourceNote}).`;
+  if (lang === 'uz') return `Avtomatik ravishda ${label} (${sourceNote}) modeliga o‘tildi.`;
+  return `Auto-switched to ${label} (${sourceNote}).`;
+}
+
+function makeNoKeyError(geminiOnly: boolean, lang: AppLang): Error {
+  const err = new Error(
+    geminiOnly
+      ? lang === 'ru'
+        ? 'Добавьте свой Gemini API-ключ в разделе «Настройка ИИ», чтобы запускать поиск и чтение PDF.'
+        : lang === 'uz'
+          ? 'Qidiruv va PDF o‘qish uchun «AI sozlamalari» bo‘limida Gemini API kalitingizni qo‘shing.'
+          : 'Add your Gemini API key in AI Setup to run live web search and PDF scanning.'
+      : lang === 'ru'
+        ? 'Не найден ни один рабочий API-ключ. Добавьте Gemini, Groq, OpenRouter или Custom ключ в разделе «Настройка ИИ».'
+        : lang === 'uz'
+          ? 'Ishlaydigan API kalit topilmadi. «AI sozlamalari» bo‘limida Gemini, Groq, OpenRouter yoki Custom kalit qo‘shing.'
+          : 'No active API key found. Add a Gemini, Groq, OpenRouter, or Custom key in AI Setup.'
+  );
+  err.name = 'ConfigError';
+  return err;
 }
 
 function localizedTimeoutMessage(lang: AppLang, seconds: number): string {
   if (lang === 'ru') {
-    return `ИИ не ответил за ${seconds} сек. Попробуйте еще раз или выберите более быструю модель (Gemini Helium / Flash Lite) в разделе «Настройка ИИ».`;
+    return `ИИ не ответил за ${seconds} сек. Попробуйте еще раз или выберите более быструю модель в разделе «Настройка ИИ».`;
   }
   if (lang === 'uz') {
-    return `AI ${seconds} soniya ichida javob bermadi. Qayta urinib ko‘ring yoki «AI sozlama» bo‘limida tezroq modelni (Gemini Helium / Flash Lite) tanlang.`;
+    return `AI ${seconds} soniya ichida javob bermadi. Qayta urinib ko‘ring yoki «AI sozlama» bo‘limida tezroq modelni tanlang.`;
   }
-  return `AI did not respond within ${seconds}s. Please try again or switch to a faster model (Gemini Helium / Flash Lite) in AI Setup.`;
+  return `AI did not respond within ${seconds}s. Please try again or switch to a faster model in AI Setup.`;
 }
 
 function safeHttpUrl(raw: unknown): string {
@@ -195,7 +456,18 @@ function safeHttpUrl(raw: unknown): string {
 function extractCitationsFromInteraction(interaction: unknown): SourceCitation[] {
   const seen = new Set<string>();
   const citations: SourceCitation[] = [];
-  const steps = (interaction as { steps?: Array<{ type?: string; content?: Array<{ type?: string; annotations?: Array<{ type?: string; url?: string; title?: string }> }> }> })?.steps ?? [];
+  const steps =
+    (
+      interaction as {
+        steps?: Array<{
+          type?: string;
+          content?: Array<{
+            type?: string;
+            annotations?: Array<{ type?: string; url?: string; title?: string }>;
+          }>;
+        }>;
+      }
+    )?.steps ?? [];
 
   for (const step of steps) {
     if (step?.type !== 'model_output') continue;
@@ -221,7 +493,15 @@ function extractOutputText(interaction: unknown): string {
   if (typeof direct === 'string' && direct.trim()) {
     return direct.trim();
   }
-  const steps = (interaction as { steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }> })?.steps ?? [];
+  const steps =
+    (
+      interaction as {
+        steps?: Array<{
+          type?: string;
+          content?: Array<{ type?: string; text?: string }>;
+        }>;
+      }
+    )?.steps ?? [];
   const chunks: string[] = [];
   for (const step of steps) {
     if (step?.type !== 'model_output') continue;
@@ -236,27 +516,69 @@ function extractOutputText(interaction: unknown): string {
 
 function formatLanguageDirective(lang: AppLang): string {
   if (lang === 'ru') {
-    return 'Write all user-facing text, subjects, bodies, and explanations in natural Russian unless the user prompt explicitly asks for English or another language.';
+    return 'Write all user-facing text in natural Russian unless the user prompt asks for another language.';
   }
   if (lang === 'uz') {
-    return 'Write all user-facing text, subjects, bodies, and explanations in natural Uzbek (Latin script) unless the user prompt explicitly asks for English or another language.';
+    return 'Write all user-facing text in natural Uzbek (Latin script) unless the user prompt asks for another language.';
   }
-  return 'Write in crisp, natural English unless the user prompt explicitly asks for another language.';
+  return 'Write in crisp, natural English unless the user prompt asks for another language.';
 }
 
-function formatProfileMemory(profile?: Partial<OutreachProfile>): string {
-  if (!profile) return '(No profile details saved yet.)';
+function clipText(raw: string | undefined, maxLen: number): string {
+  const clean = (raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(' ');
+  return `${(lastSpace > maxLen * 0.7 ? slice.slice(0, lastSpace) : slice).trim()}…`;
+}
+
+// Compact role-specific profile memory to cut unnecessary input tokens on every call
+function formatProfileMemory(
+  profile?: Partial<OutreachProfile>,
+  mode: 'scout' | 'writer' = 'writer'
+): string {
+  if (!profile) return '(No profile saved yet.)';
+  const limits =
+    mode === 'scout'
+      ? { headline: 160, education: 180, bio: 450, skills: 340, achievements: 380, goals: 300, links: 0, tone: 0, name: 0 }
+      : { headline: 180, education: 220, bio: 900, skills: 450, achievements: 700, goals: 380, links: 240, tone: 180, name: 80 };
+
   const lines: string[] = [];
-  if (profile.fullName?.trim()) lines.push(`Name: ${profile.fullName.trim()}`);
-  if (profile.headline?.trim()) lines.push(`Role / Headline: ${profile.headline.trim()}`);
-  if (profile.education?.trim()) lines.push(`Education: ${profile.education.trim()}`);
-  if (profile.bio?.trim()) lines.push(`About / Background: ${profile.bio.trim()}`);
-  if (profile.skills?.trim()) lines.push(`Skills & Tools: ${profile.skills.trim()}`);
-  if (profile.achievements?.trim()) lines.push(`Key Projects & Achievements: ${profile.achievements.trim()}`);
-  if (profile.goals?.trim()) lines.push(`Current Goals: ${profile.goals.trim()}`);
-  if (profile.links?.trim()) lines.push(`Links / Portfolio: ${profile.links.trim()}`);
-  if (profile.tonePreference?.trim()) lines.push(`Preferred Writing Tone: ${profile.tonePreference.trim()}`);
-  return lines.length > 0 ? lines.join('\n') : '(No profile details saved yet.)';
+  if (limits.name) {
+    const v = clipText(profile.fullName, limits.name);
+    if (v) lines.push(`Name: ${v}`);
+  }
+  const headline = clipText(profile.headline, limits.headline);
+  if (headline) lines.push(`Role: ${headline}`);
+  const edu = clipText(profile.education, limits.education);
+  if (edu) lines.push(`Edu: ${edu}`);
+  const bio = clipText(profile.bio, limits.bio);
+  if (bio) lines.push(`Bio: ${bio}`);
+  const skills = clipText(profile.skills, limits.skills);
+  if (skills) lines.push(`Skills: ${skills}`);
+  const ach = clipText(profile.achievements, limits.achievements);
+  if (ach) lines.push(`Achievements: ${ach}`);
+  const goals = clipText(profile.goals, limits.goals);
+  if (goals) lines.push(`Goals: ${goals}`);
+  if (limits.links) {
+    const links = clipText(profile.links, limits.links);
+    if (links) lines.push(`Links: ${links}`);
+  }
+  if (limits.tone) {
+    const tone = clipText(profile.tonePreference, limits.tone);
+    if (tone) lines.push(`Tone: ${tone}`);
+  }
+  return lines.length > 0 ? lines.join('\n') : '(No profile saved yet.)';
+}
+
+function compactProfileJson(profile: Partial<OutreachProfile>): string {
+  const compact: Record<string, string> = {};
+  for (const key of ALLOWED_PROFILE_FIELDS) {
+    const val = typeof profile[key] === 'string' ? (profile[key] as string).trim() : '';
+    if (val) compact[key] = val.slice(0, PROFILE_MAX_LENGTHS[key]);
+  }
+  return Object.keys(compact).length > 0 ? JSON.stringify(compact) : '{}';
 }
 
 function parseJsonSafely<T>(raw: string): T {
@@ -313,11 +635,14 @@ async function runSingleInteractionWithTimeout(
 
   try {
     return await Promise.race([
-      ai.interactions.create(payload as never, {
-        timeout_ms: timeoutMs,
-        maxRetries: 0,
-        signal: controller.signal,
-      } as never),
+      ai.interactions.create(
+        payload as never,
+        {
+          timeout_ms: timeoutMs,
+          maxRetries: 0,
+          signal: controller.signal,
+        } as never
+      ),
       timeoutPromise,
     ]);
   } catch (err) {
@@ -332,57 +657,215 @@ async function runSingleInteractionWithTimeout(
   }
 }
 
-async function callInteractionWithFallback(
-  role: 'scout' | 'writer',
-  model: AccessibleModelId,
-  lang: AppLang,
-  buildPayload: (targetModel: AccessibleModelId) => Record<string, unknown>,
-  options?: { timeoutMs?: number; fallbackTimeoutMs?: number; userKeys?: UserApiKeys }
-): Promise<{ interaction: unknown; modelUsed: AccessibleModelId; keySource: KeySource }> {
-  const { ai, keySource, activeKey } = getClientForRole(role, lang, options?.userKeys);
-  const timeoutMs = options?.timeoutMs ?? 30000;
-  const fallbackTimeoutMs = options?.fallbackTimeoutMs ?? 22000;
-  try {
-    const interaction = await runSingleInteractionWithTimeout(
-      ai,
-      buildPayload(model),
-      timeoutMs,
-      lang
-    );
-    return { interaction, modelUsed: model, keySource };
-  } catch (err) {
-    if (shouldFallbackToFastModel(err) && model !== 'gemini-3.5-flash-lite') {
-      const safeErr = redactApiKeysFromText(err instanceof Error ? err.message : String(err), [activeKey]);
-      console.warn(
-        `[CommitGuard] ${role} model "${model}" failed or timed out; falling back to gemini-3.5-flash-lite.`,
-        safeErr
+async function callGeminiWithKeyFallback(params: {
+  role: 'scout' | 'writer';
+  model: AccessibleModelId;
+  lang: AppLang;
+  buildPayload: (targetModel: AccessibleModelId) => Record<string, unknown>;
+  timeoutMs?: number;
+  fallbackTimeoutMs?: number;
+  userKeys?: UserApiKeys;
+}): Promise<{
+  interaction: unknown;
+  modelUsed: AccessibleModelId;
+  keySource: FallbackKeySource;
+  fallbackUsed: boolean;
+  fallbackNotice?: string;
+}> {
+  const candidates = buildFallbackCandidates({
+    role: params.role,
+    requestedModel: params.model,
+    geminiOnly: true,
+    userKeys: params.userKeys,
+  });
+
+  if (candidates.length === 0) {
+    throw makeNoKeyError(true, params.lang);
+  }
+
+  const healthy = candidates.filter((c) => !isInCooldown(c));
+  const queue = (healthy.length > 0 ? healthy : candidates).slice(0, MAX_FALLBACK_ATTEMPTS);
+  const secrets = allSecretValues(params.userKeys);
+
+  let lastErr: unknown = null;
+  for (let i = 0; i < queue.length; i += 1) {
+    const candidate = queue[i];
+    const ai = getGeminiClient(candidate.apiKey, candidate.isUserKey);
+    const timeoutMs = i === 0 ? (params.timeoutMs ?? 28000) : (params.fallbackTimeoutMs ?? 22000);
+    try {
+      const interaction = await runSingleInteractionWithTimeout(
+        ai,
+        params.buildPayload(candidate.model),
+        timeoutMs,
+        params.lang
       );
-      try {
+      const fallbackUsed =
+        candidate.model !== params.model ||
+        candidate.keySource !== candidates[0].keySource;
+      return {
+        interaction,
+        modelUsed: candidate.model,
+        keySource: candidate.keySource,
+        fallbackUsed,
+        fallbackNotice: formatFallbackNotice(
+          params.model,
+          candidate.model,
+          candidate.keySource,
+          fallbackUsed,
+          params.lang
+        ),
+      };
+    } catch (err) {
+      lastErr = err;
+      const safeErr = redactApiKeysFromText(err instanceof Error ? err.message : String(err), secrets);
+      if (shouldTryNextCandidate(err) && i < queue.length - 1) {
+        recordCooldown(candidate, err);
+        console.warn(
+          `[CommitGuard] ${params.role} candidate ${candidate.keySource}/${candidate.model} unavailable; switching to next key/model.`,
+          safeErr.slice(0, 180)
+        );
+        continue;
+      }
+      if (shouldTryNextCandidate(err)) {
+        recordCooldown(candidate, err);
+      }
+      const cleaned = new Error(safeErr || 'Request failed');
+      cleaned.name = err instanceof Error ? err.name : 'Error';
+      throw cleaned;
+    }
+  }
+
+  const fallbackMsg = redactApiKeysFromText(
+    lastErr instanceof Error ? lastErr.message : 'All Gemini API keys/models are unavailable.',
+    secrets
+  );
+  throw new Error(fallbackMsg);
+}
+
+async function callTextJsonWithAutoFallback(params: {
+  role: 'scout' | 'writer';
+  model: AccessibleModelId;
+  lang: AppLang;
+  systemInstruction: string;
+  userPrompt: string;
+  geminiSchema: Record<string, unknown>;
+  jsonHint: string;
+  thinkingDepth: 'minimal' | 'fast';
+  timeoutMs?: number;
+  fallbackTimeoutMs?: number;
+  maxTokens?: number;
+  userKeys?: UserApiKeys;
+}): Promise<{
+  text: string;
+  modelUsed: AccessibleModelId;
+  keySource: FallbackKeySource;
+  fallbackUsed: boolean;
+  fallbackNotice?: string;
+}> {
+  const candidates = buildFallbackCandidates({
+    role: params.role,
+    requestedModel: params.model,
+    geminiOnly: false,
+    userKeys: params.userKeys,
+  });
+
+  if (candidates.length === 0) {
+    throw makeNoKeyError(false, params.lang);
+  }
+
+  const healthy = candidates.filter((c) => !isInCooldown(c));
+  const queue = (healthy.length > 0 ? healthy : candidates).slice(0, MAX_FALLBACK_ATTEMPTS);
+  const secrets = allSecretValues(params.userKeys);
+  const compatCreds = toCompatUserCreds(params.userKeys);
+
+  let lastErr: unknown = null;
+  for (let i = 0; i < queue.length; i += 1) {
+    const candidate = queue[i];
+    const timeoutMs = i === 0 ? (params.timeoutMs ?? 24000) : (params.fallbackTimeoutMs ?? 19000);
+    try {
+      let text = '';
+      if (candidate.provider === 'gemini') {
+        const ai = getGeminiClient(candidate.apiKey, candidate.isUserKey);
         const interaction = await runSingleInteractionWithTimeout(
           ai,
-          buildPayload('gemini-3.5-flash-lite'),
-          fallbackTimeoutMs,
-          lang
+          {
+            model: candidate.model,
+            system_instruction: params.systemInstruction,
+            input: params.userPrompt,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: params.geminiSchema,
+            },
+            generation_config: {
+              thinking_level: thinkingLevelFor(candidate.model, params.thinkingDepth),
+            },
+            store: false,
+          },
+          timeoutMs,
+          params.lang
         );
-        return { interaction, modelUsed: 'gemini-3.5-flash-lite', keySource };
-      } catch (fallbackErr) {
-        const msg = redactApiKeysFromText(
-          fallbackErr instanceof Error ? fallbackErr.message : 'Request failed',
-          [activeKey]
-        );
-        const cleaned = new Error(msg);
-        cleaned.name = fallbackErr instanceof Error ? fallbackErr.name : 'Error';
-        throw cleaned;
+        text = extractOutputText(interaction);
+      } else {
+        const res = await callOpenAiCompatJson({
+          provider: candidate.provider,
+          modelId: candidate.model,
+          systemInstruction: `${params.systemInstruction}\n${params.jsonHint}`,
+          userPrompt: params.userPrompt,
+          timeoutMs,
+          lang: params.lang,
+          userCredentials: candidate.isUserKey ? compatCreds : undefined,
+          forceServerEnv: !candidate.isUserKey,
+          maxTokens: params.maxTokens,
+        });
+        text = res.text;
       }
+
+      if (!text.trim()) {
+        throw new Error(`Model ${candidate.model} returned an empty response.`);
+      }
+
+      const fallbackUsed =
+        candidate.model !== params.model ||
+        candidate.keySource !== candidates[0].keySource;
+      return {
+        text,
+        modelUsed: candidate.model,
+        keySource: candidate.keySource,
+        fallbackUsed,
+        fallbackNotice: formatFallbackNotice(
+          params.model,
+          candidate.model,
+          candidate.keySource,
+          fallbackUsed,
+          params.lang
+        ),
+      };
+    } catch (err) {
+      lastErr = err;
+      const safeErr = redactApiKeysFromText(err instanceof Error ? err.message : String(err), secrets);
+      if (shouldTryNextCandidate(err) && i < queue.length - 1) {
+        recordCooldown(candidate, err);
+        console.warn(
+          `[CommitGuard] ${params.role} candidate ${candidate.keySource}/${candidate.model} unavailable; switching to next key/model.`,
+          safeErr.slice(0, 180)
+        );
+        continue;
+      }
+      if (shouldTryNextCandidate(err)) {
+        recordCooldown(candidate, err);
+      }
+      const cleaned = new Error(safeErr || 'Request failed');
+      cleaned.name = err instanceof Error ? err.name : 'Error';
+      throw cleaned;
     }
-    const msg = redactApiKeysFromText(
-      err instanceof Error ? err.message : 'Request failed',
-      [activeKey]
-    );
-    const cleaned = new Error(msg);
-    cleaned.name = err instanceof Error ? err.name : 'Error';
-    throw cleaned;
   }
+
+  const msg = redactApiKeysFromText(
+    lastErr instanceof Error ? lastErr.message : 'All configured AI keys/models are unavailable.',
+    secrets
+  );
+  throw new Error(msg);
 }
 
 export async function testUserApiKey(params: {
@@ -398,25 +881,21 @@ export async function testUserApiKey(params: {
     if (!candidateKey) {
       throw new Error('Enter a Gemini API key first.');
     }
-    const ai = new GoogleGenAI({
-      apiKey: candidateKey,
-      httpOptions: {
-        headers: { 'User-Agent': 'aistudio-build' },
-        retryOptions: { attempts: 1 },
-      },
-    });
+    const ai = getGeminiClient(candidateKey, true);
     try {
       await runSingleInteractionWithTimeout(
         ai,
         {
           model: 'gemini-3.5-flash-lite',
-          input: 'Reply with OK.',
+          input: 'OK',
           generation_config: { thinking_level: 'minimal' },
           store: false,
         },
         15000,
         params.lang
       );
+      // Clear any previous cooldown for this key now that it verified healthy
+      endpointCooldowns.delete(cooldownKey('gemini', 'gemini-3.5-flash-lite', candidateKey));
       return {
         ok: true,
         slot: params.slot,
@@ -447,13 +926,13 @@ export async function testUserApiKey(params: {
   await callOpenAiCompatJson({
     provider,
     modelId: testModel,
-    systemInstruction: 'Reply with OK.',
+    systemInstruction: 'Reply OK.',
     userPrompt: 'Ping',
     timeoutMs: 15000,
     lang: params.lang,
     userCredentials: toCompatUserCreds(params.userKeys),
     useJsonFormat: false,
-    maxTokens: 16,
+    maxTokens: 8,
   });
 
   return {
@@ -468,17 +947,101 @@ export async function testUserApiKey(params: {
   };
 }
 
-export interface ScoutCandidate {
-  name: string;
-  role: string;
-  organization: string;
-  email: string;
-  emailVerifiedFromSource: boolean;
-  focusArea: string;
-  matchReason: string;
-  sourceUrl: string;
-  sourceTitle: string;
-  sources: SourceCitation[];
+function parseScoutContactsText(
+  groundedText: string,
+  allCitations: SourceCitation[],
+  targetCount: number,
+  campaignId: string
+): { summary: string; leads: OutreachLead[] } {
+  const summaryMatch = groundedText.match(/^SUMMARY:\s*(.+)$/im);
+  const summary = (summaryMatch?.[1] || '').trim().slice(0, 500);
+  const groundedLower = groundedText.toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  const rawBlocks = groundedText
+    .split(/(?:^|\n)\s*(?:---|===|CONTACT\s*\d*\s*:)\s*(?=\n|$)/i)
+    .map((b) => b.trim())
+    .filter((b) => /\bNAME\s*:/i.test(b));
+
+  const leads: OutreachLead[] = [];
+
+  for (let i = 0; i < rawBlocks.length && leads.length < targetCount; i += 1) {
+    const block = rawBlocks[i];
+    const readField = (key: string): string => {
+      const re = new RegExp(`^\\s*[-*]?\\s*${key}\\s*:\\s*(.+)$`, 'im');
+      const m = block.match(re);
+      return (m?.[1] || '').replace(/^\*\*|\*\*$/g, '').trim();
+    };
+
+    const name = readField('NAME').slice(0, 140);
+    if (!name) continue;
+
+    const rawEmail = readField('EMAIL').slice(0, 200);
+    const cleanedEmail = rawEmail.replace(/[<>(),;]+$/g, '').replace(/^mailto:/i, '').trim();
+    const isPlaceholder =
+      !cleanedEmail ||
+      /^(none|none found|n\/a|not listed|not found|unknown|—|-)$/i.test(cleanedEmail);
+    const hasValidSyntax = !isPlaceholder && EMAIL_REGEX.test(cleanedEmail);
+    const literallyInSearch =
+      hasValidSyntax && groundedLower.includes(cleanedEmail.toLowerCase());
+    const safeEmail = literallyInSearch ? cleanedEmail : '';
+
+    const rawUrl = readField('URL').replace(/[<>]+/g, '').trim();
+    const primarySourceUrl =
+      safeHttpUrl(rawUrl) || allCitations[leads.length]?.url || allCitations[0]?.url || '';
+    const primarySourceTitle = (
+      readField('TITLE') ||
+      allCitations[leads.length]?.title ||
+      primarySourceUrl
+    ).slice(0, 200);
+
+    const org = readField('ORG|ORGANIZATION').slice(0, 160);
+    const leadSources: SourceCitation[] = [];
+    if (primarySourceUrl) {
+      leadSources.push({ title: primarySourceTitle || primarySourceUrl, url: primarySourceUrl });
+    }
+    const orgToken = org.toLowerCase().split(/\s+/)[0] || '';
+    const lastName = name.split(/\s+/).slice(-1)[0]?.toLowerCase() || '';
+    for (const c of allCitations) {
+      if (leadSources.length >= 6) break;
+      if (c.url === primarySourceUrl) continue;
+      if (
+        (lastName.length >= 3 && (c.title.toLowerCase().includes(lastName) || c.url.toLowerCase().includes(lastName))) ||
+        (orgToken.length >= 4 && c.title.toLowerCase().includes(orgToken))
+      ) {
+        leadSources.push({ title: c.title.slice(0, 140), url: c.url });
+      }
+    }
+
+    leads.push({
+      leadId: makeLeadId(leads.length),
+      campaignId,
+      name,
+      role: readField('ROLE').slice(0, 160),
+      organization: org,
+      email: safeEmail,
+      emailVerifiedFromSource: literallyInSearch,
+      focusArea: readField('FOCUS').slice(0, 400),
+      matchReason: readField('WHY').slice(0, 600),
+      sourceUrl: primarySourceUrl,
+      sourceTitle: primarySourceTitle,
+      sources: leadSources,
+      draftSubject: '',
+      draftBody: '',
+      status: 'discovered',
+      slopPassed: true,
+      slopHits: 0,
+      wordCount: 0,
+      notes: '',
+      sentAt: '',
+      gmailMessageId: '',
+      gmailDraftId: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  return { summary, leads };
 }
 
 export async function runScoutSearch(params: {
@@ -493,63 +1056,72 @@ export async function runScoutSearch(params: {
   leads: OutreachLead[];
   citations: SourceCitation[];
   modelUsed: AccessibleModelId;
-  keySource: KeySource;
+  keySource: FallbackKeySource;
   summary: string;
+  fallbackUsed?: boolean;
+  fallbackNotice?: string;
 }> {
   const targetCount = Math.max(1, Math.min(8, Math.round(params.count || 4)));
   const requestedModel = normalizeModel(params.model, 'gemini-helium');
   const requestedProvider = getProviderForModel(requestedModel);
   const model: AccessibleModelId =
     requestedProvider === 'gemini' ? requestedModel : 'gemini-helium';
-  const hasGeminiScoutKey = Boolean(
+  const hasAnyGeminiKey = Boolean(
     params.userKeys?.geminiScout?.trim() ||
       params.userKeys?.gemini?.trim() ||
       process.env.GEMINI_SCOUT_API_KEY?.trim() ||
       process.env.GEMINI_API_KEY?.trim()
   );
-  if (requestedProvider !== 'gemini' && !hasGeminiScoutKey) {
-    const err = new Error(
-      params.lang === 'ru'
-        ? 'Для живого веб-поиска Scout AI добавьте свой Gemini API-ключ в разделе «Настройка ИИ». Модели OpenRouter, Groq и Custom работают для Writer AI и чата профиля.'
-        : params.lang === 'uz'
-          ? 'Scout AI jonli veb-qidiruvi uchun «AI sozlamalari» bo‘limida Gemini API kalitingizni qo‘shing. OpenRouter, Groq va Custom modellari Writer AI va profil chatida ishlaydi.'
-          : 'Scout AI live web search requires your Gemini API key in AI Setup. OpenRouter, Groq, and Custom models work natively for Writer AI and Profile Chat.'
-    );
-    err.name = 'ConfigError';
-    throw err;
+  if (requestedProvider !== 'gemini' && !hasAnyGeminiKey) {
+    throw makeNoKeyError(true, params.lang);
   }
   const campaignId = (params.campaignId || '').slice(0, 64);
 
+  // 1-pass structured search prompt: cuts Scout AI calls in HALF (1 call instead of 2)
   const searchPrompt = [
-    `USER OUTREACH REQUEST: ${params.prompt}`,
-    `TARGET COUNT: Find up to ${targetCount} real, currently active people who are the strongest match.`,
-    `SENDER PROFILE MEMORY:\n${formatProfileMemory(params.profile)}`,
+    `REQUEST: ${params.prompt}`,
+    `COUNT: up to ${targetCount} real, currently active people.`,
+    `SENDER:\n${formatProfileMemory(params.profile, 'scout')}`,
     '',
-    'Search the live web using Google Search to find real people (professors, researchers, lab leads, founders, engineers, or relevant decision-makers) matching this request.',
-    'For EACH person, report:',
-    '1. Full name',
-    '2. Exact title/role and organization/university/lab',
-    '3. Their real research focus, work, or recent projects',
-    '4. Their publicly listed email address ONLY if it literally appears in search results. If no public email appears in the results, write "EMAIL: NONE FOUND". NEVER guess or fabricate an email pattern!',
-    '5. The best source URL (faculty page, lab website, official bio, or contact page).',
-    '6. Why they fit the sender profile.',
+    'Use Google Search to find real people matching the request. NEVER guess or fabricate emails.',
+    'If no public email literally appears in search results, write "EMAIL: NONE".',
+    'Reply strictly using this compact format (no intro/outro):',
+    'SUMMARY: <1 concise sentence>',
+    '---',
+    'NAME: <full name>',
+    'ROLE: <title>',
+    'ORG: <university/company/lab>',
+    'EMAIL: <exact public email or NONE>',
+    'FOCUS: <short focus area, <= 20 words>',
+    'WHY: <short match reason, <= 20 words>',
+    'URL: <exact http(s) source URL>',
+    'TITLE: <short source title>',
+    '---',
+    `(Repeat block up to ${targetCount} times.)`,
   ].join('\n');
 
-  const step1 = await callInteractionWithFallback('scout', model, params.lang, (targetModel) => ({
-    model: targetModel,
-    system_instruction: [
-      'You are Scout AI inside CommitGuard, a precision outreach research agent.',
-      'You ONLY report real people verified by live Google Search results.',
-      'CRITICAL INTEGRITY RULE: Never invent, guess, or synthesize email addresses (do NOT extrapolate first.last@university.edu unless that exact string appears on a public webpage in search results).',
-      'Return clear, factual notes with exact URLs and exact public emails where found.',
-    ].join('\n'),
-    input: searchPrompt,
-    tools: [{ type: 'google_search' }],
-    generation_config: {
-      thinking_level: thinkingLevelFor(targetModel, 'balanced'),
-    },
-    store: false,
-  }), { userKeys: params.userKeys });
+  const step1 = await callGeminiWithKeyFallback({
+    role: 'scout',
+    model,
+    lang: params.lang,
+    userKeys: params.userKeys,
+    buildPayload: (targetModel) => ({
+      model: targetModel,
+      system_instruction: [
+        'You are Scout AI inside CommitGuard. Report ONLY real people verified by Google Search.',
+        'NEVER fabricate or extrapolate email addresses (write NONE if absent).',
+        'Follow the exact key-value template concisely to minimize tokens.',
+        formatLanguageDirective(params.lang),
+      ].join('\n'),
+      input: searchPrompt,
+      tools: [{ type: 'google_search' }],
+      generation_config: {
+        // Use minimal/low reasoning for fast, lower-token search extraction
+        thinking_level: thinkingLevelFor(targetModel, 'fast'),
+      },
+      store: false,
+    }),
+  });
 
   const groundedText = extractOutputText(step1.interaction);
   const allCitations = extractCitationsFromInteraction(step1.interaction);
@@ -564,6 +1136,21 @@ export async function runScoutSearch(params: {
     );
   }
 
+  // Deterministic TypeScript parse first — avoids a second AI call on 95%+ of runs
+  const parsedDirect = parseScoutContactsText(groundedText, allCitations, targetCount, campaignId);
+  if (parsedDirect.leads.length > 0) {
+    return {
+      leads: parsedDirect.leads,
+      citations: allCitations,
+      modelUsed: step1.modelUsed,
+      keySource: step1.keySource,
+      summary: parsedDirect.summary,
+      fallbackUsed: step1.fallbackUsed,
+      fallbackNotice: step1.fallbackNotice,
+    };
+  }
+
+  // Rare fallback: only if the model ignored the template, parse with the cheapest fast model across all keys
   const schema = {
     type: 'object',
     properties: {
@@ -592,39 +1179,28 @@ export async function runScoutSearch(params: {
   const citationListText =
     allCitations.length > 0
       ? allCitations.map((c, idx) => `[${idx + 1}] ${c.title} — ${c.url}`).join('\n')
-      : '(No inline citations extracted)';
+      : '(none)';
 
-  const step2 = await callInteractionWithFallback('scout', step1.modelUsed, params.lang, (targetModel) => ({
-    model: targetModel,
-    system_instruction: [
-      'Convert the grounded search notes into strict JSON matching the schema.',
-      'Only include people explicitly mentioned in the search notes.',
-      'If an email was marked NONE FOUND or is missing, set "email" to "". NEVER invent or extrapolate an email address.',
-      'Only use http:// or https:// URLs from the notes or citations list; otherwise set "sourceUrl" to "".',
+  const step2 = await callTextJsonWithAutoFallback({
+    role: 'scout',
+    model: 'gemini-3.5-flash-lite',
+    lang: params.lang,
+    userKeys: params.userKeys,
+    thinkingDepth: 'minimal',
+    maxTokens: 1200,
+    systemInstruction: [
+      'Convert the search notes into strict JSON.',
+      'Set "email" to "" if NONE or missing. Never invent emails.',
+      'Use only http/https URLs from the notes or citations.',
       formatLanguageDirective(params.lang),
     ].join('\n'),
-    input: [
-      `TARGET COUNT: max ${targetCount} contacts`,
-      '',
-      'GROUNDED SEARCH NOTES:',
-      groundedText,
-      '',
-      'AVAILABLE SOURCE CITATIONS:',
-      citationListText,
-    ].join('\n'),
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema,
-    },
-    generation_config: {
-      thinking_level: 'low',
-    },
-    store: false,
-  }), { userKeys: params.userKeys });
+    userPrompt: `MAX: ${targetCount}\nNOTES:\n${groundedText.slice(0, 6000)}\nCITATIONS:\n${citationListText}`,
+    geminiSchema: schema,
+    jsonHint: 'Return ONLY valid JSON {"summary": string, "contacts": [{name, role, organization, email, focusArea, matchReason, sourceUrl, sourceTitle}]}.',
+  });
 
   const structured = parseJsonSafely<{ summary?: string; contacts?: Array<Record<string, unknown>> }>(
-    extractOutputText(step2.interaction)
+    step2.text
   );
   const groundedLower = groundedText.toLowerCase();
   const nowIso = new Date().toISOString();
@@ -696,6 +1272,60 @@ export async function runScoutSearch(params: {
     modelUsed: step1.modelUsed,
     keySource: step1.keySource,
     summary: String(structured.summary || '').trim().slice(0, 500),
+    fallbackUsed: step1.fallbackUsed || step2.fallbackUsed,
+    fallbackNotice: step1.fallbackNotice || step2.fallbackNotice,
+  };
+}
+
+const WRITER_RULES_COMPACT = [
+  'Subject: 3-7 concrete words, no "Re:", brackets, semicolons, colons, or dashes.',
+  'Body: 65-120 words, plain paragraphs separated by one blank line. No closing signature.',
+  'Open directly referencing their real work (no "I hope this finds you well" / "My name is").',
+  'Connect 1-2 real sender facts to their work; end with one easy 15-min ask.',
+  'Style: short plain sentences, zero semicolons, minimal colons/dashes, lean verbs, zero AI buzzwords (delve, tapestry, leverage, cutting-edge, seamless, robust, synergy, foster).',
+].join('\n');
+
+function finalizeDraft(
+  rawSubjectInput: unknown,
+  rawBodyInput: unknown,
+  lead: Pick<OutreachLead, 'focusArea' | 'organization'>,
+  profile: Partial<OutreachProfile> | undefined,
+  includeSignature: boolean
+) {
+  const rawSubject = String(rawSubjectInput || '')
+    .replace(/^re:\s*/i, '')
+    .replace(/[;—–]/g, ' ')
+    .replace(/\s+-\s+/g, ' ')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 240);
+
+  const rawBody = String(rawBodyInput || '').trim();
+  const slopResult = runDeterministicSlopGate(rawBody);
+  let finalBody = slopResult.cleanedText.trim();
+
+  const signature = profile?.signature?.trim() || '';
+  if (includeSignature && signature && !finalBody.includes(signature)) {
+    finalBody = `${finalBody}\n\n${signature}`;
+  }
+  finalBody = finalBody.slice(0, 5000);
+
+  const hitsCount =
+    slopResult.metrics.tier1Hits.length +
+    slopResult.metrics.tier2Hits.length +
+    slopResult.metrics.fillerHits.length +
+    slopResult.metrics.openerHits.length +
+    slopResult.metrics.negativeParallelismHits.length;
+
+  return {
+    subject:
+      rawSubject ||
+      `Regarding ${lead.focusArea || lead.organization || 'collaboration'}`.slice(0, 240),
+    body: finalBody,
+    slopPassed: slopResult.metrics.passed,
+    slopHits: hitsCount,
+    wordCount: finalBody.split(/\s+/).filter(Boolean).length,
   };
 }
 
@@ -715,6 +1345,8 @@ export async function runWriterDraft(params: {
   slopHits: number;
   wordCount: number;
   modelUsed: AccessibleModelId;
+  fallbackUsed?: boolean;
+  fallbackNotice?: string;
 }> {
   const model = normalizeModel(params.model, 'gemini-helium');
 
@@ -728,113 +1360,244 @@ export async function runWriterDraft(params: {
   };
 
   const prompt = [
-    `OUTREACH GOAL: ${params.campaignGoal}`,
-    params.customInstruction?.trim() ? `EXTRA USER INSTRUCTION: ${params.customInstruction.trim()}` : '',
-    '',
-    'RECIPIENT:',
-    `- Name: ${params.lead.name}`,
-    params.lead.role ? `- Role: ${params.lead.role}` : '',
-    params.lead.organization ? `- Organization: ${params.lead.organization}` : '',
-    params.lead.focusArea ? `- Focus / Work: ${params.lead.focusArea}` : '',
-    params.lead.matchReason ? `- Why Reaching Out: ${params.lead.matchReason}` : '',
-    params.lead.sourceUrl ? `- Reference Page: ${params.lead.sourceUrl}` : '',
-    '',
-    `SENDER PROFILE MEMORY (use only real facts listed here — NEVER invent credentials or publications):\n${formatProfileMemory(params.profile)}`,
-    '',
-    'Write a genuinely human, respectful, specific cold email:',
-    '- Subject: 3 to 7 concrete words, NO "Re:", NO clickbait, NO brackets, NO semicolons, NO colons, NO em-dashes.',
-    '- Body: 65 to 130 words total. Plain text paragraphs separated by one blank line.',
-    '- Open directly with a concrete reference to their real work or focus area (never "I hope this email finds you well", "My name is X and I am reaching out", or "I am thrilled to").',
-    '- Mention 1 to 2 real details from Sender Profile Memory that actually connect to their work.',
-    '- End with one low-friction ask (a quick 15 minute chat, feedback, or pointing to the right person).',
-    '- Natural punctuation limit: avoid semicolons (;) completely, keep colons (:) to 0 or at most 1, and avoid em-dashes (—), en-dashes (–), or spaced hyphens ( - ). Prefer short plain sentences using periods and commas.',
-    '- Natural preposition limit: cut stacked prepositions sharply. Replace wordy chains like "a student in the department of computer science at the university with a focus on" with tight active phrasing like "a CS junior focused on". Aim for direct verbs and lean clauses.',
-    '- Do NOT include a closing signature block if the app will append it automatically.',
-    '- Zero AI slop, zero buzzwords (delve, tapestry, leverage, cutting-edge, game-changer, synergy, seamless, robust, foster).',
+    `GOAL: ${params.campaignGoal}`,
+    params.customInstruction?.trim() ? `EXTRA: ${params.customInstruction.trim()}` : '',
+    `RECIPIENT: ${params.lead.name} | ${params.lead.role} | ${params.lead.organization}`,
+    params.lead.focusArea ? `FOCUS: ${params.lead.focusArea}` : '',
+    params.lead.matchReason ? `WHY: ${params.lead.matchReason}` : '',
+    `SENDER:\n${formatProfileMemory(params.profile, 'writer')}`,
+    WRITER_RULES_COMPACT,
   ]
     .filter(Boolean)
     .join('\n');
 
   const systemInstruction = [
-    'You are Writer AI inside CommitGuard, a senior human-sounding cold outreach editor.',
-    'Never fabricate facts, grades, publications, or links that are not in the sender profile memory.',
-    'Never add "Re:" to the subject line.',
-    'Write the way a sharp, real person types an email from their laptop. Keep sentences short, plain, and direct.',
-    'Strict style guardrails: avoid semicolons (;), drastically limit colons (:) and dashes (— / – / spaced -), and cut stacked prepositions (of/in/for/with/about/through/on/at, or Russian/Uzbek equivalents) so clauses stay tight and active.',
-    'Keep writing concise, warm, direct, and under 135 words.',
+    'You are Writer AI inside CommitGuard. Write genuine, concise, human cold emails.',
+    'Use ONLY real sender facts. Never add "Re:".',
     formatLanguageDirective(params.lang),
   ].join('\n');
 
-  const provider = getProviderForModel(model);
-  let rawTextOutput = '';
-  let modelUsed: AccessibleModelId = model;
+  const res = await callTextJsonWithAutoFallback({
+    role: 'writer',
+    model,
+    lang: params.lang,
+    userKeys: params.userKeys,
+    thinkingDepth: 'fast',
+    maxTokens: 480,
+    systemInstruction,
+    userPrompt: prompt,
+    geminiSchema: schema,
+    jsonHint: 'Return ONLY valid JSON {"subject": string, "body": string}. No markdown fences.',
+    timeoutMs: 26000,
+    fallbackTimeoutMs: 20000,
+  });
 
-  if (provider === 'gemini') {
-    const res = await callInteractionWithFallback('writer', model, params.lang, (targetModel) => ({
-      model: targetModel,
-      system_instruction: systemInstruction,
-      input: prompt,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema,
-      },
-      generation_config: {
-        thinking_level: thinkingLevelFor(targetModel, 'balanced'),
-      },
-      store: false,
-    }), { userKeys: params.userKeys });
-    rawTextOutput = extractOutputText(res.interaction);
-    modelUsed = res.modelUsed;
-  } else {
-    const res = await callOpenAiCompatJson({
-      provider,
-      modelId: model,
-      systemInstruction: `${systemInstruction}\nReturn ONLY valid JSON with exact keys {"subject": string, "body": string}. No markdown fences.`,
-      userPrompt: prompt,
-      timeoutMs: 28000,
-      lang: params.lang,
-      userCredentials: toCompatUserCreds(params.userKeys),
-    });
-    rawTextOutput = res.text;
-    modelUsed = res.modelUsed;
-  }
-
-  const parsed = parseJsonSafely<{ subject?: string; body?: string }>(rawTextOutput);
-  const rawSubject = String(parsed.subject || '')
-    .replace(/^re:\s*/i, '')
-    .replace(/[;—–]/g, ' ')
-    .replace(/\s+-\s+/g, ' ')
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim()
-    .slice(0, 240);
-
-  const rawBody = String(parsed.body || '').trim();
-  const slopResult = runDeterministicSlopGate(rawBody);
-  let finalBody = slopResult.cleanedText.trim();
-
-  const signature = params.profile?.signature?.trim() || '';
-  if (params.includeSignature && signature && !finalBody.includes(signature)) {
-    finalBody = `${finalBody}\n\n${signature}`;
-  }
-
-  finalBody = finalBody.slice(0, 5000);
-  const hitsCount =
-    slopResult.metrics.tier1Hits.length +
-    slopResult.metrics.tier2Hits.length +
-    slopResult.metrics.fillerHits.length +
-    slopResult.metrics.openerHits.length +
-    slopResult.metrics.negativeParallelismHits.length;
+  const parsed = parseJsonSafely<{ subject?: string; body?: string }>(res.text);
+  const finalized = finalizeDraft(
+    parsed.subject,
+    parsed.body,
+    params.lead,
+    params.profile,
+    params.includeSignature !== false
+  );
 
   return {
-    subject: rawSubject || `Regarding ${params.lead.focusArea || params.lead.organization || 'collaboration'}`.slice(0, 240),
-    body: finalBody,
-    slopPassed: slopResult.metrics.passed,
-    slopHits: hitsCount,
-    wordCount: finalBody.split(/\s+/).filter(Boolean).length,
-    modelUsed,
+    ...finalized,
+    modelUsed: res.modelUsed,
+    fallbackUsed: res.fallbackUsed,
+    fallbackNotice: res.fallbackNotice,
   };
+}
+
+/**
+ * Drafts cold emails for ALL leads in ONE single AI call to slash API calls and repeated prompt tokens.
+ * Only falls back to single-lead generation for any individual index missing from the batch response.
+ */
+export async function runWriterDraftBatch(params: {
+  leads: OutreachLead[];
+  campaignGoal: string;
+  profile?: Partial<OutreachProfile>;
+  model: AccessibleModelId;
+  includeSignature?: boolean;
+  lang: AppLang;
+  userKeys?: UserApiKeys;
+}): Promise<{
+  results: Array<{
+    leadId: string;
+    subject: string;
+    body: string;
+    slopPassed: boolean;
+    slopHits: number;
+    wordCount: number;
+  }>;
+  modelUsed: AccessibleModelId;
+  fallbackUsed: boolean;
+  fallbackNotice?: string;
+}> {
+  if (params.leads.length === 0) {
+    return {
+      results: [],
+      modelUsed: params.model,
+      fallbackUsed: false,
+    };
+  }
+  if (params.leads.length === 1) {
+    const single = await runWriterDraft({
+      lead: params.leads[0],
+      campaignGoal: params.campaignGoal,
+      profile: params.profile,
+      model: params.model,
+      includeSignature: params.includeSignature,
+      lang: params.lang,
+      userKeys: params.userKeys,
+    });
+    return {
+      results: [
+        {
+          leadId: params.leads[0].leadId,
+          subject: single.subject,
+          body: single.body,
+          slopPassed: single.slopPassed,
+          slopHits: single.slopHits,
+          wordCount: single.wordCount,
+        },
+      ],
+      modelUsed: single.modelUsed,
+      fallbackUsed: Boolean(single.fallbackUsed),
+      fallbackNotice: single.fallbackNotice,
+    };
+  }
+
+  const model = normalizeModel(params.model, 'gemini-helium');
+  const schema = {
+    type: 'object',
+    properties: {
+      drafts: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            index: { type: 'integer' },
+            subject: { type: 'string' },
+            body: { type: 'string' },
+          },
+          required: ['index', 'subject', 'body'],
+        },
+      },
+    },
+    required: ['drafts'],
+  };
+
+  const recipientsBlock = params.leads
+    .map((lead, idx) =>
+      [
+        `[${idx}] ${lead.name} | ${lead.role} | ${lead.organization}`,
+        lead.focusArea ? `Focus: ${clipText(lead.focusArea, 180)}` : '',
+        lead.matchReason ? `Why: ${clipText(lead.matchReason, 220)}` : '',
+      ]
+        .filter(Boolean)
+        .join(' — ')
+    )
+    .join('\n');
+
+  const prompt = [
+    `GOAL: ${params.campaignGoal}`,
+    `SENDER:\n${formatProfileMemory(params.profile, 'writer')}`,
+    '',
+    'RECIPIENTS:',
+    recipientsBlock,
+    '',
+    `Write ${params.leads.length} distinct, personalized cold emails (one per recipient index).`,
+    WRITER_RULES_COMPACT,
+  ].join('\n');
+
+  const systemInstruction = [
+    'You are Writer AI inside CommitGuard. Draft genuine, concise, human cold emails in batch.',
+    'Use ONLY real sender facts. Never repeat the exact same opening sentence across recipients.',
+    'Never add "Re:".',
+    formatLanguageDirective(params.lang),
+  ].join('\n');
+
+  const res = await callTextJsonWithAutoFallback({
+    role: 'writer',
+    model,
+    lang: params.lang,
+    userKeys: params.userKeys,
+    thinkingDepth: 'fast',
+    maxTokens: Math.min(2800, Math.max(700, params.leads.length * 360)),
+    systemInstruction,
+    userPrompt: prompt,
+    geminiSchema: schema,
+    jsonHint: 'Return ONLY valid JSON {"drafts": [{"index": number, "subject": string, "body": string}]}. No markdown fences.',
+    timeoutMs: 32000,
+    fallbackTimeoutMs: 24000,
+  });
+
+  const parsed = parseJsonSafely<{
+    drafts?: Array<{ index?: number; subject?: string; body?: string }>;
+  }>(res.text);
+
+  const byIndex = new Map<number, { subject?: string; body?: string }>();
+  if (Array.isArray(parsed.drafts)) {
+    parsed.drafts.forEach((d, pos) => {
+      const idx = typeof d?.index === 'number' && Number.isInteger(d.index) ? d.index : pos;
+      if (idx >= 0 && idx < params.leads.length && d?.body?.trim()) {
+        byIndex.set(idx, d);
+      }
+    });
+  }
+
+  let modelUsed = res.modelUsed;
+  let fallbackUsed = res.fallbackUsed;
+  let fallbackNotice = res.fallbackNotice;
+
+  const results: Array<{
+    leadId: string;
+    subject: string;
+    body: string;
+    slopPassed: boolean;
+    slopHits: number;
+    wordCount: number;
+  }> = [];
+
+  for (let i = 0; i < params.leads.length; i += 1) {
+    const lead = params.leads[i];
+    const batchItem = byIndex.get(i);
+    if (batchItem) {
+      const finalized = finalizeDraft(
+        batchItem.subject,
+        batchItem.body,
+        lead,
+        params.profile,
+        params.includeSignature !== false
+      );
+      results.push({ leadId: lead.leadId, ...finalized });
+    } else {
+      // Only spend an extra call for a recipient that was missing from the batch
+      const single = await runWriterDraft({
+        lead,
+        campaignGoal: params.campaignGoal,
+        profile: params.profile,
+        model: modelUsed,
+        includeSignature: params.includeSignature,
+        lang: params.lang,
+        userKeys: params.userKeys,
+      });
+      modelUsed = single.modelUsed;
+      fallbackUsed = fallbackUsed || Boolean(single.fallbackUsed);
+      fallbackNotice = fallbackNotice || single.fallbackNotice;
+      results.push({
+        leadId: lead.leadId,
+        subject: single.subject,
+        body: single.body,
+        slopPassed: single.slopPassed,
+        slopHits: single.slopHits,
+        wordCount: single.wordCount,
+      });
+    }
+  }
+
+  return { results, modelUsed, fallbackUsed, fallbackNotice };
 }
 
 export async function runProfileChatUpdate(params: {
@@ -843,7 +1606,13 @@ export async function runProfileChatUpdate(params: {
   model: AccessibleModelId;
   lang: AppLang;
   userKeys?: UserApiKeys;
-}): Promise<ProfileUpdateProposal & { modelUsed: AccessibleModelId }> {
+}): Promise<
+  ProfileUpdateProposal & {
+    modelUsed: AccessibleModelId;
+    fallbackUsed?: boolean;
+    fallbackNotice?: string;
+  }
+> {
   const model = normalizeModel(params.model, 'gemini-helium');
 
   const schema = {
@@ -873,78 +1642,37 @@ export async function runProfileChatUpdate(params: {
     required: ['assistantMessage', 'changesSummary', 'updatedFields'],
   };
 
-  const existingProfileJson = JSON.stringify(
-    ALLOWED_PROFILE_FIELDS.reduce<Record<string, string>>((acc, key) => {
-      acc[key] = typeof params.currentProfile[key] === 'string' ? (params.currentProfile[key] as string) : '';
-      return acc;
-    }, {}),
-    null,
-    2
-  );
-
   const systemInstruction = [
     'You are the Profile Memory assistant inside CommitGuard.',
-    'Your job is to update ONLY the profile fields relevant to what the user just asked to add, update, or remove.',
-    'Merge new facts cleanly with existing field values unless the user explicitly asks to replace or clear them.',
-    'Do NOT include unchanged fields in updatedFields.',
-    'NEVER invent facts, GPAs, awards, projects, URLs, or credentials the user did not state.',
-    'Keep changesSummary concise (1 short bullet per changed field).',
+    'Update ONLY the profile fields relevant to the user message; omit unchanged fields from updatedFields.',
+    'Merge cleanly unless asked to replace/clear. NEVER invent facts.',
+    'Keep changesSummary short (1 bullet per changed field).',
     formatLanguageDirective(params.lang),
   ].join('\n');
 
-  const userPrompt = [
-    'CURRENT PROFILE JSON:',
-    existingProfileJson,
-    '',
-    `USER INSTRUCTION: ${params.message.trim()}`,
-  ].join('\n');
+  const userPrompt = `PROFILE:${compactProfileJson(params.currentProfile)}\nUPDATE:${params.message.trim()}`;
 
-  const provider = getProviderForModel(model);
-  let rawTextOutput = '';
-  let modelUsed: AccessibleModelId = model;
-
-  if (provider === 'gemini') {
-    const res = await callInteractionWithFallback(
-      'writer',
-      model,
-      params.lang,
-      (targetModel) => ({
-        model: targetModel,
-        system_instruction: systemInstruction,
-        input: userPrompt,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema,
-        },
-        generation_config: {
-          thinking_level: thinkingLevelFor(targetModel, 'minimal'),
-        },
-        store: false,
-      }),
-      { timeoutMs: 20000, fallbackTimeoutMs: 18000, userKeys: params.userKeys }
-    );
-    rawTextOutput = extractOutputText(res.interaction);
-    modelUsed = res.modelUsed;
-  } else {
-    const res = await callOpenAiCompatJson({
-      provider,
-      modelId: model,
-      systemInstruction: `${systemInstruction}\nReturn ONLY valid JSON with exact keys {"assistantMessage": string, "changesSummary": string[], "updatedFields": { optional keys: fullName, headline, bio, education, skills, achievements, goals, links, tonePreference, signature }}. No markdown fences.`,
-      userPrompt,
-      timeoutMs: 25000,
-      lang: params.lang,
-      userCredentials: toCompatUserCreds(params.userKeys),
-    });
-    rawTextOutput = res.text;
-    modelUsed = res.modelUsed;
-  }
+  const res = await callTextJsonWithAutoFallback({
+    role: 'writer',
+    model,
+    lang: params.lang,
+    userKeys: params.userKeys,
+    thinkingDepth: 'minimal',
+    maxTokens: 900,
+    systemInstruction,
+    userPrompt,
+    geminiSchema: schema,
+    jsonHint:
+      'Return ONLY valid JSON {"assistantMessage": string, "changesSummary": string[], "updatedFields": { optional keys: fullName, headline, bio, education, skills, achievements, goals, links, tonePreference, signature }}. No markdown fences.',
+    timeoutMs: 20000,
+    fallbackTimeoutMs: 18000,
+  });
 
   const raw = parseJsonSafely<{
     assistantMessage?: string;
     changesSummary?: unknown[];
     updatedFields?: Record<string, unknown>;
-  }>(rawTextOutput);
+  }>(res.text);
 
   const cleanedUpdates: Partial<Record<ProfileEditableField, string>> = {};
   if (raw.updatedFields && typeof raw.updatedFields === 'object') {
@@ -953,7 +1681,13 @@ export async function runProfileChatUpdate(params: {
       if (typeof value !== 'string') continue;
       const trimmed = value.trim().slice(0, PROFILE_MAX_LENGTHS[key]);
       const currentVal = (params.currentProfile[key] || '').trim();
-      if (trimmed !== currentVal && (trimmed.length > 0 || params.message.toLowerCase().includes('clear') || params.message.toLowerCase().includes('remove') || params.message.toLowerCase().includes('delete'))) {
+      if (
+        trimmed !== currentVal &&
+        (trimmed.length > 0 ||
+          params.message.toLowerCase().includes('clear') ||
+          params.message.toLowerCase().includes('remove') ||
+          params.message.toLowerCase().includes('delete'))
+      ) {
         cleanedUpdates[key] = trimmed;
       }
     }
@@ -976,7 +1710,9 @@ export async function runProfileChatUpdate(params: {
           : 'I prepared the proposed updates for your profile.'),
     changesSummary,
     updatedFields: cleanedUpdates,
-    modelUsed,
+    modelUsed: res.modelUsed,
+    fallbackUsed: res.fallbackUsed,
+    fallbackNotice: res.fallbackNotice,
   };
 }
 
@@ -990,7 +1726,13 @@ export async function runProfilePdfImport(params: {
   model: AccessibleModelId;
   lang: AppLang;
   userKeys?: UserApiKeys;
-}): Promise<ProfileUpdateProposal & { modelUsed: AccessibleModelId }> {
+}): Promise<
+  ProfileUpdateProposal & {
+    modelUsed: AccessibleModelId;
+    fallbackUsed?: boolean;
+    fallbackNotice?: string;
+  }
+> {
   const cleanBase64 = params.pdfBase64
     .replace(/^data:application\/pdf;base64,/i, '')
     .replace(/\s+/g, '');
@@ -1032,7 +1774,6 @@ export async function runProfilePdfImport(params: {
     throw err;
   }
 
-  // Verify actual PDF magic header bytes (%PDF-)
   const header = pdfBuffer.subarray(0, 5).toString('ascii');
   if (header !== '%PDF-') {
     const err = new Error(
@@ -1050,20 +1791,14 @@ export async function runProfilePdfImport(params: {
   const requestedProvider = getProviderForModel(requestedModel);
   const model: AccessibleModelId =
     requestedProvider === 'gemini' ? requestedModel : 'gemini-helium';
-  if (
-    requestedProvider !== 'gemini' &&
-    !params.userKeys?.gemini?.trim() &&
-    !process.env.GEMINI_API_KEY?.trim()
-  ) {
-    const err = new Error(
-      params.lang === 'ru'
-        ? 'Чтение PDF-резюме требует Gemini API-ключ в разделе «Настройка ИИ». Обычный чат профиля работает с OpenRouter, Groq и Custom.'
-        : params.lang === 'uz'
-          ? 'PDF rezyume o‘qish uchun «AI sozlamalari» bo‘limida Gemini API kaliti kerak. Oddiy profil chati OpenRouter, Groq va Custom bilan ishlaydi.'
-          : 'PDF resume scanning requires your Gemini API key in AI Setup. Profile chat works with OpenRouter, Groq, and Custom models.'
-    );
-    err.name = 'ConfigError';
-    throw err;
+  const hasAnyGeminiKey = Boolean(
+    params.userKeys?.gemini?.trim() ||
+      params.userKeys?.geminiScout?.trim() ||
+      process.env.GEMINI_API_KEY?.trim() ||
+      process.env.GEMINI_SCOUT_API_KEY?.trim()
+  );
+  if (requestedProvider !== 'gemini' && !hasAnyGeminiKey) {
+    throw makeNoKeyError(true, params.lang);
   }
   const importMode = params.mode === 'replace' ? 'replace' : 'merge';
   const safeFileName = (params.fileName || 'document.pdf').replace(/[\r\n<>]/g, '').slice(0, 120);
@@ -1095,42 +1830,25 @@ export async function runProfilePdfImport(params: {
     required: ['assistantMessage', 'changesSummary', 'updatedFields'],
   };
 
-  const existingProfileJson = JSON.stringify(
-    ALLOWED_PROFILE_FIELDS.reduce<Record<string, string>>((acc, key) => {
-      acc[key] = typeof params.currentProfile[key] === 'string' ? (params.currentProfile[key] as string) : '';
-      return acc;
-    }, {}),
-    null,
-    2
-  );
-
   const promptText = [
-    `Uploaded PDF file: ${safeFileName}`,
-    `Mode: ${importMode === 'replace' ? 'Build a fresh profile from this PDF.' : 'Merge facts from this PDF into the existing profile without losing relevant existing details.'}`,
-    '',
-    'CURRENT PROFILE JSON:',
-    existingProfileJson,
-    '',
-    'Read the attached PDF (resume, CV, academic record, bio, or portfolio) and extract an accurate, concise Outreach Profile.',
-    'Rules:',
-    '- Extract ONLY real facts clearly visible in the PDF (never invent GPA, degrees, awards, companies, URLs, or emails).',
-    '- Write in a natural human voice suitable for cold outreach context.',
-    '- Respect concise lengths (headline < 180 chars, education < 480 chars, skills comma-separated < 900 chars, achievements < 1800 chars, bio < 3000 chars).',
-    '- Suggest a clean, short plain-text email signature (name, role or school, and key contact/link from the PDF) if missing or in replace mode.',
-    '- Only include fields inside updatedFields that were extracted or meaningfully updated.',
-    '- Summarize what you found in changesSummary (1 short bullet per field).',
+    `FILE: ${safeFileName} (${importMode})`,
+    `CURRENT:${compactProfileJson(params.currentProfile)}`,
+    'Extract only real facts clearly visible in the PDF into concise Outreach Profile fields. Do not fabricate credentials, metrics, URLs, or emails. Suggest a short plain-text signature if missing or replace mode. Only include changed fields.',
   ].join('\n');
 
-  const { interaction, modelUsed } = await callInteractionWithFallback(
-    'writer',
+  const { interaction, modelUsed, fallbackUsed, fallbackNotice } = await callGeminiWithKeyFallback({
+    role: 'writer',
     model,
-    params.lang,
-    (targetModel) => ({
+    lang: params.lang,
+    userKeys: params.userKeys,
+    timeoutMs: 34000,
+    fallbackTimeoutMs: 26000,
+    buildPayload: (targetModel) => ({
       model: targetModel,
       system_instruction: [
         'You are the Profile Memory builder inside CommitGuard.',
-        'You turn uploaded PDF resumes/CVs/portfolios into accurate, structured outreach profiles.',
-        'Never fabricate any credential, date, metric, URL, or email absent from the PDF.',
+        'Turn uploaded PDF resumes/CVs into accurate, concise outreach profiles.',
+        'Never invent facts absent from the PDF.',
         formatLanguageDirective(params.lang),
       ].join('\n'),
       input: [
@@ -1154,8 +1872,7 @@ export async function runProfilePdfImport(params: {
       },
       store: false,
     }),
-    { timeoutMs: 35000, fallbackTimeoutMs: 28000, userKeys: params.userKeys }
-  );
+  });
 
   const raw = parseJsonSafely<{
     assistantMessage?: string;
@@ -1194,6 +1911,7 @@ export async function runProfilePdfImport(params: {
     changesSummary,
     updatedFields: cleanedUpdates,
     modelUsed,
+    fallbackUsed,
+    fallbackNotice,
   };
 }
-

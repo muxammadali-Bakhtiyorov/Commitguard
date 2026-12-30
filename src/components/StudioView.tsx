@@ -78,6 +78,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [campaignSummary, setCampaignSummary] = useState('');
   const [citations, setCitations] = useState<SourceCitation[]>([]);
   const [results, setResults] = useState<OutreachLead[]>([]);
+  const [fallbackNotice, setFallbackNotice] = useState<string>('');
   const [progressCounts, setProgressCounts] = useState<{ drafted: number; total: number }>({
     drafted: 0,
     total: 0,
@@ -174,6 +175,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
     setCampaignSummary('');
     setCitations([]);
     setResults([]);
+    setFallbackNotice('');
     setProgressCounts({ drafted: 0, total: 0 });
     setStatusMessage(
       tr(lang, {
@@ -268,6 +270,13 @@ export const StudioView: React.FC<StudioViewProps> = ({
           if (typeof payload.summary === 'string') {
             setCampaignSummary(payload.summary);
           }
+          if (typeof payload.fallbackNotice === 'string' && payload.fallbackNotice.trim()) {
+            setFallbackNotice(payload.fallbackNotice.trim());
+          }
+        } else if (eventName === 'lead_error') {
+          if (typeof payload.error === 'string' && payload.error.trim()) {
+            setErrorMessage(payload.error.trim());
+          }
         } else if (eventName === 'lead_drafted') {
           const lead = payload.lead as OutreachLead;
           const idx = collectedLeads.findIndex((item) => item.leadId === lead.leadId);
@@ -296,6 +305,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
             ? (payload.leads as OutreachLead[])
             : collectedLeads;
           setResults([...finalLeads]);
+          if (typeof payload.fallbackNotice === 'string' && payload.fallbackNotice.trim()) {
+            setFallbackNotice(payload.fallbackNotice.trim());
+          }
           if (!receivedTerminalError) {
             setRunPhase('done');
             setStatusMessage(
@@ -839,6 +851,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
           </div>
           {runPhase === 'done' && campaignSummary && (
             <p className="mt-1.5 text-xs text-slate-700">{campaignSummary}</p>
+          )}
+          {fallbackNotice && runPhase !== 'error' && (
+            <p className="mt-1.5 text-xs text-slate-600">{fallbackNotice}</p>
           )}
         </section>
       )}
