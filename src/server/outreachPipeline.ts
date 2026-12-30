@@ -89,13 +89,15 @@ function getClientForRole(role: 'scout' | 'writer', lang: AppLang): { ai: Google
   const keySource: 'scout' | 'primary' = role === 'scout' && scoutKey ? 'scout' : 'primary';
 
   if (!chosenKey) {
-    throw new Error(
+    const err = new Error(
       lang === 'ru'
         ? 'GEMINI_API_KEY не настроен. Добавьте ключ в Settings > Secrets и повторите попытку.'
         : lang === 'uz'
           ? 'GEMINI_API_KEY sozlanmagan. Kalitni Settings > Secrets bo‘limiga qo‘shib, qayta urinib ko‘ring.'
           : 'GEMINI_API_KEY is not configured. Add your key in Settings > Secrets and try again.'
     );
+    err.name = 'ConfigError';
+    throw err;
   }
 
   let client = clientCache.get(chosenKey);
@@ -106,6 +108,11 @@ function getClientForRole(role: 'scout' | 'writer', lang: AppLang): { ai: Google
         headers: {
           'User-Agent': 'aistudio-build',
         },
+        // Fail fast so our own fallback handler can switch models immediately
+        // instead of silently sleeping through 5x exponential backoff retries.
+        retryOptions: {
+          attempts: 1,
+        },
       },
     });
     clientCache.set(chosenKey, client);
@@ -114,9 +121,32 @@ function getClientForRole(role: 'scout' | 'writer', lang: AppLang): { ai: Google
   return { ai: client, keySource };
 }
 
-function isRateLimitError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes('429') || msg.toLowerCase().includes('resource_exhausted') || msg.toLowerCase().includes('rate limit');
+function shouldFallbackToFastModel(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('500') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit') ||
+    msg.includes('overloaded') ||
+    msg.includes('unavailable') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('aborted') ||
+    msg.includes('deadline')
+  );
+}
+
+function localizedTimeoutMessage(lang: AppLang, seconds: number): string {
+  if (lang === 'ru') {
+    return `ИИ не ответил за ${seconds} сек. Попробуйте еще раз или выберите более быструю модель (Gemini Helium / Flash Lite) в разделе «Настройка ИИ».`;
+  }
+  if (lang === 'uz') {
+    return `AI ${seconds} soniya ichida javob bermadi. Qayta urinib ko‘ring yoki «AI sozlama» bo‘limida tezroq modelni (Gemini Helium / Flash Lite) tanlang.`;
+  }
+  return `AI did not respond within ${seconds}s. Please try again or switch to a faster model (Gemini Helium / Flash Lite) in AI Setup.`;
 }
 
 function safeHttpUrl(raw: unknown): string {
@@ -223,24 +253,87 @@ function makeLeadId(index: number): string {
   return `LEAD-${ts}-${index + 1}-${rand}`.slice(0, 64);
 }
 
-function thinkingLevelFor(model: AccessibleModelId, depth: 'fast' | 'balanced'): 'low' | 'medium' {
+function thinkingLevelFor(
+  model: AccessibleModelId,
+  depth: 'minimal' | 'fast' | 'balanced'
+): 'minimal' | 'low' | 'medium' {
+  if (depth === 'minimal') {
+    // gemini-4-hydrogen does NOT support "minimal" (returns 400); use "low" there.
+    return model === 'gemini-4-hydrogen' ? 'low' : 'minimal';
+  }
   if (depth === 'balanced' && model === 'gemini-4-hydrogen') return 'medium';
   return 'low';
+}
+
+async function runSingleInteractionWithTimeout(
+  ai: GoogleGenAI,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  lang: AppLang
+): Promise<unknown> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      const err = new Error(localizedTimeoutMessage(lang, Math.round(timeoutMs / 1000)));
+      err.name = 'TimeoutError';
+      reject(err);
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([
+      ai.interactions.create(payload as never, {
+        timeout_ms: timeoutMs,
+        maxRetries: 0,
+        signal: controller.signal,
+      } as never),
+      timeoutPromise,
+    ]);
+  } catch (err) {
+    if (controller.signal.aborted) {
+      const timeoutErr = new Error(localizedTimeoutMessage(lang, Math.round(timeoutMs / 1000)));
+      timeoutErr.name = 'TimeoutError';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function callInteractionWithFallback(
   role: 'scout' | 'writer',
   model: AccessibleModelId,
   lang: AppLang,
-  buildPayload: (targetModel: AccessibleModelId) => Record<string, unknown>
+  buildPayload: (targetModel: AccessibleModelId) => Record<string, unknown>,
+  options?: { timeoutMs?: number; fallbackTimeoutMs?: number }
 ): Promise<{ interaction: unknown; modelUsed: AccessibleModelId; keySource: 'scout' | 'primary' }> {
   const { ai, keySource } = getClientForRole(role, lang);
+  const timeoutMs = options?.timeoutMs ?? 30000;
+  const fallbackTimeoutMs = options?.fallbackTimeoutMs ?? 22000;
   try {
-    const interaction = await ai.interactions.create(buildPayload(model) as never);
+    const interaction = await runSingleInteractionWithTimeout(
+      ai,
+      buildPayload(model),
+      timeoutMs,
+      lang
+    );
     return { interaction, modelUsed: model, keySource };
   } catch (err) {
-    if (isRateLimitError(err) && model !== 'gemini-3.5-flash-lite') {
-      const interaction = await ai.interactions.create(buildPayload('gemini-3.5-flash-lite') as never);
+    if (shouldFallbackToFastModel(err) && model !== 'gemini-3.5-flash-lite') {
+      console.warn(
+        `[CommitGuard] ${role} model "${model}" failed or timed out; falling back to gemini-3.5-flash-lite.`,
+        err instanceof Error ? err.message : String(err)
+      );
+      const interaction = await runSingleInteractionWithTimeout(
+        ai,
+        buildPayload('gemini-3.5-flash-lite'),
+        fallbackTimeoutMs,
+        lang
+      );
       return { interaction, modelUsed: 'gemini-3.5-flash-lite', keySource };
     }
     throw err;
@@ -616,33 +709,39 @@ export async function runProfileChatUpdate(params: {
     2
   );
 
-  const { interaction, modelUsed } = await callInteractionWithFallback('writer', model, params.lang, (targetModel) => ({
-    model: targetModel,
-    system_instruction: [
-      'You are the Profile Memory assistant inside CommitGuard.',
-      'Your job is to update ONLY the profile fields relevant to what the user just asked to add, update, or remove.',
-      'Merge new facts cleanly with existing field values unless the user explicitly asks to replace or clear them.',
-      'Do NOT include unchanged fields in updatedFields.',
-      'NEVER invent facts, GPAs, awards, projects, URLs, or credentials the user did not state.',
-      'Keep changesSummary concise (1 short bullet per changed field).',
-      formatLanguageDirective(params.lang),
-    ].join('\n'),
-    input: [
-      'CURRENT PROFILE JSON:',
-      existingProfileJson,
-      '',
-      `USER INSTRUCTION: ${params.message.trim()}`,
-    ].join('\n'),
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema,
-    },
-    generation_config: {
-      thinking_level: 'low',
-    },
-    store: false,
-  }));
+  const { interaction, modelUsed } = await callInteractionWithFallback(
+    'writer',
+    model,
+    params.lang,
+    (targetModel) => ({
+      model: targetModel,
+      system_instruction: [
+        'You are the Profile Memory assistant inside CommitGuard.',
+        'Your job is to update ONLY the profile fields relevant to what the user just asked to add, update, or remove.',
+        'Merge new facts cleanly with existing field values unless the user explicitly asks to replace or clear them.',
+        'Do NOT include unchanged fields in updatedFields.',
+        'NEVER invent facts, GPAs, awards, projects, URLs, or credentials the user did not state.',
+        'Keep changesSummary concise (1 short bullet per changed field).',
+        formatLanguageDirective(params.lang),
+      ].join('\n'),
+      input: [
+        'CURRENT PROFILE JSON:',
+        existingProfileJson,
+        '',
+        `USER INSTRUCTION: ${params.message.trim()}`,
+      ].join('\n'),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema,
+      },
+      generation_config: {
+        thinking_level: thinkingLevelFor(targetModel, 'minimal'),
+      },
+      store: false,
+    }),
+    { timeoutMs: 20000, fallbackTimeoutMs: 18000 }
+  );
 
   const raw = parseJsonSafely<{
     assistantMessage?: string;
@@ -699,46 +798,54 @@ export async function runProfilePdfImport(params: {
     .replace(/\s+/g, '');
 
   if (!cleanBase64) {
-    throw new Error(
+    const err = new Error(
       params.lang === 'ru'
         ? 'PDF-файл пуст.'
         : params.lang === 'uz'
           ? 'PDF fayl bo‘sh.'
           : 'PDF file is empty.'
     );
+    err.name = 'BadRequestError';
+    throw err;
   }
 
   const pdfBuffer = Buffer.from(cleanBase64, 'base64');
   if (pdfBuffer.length === 0) {
-    throw new Error(
+    const err = new Error(
       params.lang === 'ru'
         ? 'Не удалось прочитать PDF-файл.'
         : params.lang === 'uz'
           ? 'PDF faylni o‘qib bo‘lmadi.'
           : 'Could not decode PDF file.'
     );
+    err.name = 'BadRequestError';
+    throw err;
   }
 
   if (pdfBuffer.length > MAX_PDF_BYTES) {
-    throw new Error(
+    const err = new Error(
       params.lang === 'ru'
         ? 'PDF-файл слишком большой. Максимальный размер — 8 МБ.'
         : params.lang === 'uz'
           ? 'PDF fayl juda katta. Maksimal hajm — 8 MB.'
           : 'PDF file is too large. Maximum size is 8 MB.'
     );
+    err.name = 'BadRequestError';
+    throw err;
   }
 
   // Verify actual PDF magic header bytes (%PDF-)
   const header = pdfBuffer.subarray(0, 5).toString('ascii');
   if (header !== '%PDF-') {
-    throw new Error(
+    const err = new Error(
       params.lang === 'ru'
         ? 'Загруженный файл не является корректным PDF-документом.'
         : params.lang === 'uz'
           ? 'Yuklangan fayl haqiqiy PDF hujjat emas.'
           : 'Uploaded file is not a valid PDF document.'
     );
+    err.name = 'BadRequestError';
+    throw err;
   }
 
   const model = normalizeModel(params.model, 'gemini-helium');
@@ -798,35 +905,41 @@ export async function runProfilePdfImport(params: {
     '- Summarize what you found in changesSummary (1 short bullet per field).',
   ].join('\n');
 
-  const { interaction, modelUsed } = await callInteractionWithFallback('writer', model, params.lang, (targetModel) => ({
-    model: targetModel,
-    system_instruction: [
-      'You are the Profile Memory builder inside CommitGuard.',
-      'You turn uploaded PDF resumes/CVs/portfolios into accurate, structured outreach profiles.',
-      'Never fabricate any credential, date, metric, URL, or email absent from the PDF.',
-      formatLanguageDirective(params.lang),
-    ].join('\n'),
-    input: [
-      {
-        type: 'document',
-        mime_type: 'application/pdf',
-        data: cleanBase64,
-      },
-      {
+  const { interaction, modelUsed } = await callInteractionWithFallback(
+    'writer',
+    model,
+    params.lang,
+    (targetModel) => ({
+      model: targetModel,
+      system_instruction: [
+        'You are the Profile Memory builder inside CommitGuard.',
+        'You turn uploaded PDF resumes/CVs/portfolios into accurate, structured outreach profiles.',
+        'Never fabricate any credential, date, metric, URL, or email absent from the PDF.',
+        formatLanguageDirective(params.lang),
+      ].join('\n'),
+      input: [
+        {
+          type: 'document',
+          mime_type: 'application/pdf',
+          data: cleanBase64,
+        },
+        {
+          type: 'text',
+          text: promptText,
+        },
+      ],
+      response_format: {
         type: 'text',
-        text: promptText,
+        mime_type: 'application/json',
+        schema,
       },
-    ],
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema,
-    },
-    generation_config: {
-      thinking_level: thinkingLevelFor(targetModel, 'balanced'),
-    },
-    store: false,
-  }));
+      generation_config: {
+        thinking_level: thinkingLevelFor(targetModel, 'fast'),
+      },
+      store: false,
+    }),
+    { timeoutMs: 35000, fallbackTimeoutMs: 28000 }
+  );
 
   const raw = parseJsonSafely<{
     assistantMessage?: string;

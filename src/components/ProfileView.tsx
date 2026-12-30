@@ -187,12 +187,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setChatHistory((prev) => [...prev, { role: 'user', text: message }]);
     setChatInput('');
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 45000);
+
     try {
       const model =
         agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
       const res = await fetch('/api/v1/profile/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           message,
           currentProfile: draft,
@@ -200,13 +204,48 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           lang,
         }),
       });
-      const data = (await res.json()) as ProfileUpdateProposal & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not analyze update.');
+      const rawText = await res.text();
+      let data: (ProfileUpdateProposal & { error?: string }) | null = null;
+      try {
+        data = rawText ? (JSON.parse(rawText) as ProfileUpdateProposal & { error?: string }) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        throw new Error(
+          data?.error ||
+            tr(lang, {
+              en: `Server returned an unexpected response (${res.status}). Please try again.`,
+              ru: `Сервер вернул неожиданный ответ (${res.status}). Попробуйте еще раз.`,
+              uz: `Server kutilmagan javob qaytardi (${res.status}). Qayta urinib ko‘ring.`,
+            })
+        );
+      }
+      if (!data) {
+        throw new Error(
+          tr(lang, {
+            en: 'Empty response from AI server. Please try again.',
+            ru: 'Пустой ответ от сервера ИИ. Попробуйте еще раз.',
+            uz: 'AI serveridan bo‘sh javob keldi. Qayta urinib ko‘ring.',
+          })
+        );
+      }
       setProposal(data);
       setChatHistory((prev) => [...prev, { role: 'ai', text: data.assistantMessage }]);
     } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Could not update profile.');
+      if (err instanceof Error && err.name === 'AbortError') {
+        setChatError(
+          tr(lang, {
+            en: 'Request timed out after 45s. Please try again or switch to Gemini Helium / Flash Lite in AI Setup.',
+            ru: 'Время ожидания истекло (45 сек). Попробуйте снова или выберите Gemini Helium / Flash Lite в разделе «Настройка ИИ».',
+            uz: 'So‘rov vaqti tugadi (45 s). Qayta urinib ko‘ring yoki AI sozlama bo‘limida Gemini Helium / Flash Lite tanlang.',
+          })
+        );
+      } else {
+        setChatError(err instanceof Error ? err.message : 'Could not update profile.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setChatLoading(false);
     }
   };
@@ -262,6 +301,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setProposal(null);
     setPdfFileName(file.name);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 75000);
+
     try {
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -280,6 +322,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       const res = await fetch('/api/v1/profile/import-pdf', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           pdfBase64: base64,
           fileName: file.name,
@@ -289,8 +332,32 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           lang,
         }),
       });
-      const data = (await res.json()) as ProfileUpdateProposal & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not extract profile from PDF.');
+      const rawText = await res.text();
+      let data: (ProfileUpdateProposal & { error?: string }) | null = null;
+      try {
+        data = rawText ? (JSON.parse(rawText) as ProfileUpdateProposal & { error?: string }) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        throw new Error(
+          data?.error ||
+            tr(lang, {
+              en: `Server returned an unexpected response (${res.status}) while reading the PDF.`,
+              ru: `Сервер вернул неожиданный ответ (${res.status}) при чтении PDF.`,
+              uz: `PDF faylni o‘qishda server kutilmagan javob qaytardi (${res.status}).`,
+            })
+        );
+      }
+      if (!data) {
+        throw new Error(
+          tr(lang, {
+            en: 'Empty response from AI server. Please try again.',
+            ru: 'Пустой ответ от сервера ИИ. Попробуйте еще раз.',
+            uz: 'AI serveridan bo‘sh javob keldi. Qayta urinib ko‘ring.',
+          })
+        );
+      }
       setProposal(data);
       setChatHistory((prev) => [
         ...prev,
@@ -305,16 +372,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         { role: 'ai', text: data.assistantMessage },
       ]);
     } catch (err) {
-      setChatError(
-        err instanceof Error
-          ? err.message
-          : tr(lang, {
-              en: 'Could not read that PDF.',
-              ru: 'Не удалось прочитать PDF.',
-              uz: 'PDF faylni o‘qib bo‘lmadi.',
-            })
-      );
+      if (err instanceof Error && err.name === 'AbortError') {
+        setChatError(
+          tr(lang, {
+            en: 'Reading the PDF timed out after 75s. Please try again or use a smaller PDF.',
+            ru: 'Обработка PDF заняла слишком много времени (75 сек). Попробуйте снова или загрузите файл поменьше.',
+            uz: 'PDF faylni o‘qish vaqti tugadi (75 s). Qayta urinib ko‘ring yoki kichikroq PDF yuklang.',
+          })
+        );
+      } else {
+        setChatError(
+          err instanceof Error
+            ? err.message
+            : tr(lang, {
+                en: 'Could not read that PDF.',
+                ru: 'Не удалось прочитать PDF.',
+                uz: 'PDF faylni o‘qib bo‘lmadi.',
+              })
+        );
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setPdfLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }

@@ -455,10 +455,13 @@ export const StudioView: React.FC<StudioViewProps> = ({
     setMemoryError(null);
     setMemoryProposal(null);
     setMemorySavedNotice(false);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 45000);
     try {
       const res = await fetch('/api/v1/profile/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           message: note,
           currentProfile: profile,
@@ -466,12 +469,47 @@ export const StudioView: React.FC<StudioViewProps> = ({
           lang,
         }),
       });
-      const data = (await res.json()) as ProfileUpdateProposal & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not parse profile update.');
+      const rawText = await res.text();
+      let data: (ProfileUpdateProposal & { error?: string }) | null = null;
+      try {
+        data = rawText ? (JSON.parse(rawText) as ProfileUpdateProposal & { error?: string }) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        throw new Error(
+          data?.error ||
+            tr(lang, {
+              en: `Server returned an unexpected response (${res.status}). Please try again.`,
+              ru: `Сервер вернул неожиданный ответ (${res.status}). Попробуйте еще раз.`,
+              uz: `Server kutilmagan javob qaytardi (${res.status}). Qayta urinib ko‘ring.`,
+            })
+        );
+      }
+      if (!data) {
+        throw new Error(
+          tr(lang, {
+            en: 'Empty response from AI server. Please try again.',
+            ru: 'Пустой ответ от сервера ИИ. Попробуйте еще раз.',
+            uz: 'AI serveridan bo‘sh javob keldi. Qayta urinib ko‘ring.',
+          })
+        );
+      }
       setMemoryProposal(data);
     } catch (err) {
-      setMemoryError(err instanceof Error ? err.message : 'Failed to prepare memory update.');
+      if (err instanceof Error && err.name === 'AbortError') {
+        setMemoryError(
+          tr(lang, {
+            en: 'Request timed out after 45s. Please try again or switch to Gemini Helium / Flash Lite in AI Setup.',
+            ru: 'Время ожидания истекло (45 сек). Попробуйте снова или выберите Gemini Helium / Flash Lite в разделе «Настройка ИИ».',
+            uz: 'So‘rov vaqti tugadi (45 s). Qayta urinib ko‘ring yoki AI sozlama bo‘limida Gemini Helium / Flash Lite tanlang.',
+          })
+        );
+      } else {
+        setMemoryError(err instanceof Error ? err.message : 'Failed to prepare memory update.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setMemoryLoading(false);
     }
   };

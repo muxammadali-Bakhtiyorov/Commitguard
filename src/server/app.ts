@@ -42,7 +42,7 @@ export const app = express();
 const standardJsonParser = express.json({ limit: '1mb' });
 const pdfJsonParser = express.json({ limit: '12mb' });
 app.use((req, res, next) => {
-  if (req.path === '/api/v1/profile/import-pdf') {
+  if (req.path.endsWith('/profile/import-pdf')) {
     return pdfJsonParser(req, res, next);
   }
   return standardJsonParser(req, res, next);
@@ -379,6 +379,7 @@ app.post('/api/v1/outreach/write', async (req, res) => {
 
 // Chat-to-Profile endpoint (returns structured diff proposal)
 app.post('/api/v1/profile/chat', async (req, res) => {
+  const startedAt = Date.now();
   const body = (req.body ?? {}) as {
     message?: string;
     currentProfile?: Partial<OutreachProfile>;
@@ -387,6 +388,7 @@ app.post('/api/v1/profile/chat', async (req, res) => {
   };
   const lang = resolveLang(body.lang);
   const message = (body.message ?? '').trim();
+  const requestedModel = normalizeModel(body.model, 'gemini-helium');
 
   if (!message) {
     return res.status(400).json({
@@ -403,13 +405,25 @@ app.post('/api/v1/profile/chat', async (req, res) => {
     const proposal = await runProfileChatUpdate({
       message,
       currentProfile: body.currentProfile ?? {},
-      model: normalizeModel(body.model, 'gemini-helium'),
+      model: requestedModel,
       lang,
+    });
+    console.info('[CommitGuard /api/v1/profile/chat]', {
+      status: 200,
+      model: proposal.modelUsed,
+      durationMs: Date.now() - startedAt,
     });
     return res.json(proposal);
   } catch (err) {
-    console.error('[CommitGuard /api/v1/profile/chat]', err);
-    return res.status(500).json({
+    const errName = err instanceof Error ? err.name : '';
+    const status = errName === 'TimeoutError' ? 504 : errName === 'BadRequestError' ? 400 : 500;
+    console.error('[CommitGuard /api/v1/profile/chat]', {
+      status,
+      model: requestedModel,
+      durationMs: Date.now() - startedAt,
+      errorName: errName || 'Error',
+    });
+    return res.status(status).json({
       error: localizedError(
         err,
         lang,
@@ -423,6 +437,7 @@ app.post('/api/v1/profile/chat', async (req, res) => {
 
 // PDF-to-Profile endpoint (stateless base64 PDF extraction via Gemini Interactions API)
 app.post('/api/v1/profile/import-pdf', async (req, res) => {
+  const startedAt = Date.now();
   const body = (req.body ?? {}) as {
     pdfBase64?: string;
     fileName?: string;
@@ -433,6 +448,7 @@ app.post('/api/v1/profile/import-pdf', async (req, res) => {
   };
   const lang = resolveLang(body.lang);
   const pdfBase64 = typeof body.pdfBase64 === 'string' ? body.pdfBase64.trim() : '';
+  const requestedModel = normalizeModel(body.model, 'gemini-helium');
 
   if (!pdfBase64) {
     return res.status(400).json({
@@ -451,13 +467,25 @@ app.post('/api/v1/profile/import-pdf', async (req, res) => {
       fileName: body.fileName,
       currentProfile: body.currentProfile ?? {},
       mode: body.mode === 'replace' ? 'replace' : 'merge',
-      model: normalizeModel(body.model, 'gemini-helium'),
+      model: requestedModel,
       lang,
+    });
+    console.info('[CommitGuard /api/v1/profile/import-pdf]', {
+      status: 200,
+      model: proposal.modelUsed,
+      durationMs: Date.now() - startedAt,
     });
     return res.json(proposal);
   } catch (err) {
-    console.error('[CommitGuard /api/v1/profile/import-pdf]', err);
-    return res.status(400).json({
+    const errName = err instanceof Error ? err.name : '';
+    const status = errName === 'TimeoutError' ? 504 : errName === 'BadRequestError' ? 400 : 500;
+    console.error('[CommitGuard /api/v1/profile/import-pdf]', {
+      status,
+      model: requestedModel,
+      durationMs: Date.now() - startedAt,
+      errorName: errName || 'Error',
+    });
+    return res.status(status).json({
       error: localizedError(
         err,
         lang,
@@ -648,3 +676,26 @@ app.post('/api/v1/webhooks/pm', (req, res) => {
   task.stale = false;
   return res.json({ ok: true, task, tasks: pmTasksStore });
 });
+
+// Always return clean JSON for body-parser errors (413 too large, 400 malformed JSON)
+app.use(
+  (
+    err: { type?: string; status?: number } & Error,
+    _req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (res.headersSent) return next(err);
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      return res.status(413).json({
+        error: 'Request payload is too large. Keep PDF files under 8 MB.',
+      });
+    }
+    if (err instanceof SyntaxError && (err?.status === 400 || err?.type === 'entity.parse.failed')) {
+      return res.status(400).json({
+        error: 'Malformed JSON request body.',
+      });
+    }
+    return next(err);
+  }
+);
