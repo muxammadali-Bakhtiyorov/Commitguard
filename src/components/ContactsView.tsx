@@ -238,10 +238,21 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             });
           }
         } catch {
-          // Continue drafting even if no public email was found
+          // Handled below by email check
         } finally {
           setBulkStatus(null);
         }
+      }
+
+      if (!isValidEmailAddress(workingLead.email)) {
+        setError(
+          tr(lang, {
+            en: `No email found for ${workingLead.name}. Add an email address before drafting.`,
+            ru: `Email для ${workingLead.name} не найден. Добавьте адрес перед написанием письма.`,
+            uz: `${workingLead.name} uchun email topilmadi. Xat yozishdan oldin email kiriting.`,
+          })
+        );
+        return;
       }
 
       const writerModel =
@@ -453,9 +464,30 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         working = await findMissingEmailsForLeads(working);
       }
 
-      const toDraft = options.onlyMissingDrafts
+      const candidateDrafts = options.onlyMissingDrafts
         ? working.filter((l) => !l.draftBody.trim())
         : working;
+      const toDraft = candidateDrafts.filter((l) => isValidEmailAddress(l.email));
+      const skippedNoEmail = candidateDrafts.length - toDraft.length;
+
+      if (toDraft.length === 0 && skippedNoEmail > 0) {
+        setError(
+          tr(lang, {
+            en: `No public emails found for ${skippedNoEmail} contact${skippedNoEmail === 1 ? '' : 's'} — skipped drafting until emails are added.`,
+            ru: `Публичный email не найден (${skippedNoEmail} конт.) — черновики не создавались.`,
+            uz: `${skippedNoEmail} ta kontakt uchun ochiq email topilmadi — email qo‘shilmaguncha xat yozilmadi.`,
+          })
+        );
+        if (!options.openSendModalAfter) return;
+      } else if (skippedNoEmail > 0) {
+        showTempNotice(
+          tr(lang, {
+            en: `Skipping ${skippedNoEmail} contact${skippedNoEmail === 1 ? '' : 's'} with no email found.`,
+            ru: `Пропущено контактов без email: ${skippedNoEmail}.`,
+            uz: `Email topilmagan ${skippedNoEmail} ta kontakt o‘tkazib yuboriladi.`,
+          })
+        );
+      }
 
       if (toDraft.length > 0) {
         const writerModel =
@@ -542,7 +574,12 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       }
 
       if (options.openSendModalAfter) {
-        setConfirmSendBatch(working);
+        const hasSendable = working.some(
+          (l) => isValidEmailAddress(l.email) && l.draftBody.trim().length > 0
+        );
+        if (hasSendable) {
+          setConfirmSendBatch(working);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not generate email drafts.');

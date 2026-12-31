@@ -160,6 +160,12 @@ function sanitizeExcludeList(raw: unknown, maxItems = 150, maxLen = 200): string
   return out;
 }
 
+const RECIPIENT_EMAIL_REGEX = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
+
+function isValidRecipientEmail(raw: unknown): boolean {
+  return typeof raw === 'string' && RECIPIENT_EMAIL_REGEX.test(raw.trim());
+}
+
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'commitguard' });
@@ -339,21 +345,41 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
       return;
     }
 
+    const leadsWithEmail = scoutResult.leads.filter((lead) => isValidRecipientEmail(lead.email));
+    const skippedNoEmail = scoutResult.leads.length - leadsWithEmail.length;
+
+    if (leadsWithEmail.length === 0) {
+      sendSse('done', {
+        campaignId,
+        leads: scoutResult.leads,
+        citations: scoutResult.citations,
+        summary: scoutResult.summary,
+        scoutModelUsed: scoutResult.modelUsed,
+        writerModelUsed: writerModel,
+        fallbackUsed: Boolean(scoutResult.fallbackUsed),
+        fallbackNotice: scoutResult.fallbackNotice,
+        skippedNoEmail,
+      });
+      return;
+    }
+
     sendSse('stage', {
       phase: 'writing',
       mode,
-      total: scoutResult.leads.length,
+      total: leadsWithEmail.length,
       scoutModel: scoutResult.modelUsed,
       writerModel,
       message:
         lang === 'ru'
-          ? `Writer AI пишет ${scoutResult.leads.length} писем одним запросом...`
+          ? `Writer AI пишет ${leadsWithEmail.length} писем (пропущено без email: ${skippedNoEmail})...`
           : lang === 'uz'
-            ? `Writer AI ${scoutResult.leads.length} ta xatni bitta so‘rovda yozmoqda...`
-            : `Writer AI is drafting all ${scoutResult.leads.length} personalized emails in one batch...`,
+            ? `Writer AI ${leadsWithEmail.length} ta xat yozmoqda (emailsiz o‘tkazildi: ${skippedNoEmail})...`
+            : skippedNoEmail > 0
+              ? `Writer AI is drafting ${leadsWithEmail.length} email${leadsWithEmail.length === 1 ? '' : 's'} (skipping ${skippedNoEmail} without an email)...`
+              : `Writer AI is drafting all ${leadsWithEmail.length} personalized email${leadsWithEmail.length === 1 ? '' : 's'} in one batch...`,
     });
 
-    const draftedLeads: OutreachLead[] = [];
+    const draftedById = new Map<string, OutreachLead>();
     let actualWriterModel = writerModel;
     let fallbackUsed = Boolean(scoutResult.fallbackUsed);
     let writerError: string | undefined;
@@ -366,7 +392,7 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
 
     try {
       const batch = await runWriterDraftBatch({
-        leads: scoutResult.leads,
+        leads: leadsWithEmail,
         campaignGoal: prompt,
         profile: body.profile,
         model: writerModel,
@@ -381,11 +407,11 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
       }
 
       const draftMap = new Map(batch.results.map((item) => [item.leadId, item]));
-      for (let i = 0; i < scoutResult.leads.length; i += 1) {
-        const lead = scoutResult.leads[i];
+      for (let i = 0; i < leadsWithEmail.length; i += 1) {
+        const lead = leadsWithEmail[i];
         const draft = draftMap.get(lead.leadId);
         if (!draft) {
-          draftedLeads.push(lead);
+          draftedById.set(lead.leadId, lead);
           continue;
         }
         const updatedLead: OutreachLead = {
@@ -398,10 +424,10 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
           wordCount: draft.wordCount,
           updatedAt: new Date().toISOString(),
         };
-        draftedLeads.push(updatedLead);
+        draftedById.set(lead.leadId, updatedLead);
         sendSse('lead_drafted', {
           index: i,
-          total: scoutResult.leads.length,
+          total: leadsWithEmail.length,
           lead: updatedLead,
           modelUsed: batch.modelUsed,
         });
@@ -433,18 +459,18 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
 
       if (allKeysAlreadyExhausted) {
         writerError = safeBatchMsg;
-        for (let i = 0; i < scoutResult.leads.length; i += 1) {
-          draftedLeads.push(scoutResult.leads[i]);
+        for (const lead of leadsWithEmail) {
+          draftedById.set(lead.leadId, lead);
         }
         sendSse('lead_error', {
           index: 0,
-          leadId: scoutResult.leads[0]?.leadId || '',
+          leadId: leadsWithEmail[0]?.leadId || '',
           error: safeBatchMsg,
         });
       } else {
-        for (let i = 0; i < scoutResult.leads.length; i += 1) {
+        for (let i = 0; i < leadsWithEmail.length; i += 1) {
           if (closed) break;
-          const lead = scoutResult.leads[i];
+          const lead = leadsWithEmail[i];
           try {
             const single = await runWriterDraft({
               lead,
@@ -470,10 +496,10 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
               wordCount: single.wordCount,
               updatedAt: new Date().toISOString(),
             };
-            draftedLeads.push(updatedLead);
+            draftedById.set(lead.leadId, updatedLead);
             sendSse('lead_drafted', {
               index: i,
-              total: scoutResult.leads.length,
+              total: leadsWithEmail.length,
               lead: updatedLead,
               modelUsed: single.modelUsed,
             });
@@ -487,7 +513,7 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
               userKeySecrets(userKeys)
             );
             writerError = safeSingleErr;
-            draftedLeads.push(lead);
+            draftedById.set(lead.leadId, lead);
             sendSse('lead_error', {
               index: i,
               leadId: lead.leadId,
@@ -498,8 +524,8 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
                 safeSingleErr
               )
             ) {
-              for (let j = i + 1; j < scoutResult.leads.length; j += 1) {
-                draftedLeads.push(scoutResult.leads[j]);
+              for (let j = i + 1; j < leadsWithEmail.length; j += 1) {
+                draftedById.set(leadsWithEmail[j].leadId, leadsWithEmail[j]);
               }
               break;
             }
@@ -508,9 +534,13 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
       }
     }
 
+    const finalOrderedLeads = scoutResult.leads.map(
+      (lead) => draftedById.get(lead.leadId) ?? lead
+    );
+
     sendSse('done', {
       campaignId,
-      leads: draftedLeads,
+      leads: finalOrderedLeads,
       citations: scoutResult.citations,
       summary: scoutResult.summary,
       scoutModelUsed: scoutResult.modelUsed,
@@ -518,6 +548,7 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, 
       fallbackUsed,
       fallbackNotice: fallbackNotices.join(' · ') || undefined,
       writerError,
+      skippedNoEmail,
     });
   } catch (err) {
     const safeErrMsg = localizedError(
@@ -627,6 +658,17 @@ app.post('/api/v1/outreach/write', requireFirebaseAuth, limitAiStandard, async (
             : 'Recipient name is required.',
     });
   }
+  const leadEmail = typeof body.lead?.email === 'string' ? body.lead.email.trim().slice(0, 200) : '';
+  if (!isValidRecipientEmail(leadEmail)) {
+    return res.status(400).json({
+      error:
+        lang === 'ru'
+          ? 'Сначала найдите или добавьте email получателя — черновики не создаются без адреса.'
+          : lang === 'uz'
+            ? 'Avval qabul qiluvchi emailini toping yoki kiriting — emailsiz qoralama yozilmaydi.'
+            : 'Find or add a valid email address before drafting.',
+    });
+  }
 
   try {
     const draft = await runWriterDraft({
@@ -723,6 +765,19 @@ app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, limitAiHeavy, asyn
     });
   }
 
+  const eligibleLeads = validLeads.filter((l) => isValidRecipientEmail(l.email));
+  const skippedNoEmail = validLeads.length - eligibleLeads.length;
+  if (eligibleLeads.length === 0) {
+    return res.status(400).json({
+      error:
+        lang === 'ru'
+          ? 'У выбранных контактов нет email — сначала найдите или добавьте адреса.'
+          : lang === 'uz'
+            ? 'Tanlangan kontaktlarda email yo‘q — avval emaillarni toping yoki kiriting.'
+            : 'None of the selected contacts have a valid email yet. Find or add emails before drafting.',
+    });
+  }
+
   const campaignGoal =
     (typeof body.campaignGoal === 'string' ? body.campaignGoal.trim().slice(0, 1500) : '') ||
     'Introduce myself based on my profile and explore a meaningful collaboration or opportunity.';
@@ -731,7 +786,7 @@ app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, limitAiHeavy, asyn
 
   try {
     const batch = await runWriterDraftBatch({
-      leads: validLeads,
+      leads: eligibleLeads,
       campaignGoal,
       profile: body.profile,
       model: writerModel,
@@ -739,7 +794,7 @@ app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, limitAiHeavy, asyn
       lang,
       userKeys,
     });
-    return res.json(batch);
+    return res.json({ ...batch, skippedNoEmail });
   } catch (batchErr) {
     const safeBatchMsg = localizedError(
       batchErr,

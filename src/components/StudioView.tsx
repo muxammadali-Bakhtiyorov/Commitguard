@@ -343,6 +343,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
             ? (payload.leads as OutreachLead[])
             : collectedLeads;
           const draftedCount = finalLeads.filter((l) => Boolean(l.draftBody?.trim())).length;
+          const skippedNoEmail = Number(payload.skippedNoEmail || 0);
           setResults([...finalLeads]);
           if (typeof payload.fallbackNotice === 'string' && payload.fallbackNotice.trim()) {
             setFallbackNotice(payload.fallbackNotice.trim());
@@ -358,6 +359,22 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   en: 'No new contacts found — matching people are already in your Contacts.',
                   ru: 'Новых контактов не найдено — подходящие люди уже есть в разделе «Контакты».',
                   uz: 'Yangi kontaktlar topilmadi — mos odamlar allaqachon «Kontaktlar» bo‘limida bor.',
+                })
+              );
+            } else if (draftedCount === 0 && skippedNoEmail >= finalLeads.length) {
+              setStatusMessage(
+                tr(lang, {
+                  en: `Found ${finalLeads.length} contact${finalLeads.length === 1 ? '' : 's'}, but no email was found yet — skipped drafting until emails are added.`,
+                  ru: `Найдено ${finalLeads.length} конт., но email не найден — черновики не создавались.`,
+                  uz: `${finalLeads.length} ta kontakt topildi, lekin email topilmadi — email qo‘shilmaguncha xat yozilmadi.`,
+                })
+              );
+            } else if (skippedNoEmail > 0) {
+              setStatusMessage(
+                tr(lang, {
+                  en: `Drafted ${draftedCount} email${draftedCount === 1 ? '' : 's'}; skipped ${skippedNoEmail} contact${skippedNoEmail === 1 ? '' : 's'} with no email yet.`,
+                  ru: `Написано писем: ${draftedCount}; пропущено без email: ${skippedNoEmail}.`,
+                  uz: `${draftedCount} ta xat yozildi; emailsiz ${skippedNoEmail} ta kontakt o‘tkazib yuborildi.`,
                 })
               );
             } else if (draftedCount < finalLeads.length) {
@@ -437,6 +454,16 @@ export const StudioView: React.FC<StudioViewProps> = ({
   };
 
   const handleRegenerateDraft = async (lead: OutreachLead) => {
+    if (!isValidEmailAddress(lead.email)) {
+      setErrorMessage(
+        tr(lang, {
+          en: 'Add a valid recipient email before drafting.',
+          ru: 'Сначала добавьте корректный email получателя.',
+          uz: 'Xat yozishdan oldin to‘g‘ri email manzilini kiriting.',
+        })
+      );
+      return;
+    }
     setBusyLeadId(lead.leadId);
     setErrorMessage(null);
     try {
@@ -1170,9 +1197,18 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || !hasValidEmail}
                       onClick={() => void handleRegenerateDraft(lead)}
-                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      title={
+                        !hasValidEmail
+                          ? tr(lang, {
+                              en: 'Add an email address before drafting',
+                              ru: 'Добавьте email перед генерацией письма',
+                              uz: 'Xat yozishdan oldin email kiriting',
+                            })
+                          : undefined
+                      }
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-45"
                     >
                       <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                       {tr(lang, { en: 'Rewrite', ru: 'Переписать', uz: 'Qayta yozish' })}
