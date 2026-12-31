@@ -67,6 +67,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const [activeLeadId, setActiveLeadId] = useState<string | null>(initialLeadId);
   const [customNote, setCustomNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [bulkStatus, setBulkStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -125,6 +126,26 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     [leads, selectedIds]
   );
 
+  const unsentLeads = useMemo(
+    () => leads.filter((l) => l.status !== 'sent' && l.status !== 'replied' && l.status !== 'skipped'),
+    [leads]
+  );
+
+  const allVisibleSelected = useMemo(
+    () => filteredLeads.length > 0 && filteredLeads.every((l) => selectedIds.includes(l.leadId)),
+    [filteredLeads, selectedIds]
+  );
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(filteredLeads.map((l) => l.leadId));
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      const merged = new Set([...selectedIds, ...filteredLeads.map((l) => l.leadId)]);
+      setSelectedIds(Array.from(merged));
+    }
+  };
+
   const showTempNotice = (text: string) => {
     setNotice(text);
     window.setTimeout(() => setNotice((cur) => (cur === text ? null : cur)), 2800);
@@ -167,14 +188,54 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     setBusy(true);
     setError(null);
     try {
+      let workingLead = lead;
+      if (!isValidEmailAddress(workingLead.email) && workingLead.name.trim()) {
+        setBulkStatus(
+          tr(lang, {
+            en: `Searching public email for ${workingLead.name}...`,
+            ru: `Ищем публичный email для ${workingLead.name}...`,
+            uz: `${workingLead.name} uchun ochiq email qidirilmoqda...`,
+          })
+        );
+        try {
+          const emailRes = await authedAiFetch('/api/v1/contacts/find-email', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: workingLead.name,
+              organization: workingLead.organization,
+              sourceUrl: workingLead.sourceUrl,
+            }),
+          });
+          const emailData = (await emailRes.json().catch(() => ({}))) as {
+            found?: { email: string; sourceUrl: string; sourceTitle: string } | null;
+          };
+          if (emailData.found?.email && isValidEmailAddress(emailData.found.email)) {
+            setEmailInput(emailData.found.email);
+            const mergedSources = workingLead.sources.some((s) => s.url === emailData.found!.sourceUrl)
+              ? workingLead.sources
+              : [...workingLead.sources, { title: emailData.found.sourceTitle, url: emailData.found.sourceUrl }].slice(0, 6);
+            workingLead = await onSaveLead({
+              ...workingLead,
+              email: emailData.found.email,
+              emailVerifiedFromSource: true,
+              sources: mergedSources,
+            });
+          }
+        } catch {
+          // Continue drafting even if no public email was found
+        } finally {
+          setBulkStatus(null);
+        }
+      }
+
       const writerModel =
         agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
       const res = await authedAiFetch('/api/v1/outreach/write', {
         method: 'POST',
         body: JSON.stringify({
-          lead,
+          lead: workingLead,
           campaignGoal:
-            lead.matchReason ||
+            workingLead.matchReason ||
             profile.goals ||
             'Introduce myself based on my profile and ask about collaboration or opportunities.',
           profile,
@@ -194,9 +255,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       };
       if (!res.ok) throw new Error(data.error || 'Could not draft email.');
       await onSaveLead({
-        ...lead,
-        draftSubject: data.subject || lead.draftSubject,
-        draftBody: data.body || lead.draftBody,
+        ...workingLead,
+        draftSubject: data.subject || workingLead.draftSubject,
+        draftBody: data.body || workingLead.draftBody,
         status: 'draft_ready',
         slopPassed: data.slopPassed !== false,
         slopHits: Number(data.slopHits || 0),
@@ -209,6 +270,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not generate draft.');
     } finally {
+      setBulkStatus(null);
       setBusy(false);
     }
   };
@@ -268,61 +330,267 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     }
   };
 
-  const handleBulkDraft = async () => {
-    if (selectedLeads.length === 0) return;
-    setBusy(true);
-    setError(null);
-    let done = 0;
-    try {
-      for (const lead of selectedLeads) {
-        await handleDraftLead(lead);
-        done += 1;
-      }
-      showTempNotice(
-        tr(lang, {
-          en: `Drafted ${done} email${done === 1 ? '' : 's'}.`,
-          ru: `Подготовлено писем: ${done}.`,
-          uz: `${done} ta xat tayyorlandi.`,
+  const findMissingEmailsForLeads = async (targets: OutreachLead[]): Promise<OutreachLead[]> => {
+    const missing = targets.filter((l) => !isValidEmailAddress(l.email) && l.name.trim());
+    if (missing.length === 0) return targets;
+
+    setBulkStatus(
+      tr(lang, {
+        en: `Searching public emails for ${missing.length} contact${missing.length === 1 ? '' : 's'}...`,
+        ru: `Ищем публичные email для ${missing.length} конт...`,
+        uz: `${missing.length} ta kontakt uchun ochiq email qidirilmoqda...`,
+      })
+    );
+
+    const updatedById = new Map<string, OutreachLead>();
+    for (let offset = 0; offset < missing.length; offset += 8) {
+      const chunk = missing.slice(offset, offset + 8);
+      await Promise.all(
+        chunk.map(async (lead) => {
+          try {
+            const res = await authedAiFetch('/api/v1/contacts/find-email', {
+              method: 'POST',
+              body: JSON.stringify({
+                name: lead.name,
+                organization: lead.organization,
+                sourceUrl: lead.sourceUrl,
+              }),
+            });
+            const data = (await res.json().catch(() => ({}))) as {
+              found?: { email: string; sourceUrl: string; sourceTitle: string } | null;
+            };
+            if (data.found?.email && isValidEmailAddress(data.found.email)) {
+              const mergedSources = lead.sources.some((s) => s.url === data.found!.sourceUrl)
+                ? lead.sources
+                : [...lead.sources, { title: data.found.sourceTitle, url: data.found.sourceUrl }].slice(0, 6);
+              const saved = await onSaveLead({
+                ...lead,
+                email: data.found.email,
+                emailVerifiedFromSource: true,
+                sources: mergedSources,
+              });
+              updatedById.set(lead.leadId, saved);
+            }
+          } catch {
+            // Ignore individual lookup failure
+          }
         })
       );
+    }
+
+    return targets.map((l) => updatedById.get(l.leadId) ?? l);
+  };
+
+  const handleBulkFindEmails = async (targets: OutreachLead[]) => {
+    if (targets.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const beforeMissing = targets.filter((l) => !isValidEmailAddress(l.email)).length;
+      if (beforeMissing === 0) {
+        showTempNotice(
+          tr(lang, {
+            en: 'All selected contacts already have email addresses.',
+            ru: 'У всех выбранных контактов уже есть email.',
+            uz: 'Tanlangan barcha kontaktlarda email bor.',
+          })
+        );
+        return;
+      }
+      const updated = await findMissingEmailsForLeads(targets);
+      const afterMissing = updated.filter((l) => !isValidEmailAddress(l.email)).length;
+      const foundCount = Math.max(0, beforeMissing - afterMissing);
+      showTempNotice(
+        foundCount > 0
+          ? tr(lang, {
+              en: `Found ${foundCount} public email${foundCount === 1 ? '' : 's'}.`,
+              ru: `Найдено публичных email: ${foundCount}.`,
+              uz: `${foundCount} ta ochiq email topildi.`,
+            })
+          : tr(lang, {
+              en: 'No new public emails found. You can paste them manually or click Google.',
+              ru: 'Новые публичные email не найдены. Можно вставить вручную или открыть Google.',
+              uz: 'Yangi ochiq email topilmadi. Qo‘lda kiriting yoki Google orqali qidiring.',
+            })
+      );
     } finally {
+      setBulkStatus(null);
       setBusy(false);
     }
   };
 
-  const handleBulkGmailDrafts = async () => {
-    const valid = selectedLeads.filter((l) => isValidEmailAddress(l.email) && l.draftBody.trim());
-    if (valid.length === 0) {
-      setError(
-        tr(lang, {
-          en: 'Select contacts that have both a valid email and a draft.',
-          ru: 'Выберите контакты с заполненным email и черновиком.',
-          uz: 'Email va qoralamasi mavjud kontaktlarni tanlang.',
-        })
-      );
-      return;
-    }
+  const runBatchDraftPipeline = async (
+    rawTargets: OutreachLead[],
+    options: { onlyMissingDrafts?: boolean; findMissingEmails?: boolean; openSendModalAfter?: boolean }
+  ) => {
+    if (rawTargets.length === 0) return;
     setBusy(true);
     setError(null);
     try {
+      let working = [...rawTargets];
+      if (options.findMissingEmails) {
+        working = await findMissingEmailsForLeads(working);
+      }
+
+      const toDraft = options.onlyMissingDrafts
+        ? working.filter((l) => !l.draftBody.trim())
+        : working;
+
+      if (toDraft.length > 0) {
+        const writerModel =
+          agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
+        const campaignGoal =
+          profile.goals?.trim() ||
+          'Introduce myself based on my profile and explore a meaningful collaboration or opportunity.';
+        const savedById = new Map<string, OutreachLead>();
+        let partialErr: string | undefined;
+
+        for (let offset = 0; offset < toDraft.length; offset += 8) {
+          const chunk = toDraft.slice(offset, offset + 8);
+          setBulkStatus(
+            tr(lang, {
+              en: `Drafting ${chunk.length} email${chunk.length === 1 ? '' : 's'} in one batch...`,
+              ru: `Пишем ${chunk.length} писем одним запросом...`,
+              uz: `${chunk.length} ta xat bitta so‘rovda yozilmoqda...`,
+            })
+          );
+          const res = await authedAiFetch('/api/v1/outreach/write-batch', {
+            method: 'POST',
+            body: JSON.stringify({
+              leads: chunk,
+              campaignGoal,
+              profile,
+              model: writerModel,
+              includeSignature: agentConfig.autoIncludeSignature,
+              lang,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            results?: Array<{
+              leadId: string;
+              subject: string;
+              body: string;
+              slopPassed: boolean;
+              slopHits: number;
+              wordCount: number;
+            }>;
+            error?: string;
+            partialError?: string;
+          };
+          if (!res.ok) {
+            throw new Error(data.error || 'Could not generate email drafts.');
+          }
+          if (data.partialError) partialErr = data.partialError;
+          for (const draft of data.results ?? []) {
+            const targetLead = chunk.find((l) => l.leadId === draft.leadId);
+            if (!targetLead) continue;
+            const saved = await onSaveLead({
+              ...targetLead,
+              draftSubject: draft.subject,
+              draftBody: draft.body,
+              status: targetLead.status === 'sent' ? 'sent' : 'draft_ready',
+              slopPassed: draft.slopPassed !== false,
+              slopHits: Number(draft.slopHits || 0),
+              wordCount: Number(draft.wordCount || 0),
+            });
+            savedById.set(saved.leadId, saved);
+          }
+        }
+
+        working = working.map((l) => savedById.get(l.leadId) ?? l);
+        const draftedCount = savedById.size;
+        if (partialErr) {
+          setError(partialErr);
+        }
+        if (draftedCount > 0 && !options.openSendModalAfter) {
+          showTempNotice(
+            tr(lang, {
+              en: `Drafted ${draftedCount} email${draftedCount === 1 ? '' : 's'}.`,
+              ru: `Подготовлено писем: ${draftedCount}.`,
+              uz: `${draftedCount} ta xat tayyorlandi.`,
+            })
+          );
+        }
+      }
+
+      if (options.openSendModalAfter) {
+        setConfirmSendBatch(working);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not generate email drafts.');
+    } finally {
+      setBulkStatus(null);
+      setBusy(false);
+    }
+  };
+
+  const handleBulkDraft = async () => {
+    await runBatchDraftPipeline(selectedLeads, {
+      onlyMissingDrafts: false,
+      findMissingEmails: true,
+      openSendModalAfter: false,
+    });
+  };
+
+  const handleDraftAndSendBatch = async (targets: OutreachLead[]) => {
+    await runBatchDraftPipeline(targets, {
+      onlyMissingDrafts: true,
+      findMissingEmails: true,
+      openSendModalAfter: true,
+    });
+  };
+
+  const handleBulkGmailDrafts = async () => {
+    if (selectedLeads.length === 0) return;
+    setBusy(true);
+    setError(null);
+    let savedCount = 0;
+    let lastErr: string | null = null;
+    try {
+      const resolved = await findMissingEmailsForLeads(selectedLeads);
+      const valid = resolved.filter((l) => isValidEmailAddress(l.email) && l.draftBody.trim());
+      if (valid.length === 0) {
+        setError(
+          tr(lang, {
+            en: 'Select contacts that have both a valid email and a draft.',
+            ru: 'Выберите контакты с заполненным email и черновиком.',
+            uz: 'Email va qoralamasi mavjud kontaktlarni tanlang.',
+          })
+        );
+        return;
+      }
       if (!gmailConnected) {
         const token = await onConnectGmail();
         if (!token) return;
       }
-      for (const lead of valid) {
-        await onSaveGmailDraft(lead);
+      for (let i = 0; i < valid.length; i += 1) {
+        setBulkStatus(
+          tr(lang, {
+            en: `Saving Gmail draft ${i + 1}/${valid.length}...`,
+            ru: `Сохраняем черновик Gmail ${i + 1}/${valid.length}...`,
+            uz: `Gmail qoralama saqlanmoqda ${i + 1}/${valid.length}...`,
+          })
+        );
+        try {
+          await onSaveGmailDraft(valid[i]);
+          savedCount += 1;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Failed to save Gmail draft.';
+        }
       }
       setSelectedIds([]);
-      showTempNotice(
-        tr(lang, {
-          en: `Saved ${valid.length} draft${valid.length === 1 ? '' : 's'} to Gmail.`,
-          ru: `Сохранено в черновики Gmail: ${valid.length}.`,
-          uz: `${valid.length} ta qoralama Gmailga saqlandi.`,
-        })
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save Gmail drafts.');
+      if (lastErr) setError(lastErr);
+      if (savedCount > 0) {
+        showTempNotice(
+          tr(lang, {
+            en: `Saved ${savedCount}/${valid.length} draft${savedCount === 1 ? '' : 's'} to Gmail.`,
+            ru: `Сохранено в черновики Gmail: ${savedCount}/${valid.length}.`,
+            uz: `${savedCount}/${valid.length} ta qoralama Gmailga saqlandi.`,
+          })
+        );
+      }
     } finally {
+      setBulkStatus(null);
       setBusy(false);
     }
   };
@@ -335,25 +603,41 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
     setBusy(true);
     setError(null);
+    let sentCount = 0;
+    let lastErr: string | null = null;
     try {
       if (!gmailConnected) {
         const token = await onConnectGmail();
         if (!token) return;
       }
-      for (const lead of toSend) {
-        await onSendLeadEmail(lead);
+      for (let i = 0; i < toSend.length; i += 1) {
+        setBulkStatus(
+          tr(lang, {
+            en: `Sending ${i + 1}/${toSend.length} via Gmail...`,
+            ru: `Отправляем ${i + 1}/${toSend.length} через Gmail...`,
+            uz: `Gmail orqali yuborilmoqda ${i + 1}/${toSend.length}...`,
+          })
+        );
+        try {
+          await onSendLeadEmail(toSend[i]);
+          sentCount += 1;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : 'Failed to send via Gmail.';
+        }
       }
       setSelectedIds([]);
-      showTempNotice(
-        tr(lang, {
-          en: `Sent ${toSend.length} email${toSend.length === 1 ? '' : 's'} via Gmail.`,
-          ru: `Отправлено писем через Gmail: ${toSend.length}.`,
-          uz: `Gmail orqali ${toSend.length} ta xat yuborildi.`,
-        })
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send via Gmail.');
+      if (lastErr) setError(lastErr);
+      if (sentCount > 0) {
+        showTempNotice(
+          tr(lang, {
+            en: `Sent ${sentCount}/${toSend.length} email${sentCount === 1 ? '' : 's'} via Gmail.`,
+            ru: `Отправлено писем через Gmail: ${sentCount}/${toSend.length}.`,
+            uz: `Gmail orqali ${sentCount}/${toSend.length} ta xat yuborildi.`,
+          })
+        );
+      }
     } finally {
+      setBulkStatus(null);
       setBusy(false);
     }
   };
@@ -387,14 +671,35 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             })}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowAddModal(true)}
-          className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-slate-950 px-4 text-xs font-semibold text-white hover:bg-blue-700 self-start sm:self-auto"
-        >
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          {tr(lang, { en: 'Add Contact', ru: 'Добавить контакт', uz: 'Kontakt qo‘shish' })}
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {unsentLeads.length > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleDraftAndSendBatch(unsentLeads)}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-4 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+            >
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {tr(lang, {
+                en: `Draft & Send All (${unsentLeads.length})`,
+                ru: `Написать и отправить (${unsentLeads.length})`,
+                uz: `Yozish va yuborish (${unsentLeads.length})`,
+              })}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowAddModal(true)}
+            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-slate-950 px-4 text-xs font-semibold text-white hover:bg-blue-700"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            {tr(lang, { en: 'Add Contact', ru: 'Добавить контакт', uz: 'Kontakt qo‘shish' })}
+          </button>
+        </div>
       </div>
 
       {/* Filters & Search */}
@@ -449,8 +754,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             <button
               type="button"
               disabled={busy}
+              onClick={() => void handleBulkFindEmails(selectedLeads)}
+              className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {tr(lang, { en: 'Find Emails', ru: 'Найти email', uz: 'Email topish' })}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
               onClick={() => void handleBulkDraft()}
-              className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 font-semibold text-slate-800 hover:bg-slate-50"
+              className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
             >
               {tr(lang, { en: 'Draft Selected', ru: 'Написать выбранным', uz: 'Xat yozish' })}
             </button>
@@ -458,22 +771,28 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               type="button"
               disabled={busy}
               onClick={() => void handleBulkGmailDrafts()}
-              className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 font-semibold text-slate-800 hover:bg-slate-50"
+              className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
             >
               {tr(lang, { en: 'Save Gmail Drafts', ru: 'В черновики Gmail', uz: 'Gmail qoralamaga' })}
             </button>
             <button
               type="button"
               disabled={busy}
-              onClick={() => setConfirmSendBatch(selectedLeads)}
-              className="min-h-[34px] rounded-lg bg-blue-700 px-3 font-semibold text-white hover:bg-blue-800"
+              onClick={() => void handleDraftAndSendBatch(selectedLeads)}
+              className="min-h-[34px] rounded-lg bg-blue-700 px-3 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
             >
-              {tr(lang, { en: 'Send via Gmail', ru: 'Отправить через Gmail', uz: 'Gmail orqali yuborish' })}
+              {tr(lang, { en: 'Draft & Send', ru: 'Написать и отправить', uz: 'Yozish va yuborish' })}
             </button>
           </div>
         </div>
       )}
 
+      {bulkStatus && (
+        <p className="mt-4 flex items-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-semibold text-blue-900">
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+          <span>{bulkStatus}</span>
+        </p>
+      )}
       {error && (
         <p className="mt-4 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
           <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -508,8 +827,35 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               </p>
             </div>
           ) : (
-            <ul className="divide-y divide-slate-100">
-              {filteredLeads.map((lead) => {
+            <>
+              <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/70 px-4 py-2 text-xs text-slate-600">
+                <label className="inline-flex cursor-pointer items-center gap-2.5 font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    onChange={toggleSelectAllVisible}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                  />
+                  <span>
+                    {tr(lang, {
+                      en: `Select all (${filteredLeads.length})`,
+                      ru: `Выбрать все (${filteredLeads.length})`,
+                      uz: `Barchasini tanlash (${filteredLeads.length})`,
+                    })}
+                  </span>
+                </label>
+                {selectedLeads.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds([])}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-900"
+                  >
+                    {tr(lang, { en: 'Clear', ru: 'Сбросить', uz: 'Tozalash' })}
+                  </button>
+                )}
+              </div>
+              <ul className="divide-y divide-slate-100">
+                {filteredLeads.map((lead) => {
                 const isSelected = selectedIds.includes(lead.leadId);
                 const isActive = activeLeadId === lead.leadId;
                 return (
@@ -552,7 +898,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   </li>
                 );
               })}
-            </ul>
+              </ul>
+            </>
           )}
         </div>
 
@@ -630,6 +977,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                       className="text-[11px] font-medium text-slate-500 hover:text-slate-900 hover:underline"
                     >
                       Google
+                    </a>
+                    <a
+                      href={`https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent([activeLead.name, activeLead.organization].filter(Boolean).join(' '))}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[11px] font-medium text-slate-500 hover:text-slate-900 hover:underline"
+                    >
+                      LinkedIn
                     </a>
                   </div>
                 </div>

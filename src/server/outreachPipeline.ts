@@ -1326,7 +1326,7 @@ export async function runScoutSearch(params: {
       `COUNT: up to ${targetCount} real, currently active people.`,
       `SENDER:\n${formatProfileMemory(params.profile, 'scout')}`,
       '',
-      'Use Google Search to find real people matching the request. NEVER guess or fabricate emails.',
+      'Use Google Search to find real people matching the request AND actively check their faculty/company page, personal site, GitHub, papers, and public LinkedIn profile for a publicly listed email. NEVER guess or fabricate emails.',
       'If no public email literally appears in search results, write "EMAIL: NONE".',
       'Reply strictly using this compact format (no intro/outro):',
       'SUMMARY: <1 concise sentence>',

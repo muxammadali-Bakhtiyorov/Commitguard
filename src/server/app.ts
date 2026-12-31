@@ -585,6 +585,137 @@ app.post('/api/v1/outreach/write', requireFirebaseAuth, async (req, res) => {
   }
 });
 
+// Writer batch drafting endpoint for saved contacts (one AI call with automatic sequential fallback)
+app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, async (req, res) => {
+  const userKeys = extractUserApiKeys(req);
+  const body = (req.body ?? {}) as {
+    leads?: OutreachLead[];
+    campaignGoal?: string;
+    profile?: Partial<OutreachProfile>;
+    model?: AccessibleModelId;
+    includeSignature?: boolean;
+    lang?: AppLang;
+  };
+  const lang = resolveLang(body.lang);
+  const rawLeads = Array.isArray(body.leads) ? body.leads : [];
+  const validLeads = rawLeads
+    .filter((l): l is OutreachLead => Boolean(l && typeof l.leadId === 'string' && l.leadId.trim() && typeof l.name === 'string' && l.name.trim()))
+    .slice(0, 12);
+
+  if (validLeads.length === 0) {
+    return res.status(400).json({
+      error:
+        lang === 'ru'
+          ? 'Выберите хотя бы один контакт.'
+          : lang === 'uz'
+            ? 'Kamida bitta kontaktni tanlang.'
+            : 'Select at least one contact.',
+    });
+  }
+
+  const campaignGoal =
+    body.campaignGoal?.trim() ||
+    'Introduce myself based on my profile and explore a meaningful collaboration or opportunity.';
+  const writerModel = normalizeModel(body.model, 'gemini-4-hydrogen');
+  const includeSignature = body.includeSignature !== false;
+
+  try {
+    const batch = await runWriterDraftBatch({
+      leads: validLeads,
+      campaignGoal,
+      profile: body.profile,
+      model: writerModel,
+      includeSignature,
+      lang,
+      userKeys,
+    });
+    return res.json(batch);
+  } catch (batchErr) {
+    const safeBatchMsg = localizedError(
+      batchErr,
+      lang,
+      'Could not generate email drafts.',
+      'Не удалось создать черновики писем.',
+      'Xat qoralamalarini yaratib bo‘lmadi.',
+      userKeySecrets(userKeys)
+    );
+    const allKeysAlreadyExhausted =
+      /all available api keys failed|no active api key found|все доступные ключи не ответили|не найден ни один рабочий api-ключ|barcha mavjud kalitlar ishlamadi|ishlaydigan api kalit topilmadi/i.test(
+        safeBatchMsg
+      );
+    if (allKeysAlreadyExhausted) {
+      return res.status(502).json({ error: safeBatchMsg });
+    }
+
+    // Sequential fallback for partial/truncation issues
+    const results: Array<{
+      leadId: string;
+      subject: string;
+      body: string;
+      slopPassed: boolean;
+      slopHits: number;
+      wordCount: number;
+    }> = [];
+    let modelUsed = writerModel;
+    let fallbackUsed = true;
+    let fallbackNotice: string | undefined;
+    let lastError = safeBatchMsg;
+
+    for (const lead of validLeads) {
+      try {
+        const single = await runWriterDraft({
+          lead,
+          campaignGoal: lead.matchReason?.trim() || campaignGoal,
+          profile: body.profile,
+          model: modelUsed,
+          includeSignature,
+          lang,
+          userKeys,
+        });
+        modelUsed = single.modelUsed;
+        fallbackUsed = fallbackUsed || Boolean(single.fallbackUsed);
+        fallbackNotice = fallbackNotice || single.fallbackNotice;
+        results.push({
+          leadId: lead.leadId,
+          subject: single.subject,
+          body: single.body,
+          slopPassed: single.slopPassed,
+          slopHits: single.slopHits,
+          wordCount: single.wordCount,
+        });
+      } catch (err) {
+        lastError = localizedError(
+          err,
+          lang,
+          'Could not generate draft.',
+          'Не удалось создать черновик.',
+          'Qoralama yaratib bo‘lmadi.',
+          userKeySecrets(userKeys)
+        );
+        if (
+          /all available api keys failed|no active api key found|все доступные ключи не ответили|не найден ни один рабочий api-ключ|barcha mavjud kalitlar ishlamadi|ishlaydigan api kalit topilmadi/i.test(
+            lastError
+          )
+        ) {
+          break;
+        }
+      }
+    }
+
+    if (results.length === 0) {
+      return res.status(502).json({ error: lastError });
+    }
+
+    return res.json({
+      results,
+      modelUsed,
+      fallbackUsed,
+      fallbackNotice,
+      partialError: results.length < validLeads.length ? lastError : undefined,
+    });
+  }
+});
+
 // Chat-to-Profile endpoint (returns structured diff proposal)
 app.post('/api/v1/profile/chat', requireFirebaseAuth, async (req, res) => {
   const userKeys = extractUserApiKeys(req);
