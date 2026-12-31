@@ -134,14 +134,19 @@ app.post('/api/v1/keys/test', requireFirebaseAuth, async (req, res) => {
 
 // Free, zero-AI-token public email lookup from live web snippets
 app.post('/api/v1/contacts/find-email', requireFirebaseAuth, async (req, res) => {
-  const body = (req.body ?? {}) as { name?: string; organization?: string };
+  const body = (req.body ?? {}) as { name?: string; organization?: string; sourceUrl?: string };
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 140) : '';
   const organization = typeof body.organization === 'string' ? body.organization.trim().slice(0, 160) : '';
+  const sourceUrl = typeof body.sourceUrl === 'string' ? body.sourceUrl.trim().slice(0, 500) : '';
   if (!name) {
     return res.status(400).json({ error: 'Contact name is required.' });
   }
   try {
-    const found = await lookupPublicEmailForPerson({ name, organization });
+    const found = await lookupPublicEmailForPerson({
+      name,
+      organization,
+      sourceUrl: sourceUrl || undefined,
+    });
     return res.json({ found });
   } catch {
     return res.json({ found: null });

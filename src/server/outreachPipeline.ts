@@ -21,6 +21,7 @@ import type {
 } from '../shared/types.ts';
 import { redactApiKeysFromText } from './auth.ts';
 import {
+  enrichLeadsWithPublicEmails,
   extractSearchKeywords,
   isAcademicPrompt,
   runFreeLiveResearch,
@@ -1393,8 +1394,9 @@ export async function runScoutSearch(params: {
         });
 
         if (leads.length > 0) {
+          const enrichedLeads = await enrichLeadsWithPublicEmails(leads);
           return {
-            leads,
+            leads: enrichedLeads,
             citations,
             modelUsed: extracted.modelUsed,
             keySource: extracted.keySource,
@@ -1423,32 +1425,41 @@ export async function runScoutSearch(params: {
     // Last-resort deterministic academic fallback (zero LLM tokens needed, real researchers & URLs!)
     const directOpenAlex = findings.filter((f) => f.source === 'openalex' && f.authorName).slice(0, targetCount);
     if (directOpenAlex.length > 0) {
-      const leads: OutreachLead[] = directOpenAlex.map((f, idx) => ({
-        leadId: makeLeadId(idx),
-        campaignId,
-        name: f.authorName || f.title,
-        role: 'Researcher / Faculty Author',
-        organization: f.institution || '',
-        email: f.email || '',
-        emailVerifiedFromSource: Boolean(f.email),
-        focusArea: (f.topics || academicQuery || 'Research').slice(0, 400),
-        matchReason: f.snippet.slice(0, 600),
-        sourceUrl: f.url,
-        sourceTitle: f.title,
-        sources: [{ title: f.title, url: f.url }],
-        draftSubject: '',
-        draftBody: '',
-        status: 'discovered',
-        slopPassed: true,
-        slopHits: 0,
-        wordCount: 0,
-        notes: '',
-        sentAt: '',
-        gmailMessageId: '',
-        gmailDraftId: '',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      }));
+      const leads: OutreachLead[] = directOpenAlex.map((f, idx) => {
+        const leadSources: SourceCitation[] = [{ title: f.title, url: f.url }];
+        if (f.emailSourceUrl && f.emailSourceUrl !== f.url) {
+          leadSources.push({
+            title: f.emailSourceTitle || f.title,
+            url: f.emailSourceUrl,
+          });
+        }
+        return {
+          leadId: makeLeadId(idx),
+          campaignId,
+          name: f.authorName || f.title,
+          role: 'Researcher / Faculty Author',
+          organization: f.institution || '',
+          email: f.email || '',
+          emailVerifiedFromSource: Boolean(f.email),
+          focusArea: (f.topics || academicQuery || 'Research').slice(0, 400),
+          matchReason: f.snippet.slice(0, 600),
+          sourceUrl: f.url,
+          sourceTitle: f.title,
+          sources: leadSources,
+          draftSubject: '',
+          draftBody: '',
+          status: 'discovered',
+          slopPassed: true,
+          slopHits: 0,
+          wordCount: 0,
+          notes: '',
+          sentAt: '',
+          gmailMessageId: '',
+          gmailDraftId: '',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+      });
       return {
         leads,
         citations,
@@ -1490,8 +1501,9 @@ export async function runScoutSearch(params: {
   // Deterministic TypeScript parse first — avoids a second AI call on 95%+ of runs
   const parsedDirect = parseScoutContactsText(groundedText, allCitations, targetCount, campaignId);
   if (parsedDirect.leads.length > 0) {
+    const enrichedDirectLeads = await enrichLeadsWithPublicEmails(parsedDirect.leads);
     return {
-      leads: parsedDirect.leads,
+      leads: enrichedDirectLeads,
       citations: allCitations,
       modelUsed: step1.modelUsed,
       keySource: step1.keySource,
@@ -1617,8 +1629,9 @@ export async function runScoutSearch(params: {
     });
   });
 
+  const enrichedLeads = await enrichLeadsWithPublicEmails(leads);
   return {
-    leads,
+    leads: enrichedLeads,
     citations: allCitations,
     modelUsed: step1.modelUsed,
     keySource: step1.keySource,

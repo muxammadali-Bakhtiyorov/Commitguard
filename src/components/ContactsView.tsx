@@ -219,7 +219,11 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     try {
       const res = await authedAiFetch('/api/v1/contacts/find-email', {
         method: 'POST',
-        body: JSON.stringify({ name: lead.name, organization: lead.organization }),
+        body: JSON.stringify({
+          name: lead.name,
+          organization: lead.organization,
+          sourceUrl: lead.sourceUrl,
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         found?: { email: string; sourceUrl: string; sourceTitle: string } | null;
