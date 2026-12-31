@@ -304,19 +304,33 @@ export const StudioView: React.FC<StudioViewProps> = ({
           const finalLeads = Array.isArray(payload.leads)
             ? (payload.leads as OutreachLead[])
             : collectedLeads;
+          const draftedCount = finalLeads.filter((l) => Boolean(l.draftBody?.trim())).length;
           setResults([...finalLeads]);
           if (typeof payload.fallbackNotice === 'string' && payload.fallbackNotice.trim()) {
             setFallbackNotice(payload.fallbackNotice.trim());
           }
+          if (typeof payload.writerError === 'string' && payload.writerError.trim()) {
+            setErrorMessage(payload.writerError.trim());
+          }
           if (!receivedTerminalError) {
             setRunPhase('done');
-            setStatusMessage(
-              tr(lang, {
-                en: `Finished: ${finalLeads.length} contact${finalLeads.length === 1 ? '' : 's'} saved to your queue.`,
-                ru: `Готово: ${finalLeads.length} конт. добавлено в очередь.`,
-                uz: `Tayyor: ${finalLeads.length} ta kontakt navbatga qo‘shildi.`,
-              })
-            );
+            if (finalLeads.length > 0 && draftedCount < finalLeads.length) {
+              setStatusMessage(
+                tr(lang, {
+                  en: `Found ${finalLeads.length} contact${finalLeads.length === 1 ? '' : 's'}, drafted ${draftedCount}/${finalLeads.length} email${draftedCount === 1 ? '' : 's'}.`,
+                  ru: `Найдено ${finalLeads.length} конт., написано писем: ${draftedCount}/${finalLeads.length}.`,
+                  uz: `${finalLeads.length} ta kontakt topildi, ${draftedCount}/${finalLeads.length} ta xat yozildi.`,
+                })
+              );
+            } else {
+              setStatusMessage(
+                tr(lang, {
+                  en: `Finished: ${finalLeads.length} contact${finalLeads.length === 1 ? '' : 's'} saved to your queue.`,
+                  ru: `Готово: ${finalLeads.length} конт. добавлено в очередь.`,
+                  uz: `Tayyor: ${finalLeads.length} ta kontakt navbatga qo‘shildi.`,
+                })
+              );
+            }
           }
         }
       };
@@ -854,6 +868,18 @@ export const StudioView: React.FC<StudioViewProps> = ({
           )}
           {fallbackNotice && runPhase !== 'error' && (
             <p className="mt-1.5 text-xs text-slate-600">{fallbackNotice}</p>
+          )}
+          {errorMessage && runPhase !== 'error' && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+              <span>{errorMessage}</span>
+              <button
+                type="button"
+                onClick={onOpenAgents}
+                className="shrink-0 font-semibold text-rose-900 underline underline-offset-2"
+              >
+                {tr(lang, { en: 'Open AI Setup', ru: 'Открыть Настройку ИИ', uz: 'AI sozlamalarini ochish' })}
+              </button>
+            </div>
           )}
         </section>
       )}

@@ -231,6 +231,13 @@ function redactKey(text: string, apiKey: string): string {
   return text.split(apiKey).join('[REDACTED]');
 }
 
+function stripThinkTags(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/i, '')
+    .trim();
+}
+
 function extractMessageText(payload: unknown): string {
   const choices = (
     payload as {
@@ -240,12 +247,13 @@ function extractMessageText(payload: unknown): string {
     }
   )?.choices;
   const content = choices?.[0]?.message?.content;
-  if (typeof content === 'string') return content.trim();
+  if (typeof content === 'string') return stripThinkTags(content);
   if (Array.isArray(content)) {
-    return content
-      .map((part) => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
-      .join('\n')
-      .trim();
+    return stripThinkTags(
+      content
+        .map((part) => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
+        .join('\n')
+    );
   }
   return '';
 }
@@ -262,6 +270,7 @@ async function postChatCompletion(params: {
   lang: AppLang;
   providerLabel: string;
   maxTokens?: number;
+  reasoningEffort?: 'low';
 }): Promise<{ ok: boolean; status: number; text: string; rawError: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), params.timeoutMs);
@@ -280,6 +289,9 @@ async function postChatCompletion(params: {
     }
     if (params.maxTokens) {
       body.max_tokens = params.maxTokens;
+    }
+    if (params.reasoningEffort) {
+      body.reasoning_effort = params.reasoningEffort;
     }
 
     const res = await fetch(params.endpoint, {
@@ -376,6 +388,10 @@ export async function callOpenAiCompatJson(params: {
         ? 'Groq'
         : 'Custom AI';
 
+  const useLowReasoning =
+    params.provider === 'groq' &&
+    (params.modelId === 'openai/gpt-oss-20b' || params.modelId === 'openai/gpt-oss-120b');
+
   const first = await postChatCompletion({
     endpoint: target.endpoint,
     apiKey: target.apiKey,
@@ -388,6 +404,7 @@ export async function callOpenAiCompatJson(params: {
     lang: params.lang,
     providerLabel,
     maxTokens: params.maxTokens,
+    reasoningEffort: useLowReasoning ? 'low' : undefined,
   });
 
   if (first.ok && first.text.trim()) {
@@ -407,7 +424,8 @@ export async function callOpenAiCompatJson(params: {
       timeoutMs,
       lang: params.lang,
       providerLabel,
-      maxTokens: params.maxTokens ? Math.max(params.maxTokens * 2, 2048) : undefined,
+      maxTokens: params.maxTokens ? Math.max(params.maxTokens * 2, 3072) : undefined,
+      reasoningEffort: useLowReasoning ? 'low' : undefined,
     });
     if (retry.ok && retry.text.trim()) {
       return { text: retry.text, modelUsed: params.modelId, keySource: target.keySource };
@@ -417,13 +435,17 @@ export async function callOpenAiCompatJson(params: {
     throw err;
   }
 
-  // Some free open-weight models reject strict response_format=json_object. Retry once plainly.
+  // Some free open-weight models reject strict response_format, reasoning_effort, or large max_tokens. Retry plainly.
   const lowerErr = first.rawError.toLowerCase();
-  if (
-    params.useJsonFormat !== false &&
+  const isParamError =
     first.status === 400 &&
-    (lowerErr.includes('response_format') || lowerErr.includes('json_object') || lowerErr.includes('json mode'))
-  ) {
+    (lowerErr.includes('response_format') ||
+      lowerErr.includes('json_object') ||
+      lowerErr.includes('json mode') ||
+      lowerErr.includes('reasoning_effort') ||
+      lowerErr.includes('max_tokens') ||
+      lowerErr.includes('unsupported'));
+  if (isParamError) {
     const retry = await postChatCompletion({
       endpoint: target.endpoint,
       apiKey: target.apiKey,
@@ -435,10 +457,15 @@ export async function callOpenAiCompatJson(params: {
       timeoutMs,
       lang: params.lang,
       providerLabel,
-      maxTokens: params.maxTokens,
+      maxTokens: lowerErr.includes('max_tokens') ? undefined : params.maxTokens,
     });
-    if (retry.ok) {
+    if (retry.ok && retry.text.trim()) {
       return { text: retry.text, modelUsed: params.modelId, keySource: target.keySource };
+    }
+    if (retry.ok && !retry.text.trim()) {
+      const err = new Error(`${providerLabel} returned empty output (502).`) as Error & { status?: number };
+      err.status = 502;
+      throw err;
     }
     const err = new Error(`${providerLabel} error (${retry.status}): ${retry.rawError}`) as Error & { status?: number };
     err.status = retry.status;

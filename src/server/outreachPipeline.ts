@@ -58,7 +58,7 @@ const serverClientCache = new Map<string, GoogleGenAI>();
 // Short circuit-breaker cooldowns keyed by SHA-256 hash prefix (never raw API keys).
 const endpointCooldowns = new Map<string, number>();
 const apiKeyCooldowns = new Map<string, number>();
-const MAX_FALLBACK_ATTEMPTS = 8;
+const MAX_FALLBACK_ATTEMPTS = 12;
 const COOLDOWN_TRANSIENT_MS = 60_000; // 60s for transient 429 / 5xx / timeouts
 const COOLDOWN_HARD_MS = 300_000; // 5m for 401 / 403 / 404 / billing-quota exhaustion
 
@@ -156,10 +156,11 @@ function isInCooldown(candidate: FallbackCandidate): boolean {
 
 function isKeyWideFailure(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
-  if (status === 401 || status === 403) return true;
+  if (status === 401 || status === 402 || status === 403) return true;
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
     msg.includes('401') ||
+    msg.includes('402') ||
     msg.includes('403') ||
     msg.includes('api_key_invalid') ||
     msg.includes('invalid api key') ||
@@ -168,6 +169,8 @@ function isKeyWideFailure(err: unknown): boolean {
     msg.includes('exceeded your current quota') ||
     msg.includes('check your plan and billing') ||
     msg.includes('insufficient_quota') ||
+    msg.includes('insufficient credits') ||
+    msg.includes('payment required') ||
     msg.includes('billing')
   );
 }
@@ -231,6 +234,9 @@ function shortFailReason(err: unknown): string {
   if (msg.includes('exceeded your current quota') || msg.includes('insufficient_quota') || msg.includes('billing')) {
     return 'quota exceeded';
   }
+  if (msg.includes('402') || msg.includes('insufficient credits') || msg.includes('payment required')) {
+    return 'no credits';
+  }
   if (msg.includes('429') || msg.includes('rate limit') || msg.includes('resource_exhausted')) {
     return 'rate limited';
   }
@@ -240,8 +246,14 @@ function shortFailReason(err: unknown): string {
   if (msg.includes('404') || msg.includes('not found') || msg.includes('decommissioned')) {
     return 'model unavailable';
   }
+  if (msg.includes('invalid structured json') || msg.includes('empty response') || msg.includes('empty output') || msg.includes('no valid drafts')) {
+    return 'empty or invalid output';
+  }
   if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('aborted')) {
     return 'timed out';
+  }
+  if (msg.includes('400') || msg.includes('422') || msg.includes('unsupported') || msg.includes('invalid_request')) {
+    return 'rejected request';
   }
   if (msg.includes('503') || msg.includes('502') || msg.includes('500') || msg.includes('overloaded') || msg.includes('unavailable')) {
     return 'temporarily down';
@@ -287,19 +299,22 @@ function getGeminiClient(apiKey: string, isUserKey: boolean): GoogleGenAI {
 
 function shouldTryNextCandidate(err: unknown): boolean {
   const name = err instanceof Error ? err.name : '';
-  if (name === 'ConfigError' || name === 'TimeoutError' || name === 'AbortError') {
+  if (name === 'ConfigError' || name === 'TimeoutError' || name === 'AbortError' || name === 'ValidationError') {
     return true;
   }
   const status = (err as { status?: number })?.status;
-  if (status && [401, 403, 404, 408, 429, 500, 502, 503, 504].includes(status)) {
+  if (status && [400, 401, 402, 403, 404, 408, 422, 429, 500, 502, 503, 504].includes(status)) {
     return true;
   }
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
+    msg.includes('400') ||
     msg.includes('401') ||
+    msg.includes('402') ||
     msg.includes('403') ||
     msg.includes('404') ||
     msg.includes('408') ||
+    msg.includes('422') ||
     msg.includes('429') ||
     msg.includes('500') ||
     msg.includes('502') ||
@@ -308,10 +323,19 @@ function shouldTryNextCandidate(err: unknown): boolean {
     msg.includes('resource_exhausted') ||
     msg.includes('rate limit') ||
     msg.includes('quota') ||
+    msg.includes('credits') ||
+    msg.includes('payment required') ||
     msg.includes('overloaded') ||
     msg.includes('unavailable') ||
     msg.includes('not found') ||
     msg.includes('decommissioned') ||
+    msg.includes('unsupported') ||
+    msg.includes('invalid_request') ||
+    msg.includes('context length') ||
+    msg.includes('empty response') ||
+    msg.includes('empty output') ||
+    msg.includes('invalid structured json') ||
+    msg.includes('no valid drafts') ||
     msg.includes('timed out') ||
     msg.includes('timeout') ||
     msg.includes('aborted') ||
@@ -434,13 +458,18 @@ function buildFallbackCandidates(params: {
   }
 
   if (!geminiOnly) {
-    // 3. Other user-owned providers (fast Groq first, then OpenRouter free, then Custom)
+    // 3. Other user-owned providers (reliable non-reasoning Groq Llama first, then OpenRouter free, then Custom)
     if (userGroq) {
+      pushUnique(userList, { provider: 'groq', model: 'llama-3.3-70b-versatile', keySource: 'user_groq', apiKey: userGroq, isUserKey: true });
       pushUnique(userList, { provider: 'groq', model: 'openai/gpt-oss-20b', keySource: 'user_groq', apiKey: userGroq, isUserKey: true });
+      pushUnique(userList, { provider: 'groq', model: 'llama-3.1-8b-instant', keySource: 'user_groq', apiKey: userGroq, isUserKey: true });
       pushUnique(userList, { provider: 'groq', model: 'qwen/qwen3.8-27b', keySource: 'user_groq', apiKey: userGroq, isUserKey: true });
     }
     if (userOpenrouter) {
       pushUnique(userList, { provider: 'openrouter', model: 'openrouter/free', keySource: 'user_openrouter', apiKey: userOpenrouter, isUserKey: true });
+      pushUnique(userList, { provider: 'openrouter', model: 'google/gemma-4-31b-it:free', keySource: 'user_openrouter', apiKey: userOpenrouter, isUserKey: true });
+      pushUnique(userList, { provider: 'openrouter', model: 'z-ai/glm-5.3:free', keySource: 'user_openrouter', apiKey: userOpenrouter, isUserKey: true });
+      pushUnique(userList, { provider: 'openrouter', model: 'nvidia/nemotron-3-ultra-550b-a55b:free', keySource: 'user_openrouter', apiKey: userOpenrouter, isUserKey: true });
     }
     if (userCustomReady) {
       pushUnique(userList, { provider: 'custom', model: 'custom-openai', keySource: 'user_custom', apiKey: userCustomKey, isUserKey: true });
@@ -456,10 +485,13 @@ function buildFallbackCandidates(params: {
 
   if (!geminiOnly) {
     if (envGroq) {
+      pushUnique(serverList, { provider: 'groq', model: 'llama-3.3-70b-versatile', keySource: 'groq', apiKey: envGroq, isUserKey: false });
       pushUnique(serverList, { provider: 'groq', model: 'openai/gpt-oss-20b', keySource: 'groq', apiKey: envGroq, isUserKey: false });
+      pushUnique(serverList, { provider: 'groq', model: 'llama-3.1-8b-instant', keySource: 'groq', apiKey: envGroq, isUserKey: false });
     }
     if (envOpenrouter) {
       pushUnique(serverList, { provider: 'openrouter', model: 'openrouter/free', keySource: 'openrouter', apiKey: envOpenrouter, isUserKey: false });
+      pushUnique(serverList, { provider: 'openrouter', model: 'google/gemma-4-31b-it:free', keySource: 'openrouter', apiKey: envOpenrouter, isUserKey: false });
     }
     if (envCustomReady) {
       pushUnique(serverList, { provider: 'custom', model: 'custom-openai', keySource: 'custom', apiKey: envCustomKey, isUserKey: false });
@@ -679,19 +711,77 @@ function compactProfileJson(profile: Partial<OutreachProfile>): string {
 }
 
 function parseJsonSafely<T>(raw: string): T {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced?.[1] ? fenced[1].trim() : trimmed;
+  const withoutThink = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/i, '')
+    .trim();
+  const fenced = withoutThink.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced?.[1] ? fenced[1].trim() : withoutThink;
+  const tryParse = (str: string): T => {
+    try {
+      return JSON.parse(str) as T;
+    } catch {
+      const repaired = str.replace(/,\s*([}\]])/g, '$1');
+      return JSON.parse(repaired) as T;
+    }
+  };
   try {
-    return JSON.parse(candidate) as T;
+    return tryParse(candidate);
   } catch {
     const start = candidate.indexOf('{');
     const end = candidate.lastIndexOf('}');
     if (start >= 0 && end > start) {
-      return JSON.parse(candidate.slice(start, end + 1)) as T;
+      try {
+        return tryParse(candidate.slice(start, end + 1));
+      } catch {
+        // Fall through to standard invalid JSON error
+      }
     }
-    throw new Error('Model returned invalid structured JSON.');
+    const err = new Error('Model returned invalid structured JSON.');
+    err.name = 'ValidationError';
+    throw err;
   }
+}
+
+function parseSingleWriterDraft(raw: string): { subject?: string; body?: string } {
+  try {
+    const parsed = parseJsonSafely<{
+      subject?: string;
+      body?: string;
+      drafts?: Array<{ subject?: string; body?: string }>;
+      email?: { subject?: string; body?: string };
+    }>(raw);
+    if (typeof parsed.body === 'string' && parsed.body.trim()) {
+      return { subject: parsed.subject, body: parsed.body };
+    }
+    if (Array.isArray(parsed.drafts) && parsed.drafts[0]?.body?.trim()) {
+      return { subject: parsed.drafts[0].subject, body: parsed.drafts[0].body };
+    }
+    if (parsed.email?.body?.trim()) {
+      return { subject: parsed.email.subject, body: parsed.email.body };
+    }
+  } catch {
+    // Try plain-text "Subject: ...\n\nBody..." fallback when a free model skips JSON syntax
+  }
+
+  const cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```(?:json|text|markdown)?/gi, '')
+    .replace(/```/g, '')
+    .trim();
+  const subjectMatch = cleaned.match(/^\s*(?:subject|тема|mavzu)\s*:\s*(.+)$/im);
+  if (subjectMatch && subjectMatch.index !== undefined) {
+    const subject = subjectMatch[1].trim();
+    const afterSubject = cleaned.slice(subjectMatch.index + subjectMatch[0].length).trim();
+    const body = afterSubject.replace(/^\s*(?:body|email|text|пиcьмо|письмо)\s*:\s*/i, '').trim();
+    if (body.split(/\s+/).filter(Boolean).length >= 20) {
+      return { subject, body };
+    }
+  }
+
+  const err = new Error('Model returned invalid structured JSON.');
+  err.name = 'ValidationError';
+  throw err;
 }
 
 function makeLeadId(index: number): string {
@@ -860,6 +950,7 @@ async function callTextJsonWithAutoFallback(params: {
   fallbackTimeoutMs?: number;
   maxTokens?: number;
   userKeys?: UserApiKeys;
+  validateResponse?: (text: string) => void;
 }): Promise<{
   text: string;
   modelUsed: AccessibleModelId;
@@ -931,7 +1022,14 @@ async function callTextJsonWithAutoFallback(params: {
       }
 
       if (!text.trim()) {
-        throw new Error(`Model ${candidate.model} returned an empty response.`);
+        const emptyErr = new Error(`Model ${candidate.model} returned an empty response.`) as Error & { status?: number };
+        emptyErr.status = 502;
+        emptyErr.name = 'ValidationError';
+        throw emptyErr;
+      }
+
+      if (params.validateResponse) {
+        params.validateResponse(text);
       }
 
       const fallbackUsed =
@@ -1034,7 +1132,7 @@ export async function testUserApiKey(params: {
     provider === 'openrouter'
       ? 'openrouter/free'
       : provider === 'groq'
-        ? 'openai/gpt-oss-20b'
+        ? 'llama-3.1-8b-instant'
         : 'custom-openai';
 
   await callOpenAiCompatJson({
@@ -1046,8 +1144,19 @@ export async function testUserApiKey(params: {
     lang: params.lang,
     userCredentials: toCompatUserCreds(params.userKeys),
     useJsonFormat: false,
-    maxTokens: 8,
+    maxTokens: 16,
   });
+
+  const testedKey =
+    provider === 'openrouter'
+      ? params.userKeys.openrouter?.trim() || ''
+      : provider === 'groq'
+        ? params.userKeys.groq?.trim() || ''
+        : params.userKeys.customApiKey?.trim() || '';
+  if (testedKey) {
+    apiKeyCooldowns.delete(keyOnlyHash(provider, testedKey));
+    endpointCooldowns.delete(cooldownKey(provider, testModel, testedKey));
+  }
 
   return {
     ok: true,
@@ -1747,16 +1856,24 @@ export async function runWriterDraft(params: {
     lang: params.lang,
     userKeys: params.userKeys,
     thinkingDepth: 'fast',
-    maxTokens: 1200,
+    maxTokens: 1500,
     systemInstruction,
     userPrompt: prompt,
     geminiSchema: schema,
     jsonHint: 'Return ONLY valid JSON {"subject": string, "body": string}. No markdown fences.',
     timeoutMs: 26000,
     fallbackTimeoutMs: 20000,
+    validateResponse: (raw) => {
+      const check = parseSingleWriterDraft(raw);
+      if (!check.body?.trim()) {
+        const err = new Error('Model returned an empty draft body.');
+        err.name = 'ValidationError';
+        throw err;
+      }
+    },
   });
 
-  const parsed = parseJsonSafely<{ subject?: string; body?: string }>(res.text);
+  const parsed = parseSingleWriterDraft(res.text);
   const finalized = finalizeDraft(
     parsed.subject,
     parsed.body,
@@ -1888,13 +2005,26 @@ export async function runWriterDraftBatch(params: {
     lang: params.lang,
     userKeys: params.userKeys,
     thinkingDepth: 'fast',
-    maxTokens: Math.min(6000, Math.max(2000, params.leads.length * 900)),
+    maxTokens: Math.min(6000, Math.max(2400, params.leads.length * 1000)),
     systemInstruction,
     userPrompt: prompt,
     geminiSchema: schema,
     jsonHint: 'Return ONLY valid JSON {"drafts": [{"index": number, "subject": string, "body": string}]}. No markdown fences.',
     timeoutMs: 38000,
     fallbackTimeoutMs: 28000,
+    validateResponse: (raw) => {
+      const check = parseJsonSafely<{
+        drafts?: Array<{ index?: number; subject?: string; body?: string }>;
+      }>(raw);
+      const validCount = Array.isArray(check.drafts)
+        ? check.drafts.filter((d) => typeof d?.body === 'string' && d.body.trim().length > 0).length
+        : 0;
+      if (validCount === 0) {
+        const err = new Error('Model returned no valid drafts in batch response.');
+        err.name = 'ValidationError';
+        throw err;
+      }
+    },
   });
 
   const parsed = parseJsonSafely<{
@@ -1937,27 +2067,31 @@ export async function runWriterDraftBatch(params: {
       );
       results.push({ leadId: lead.leadId, ...finalized });
     } else {
-      // Only spend an extra call for a recipient that was missing from the batch
-      const single = await runWriterDraft({
-        lead,
-        campaignGoal: params.campaignGoal,
-        profile: params.profile,
-        model: modelUsed,
-        includeSignature: params.includeSignature,
-        lang: params.lang,
-        userKeys: params.userKeys,
-      });
-      modelUsed = single.modelUsed;
-      fallbackUsed = fallbackUsed || Boolean(single.fallbackUsed);
-      fallbackNotice = fallbackNotice || single.fallbackNotice;
-      results.push({
-        leadId: lead.leadId,
-        subject: single.subject,
-        body: single.body,
-        slopPassed: single.slopPassed,
-        slopHits: single.slopHits,
-        wordCount: single.wordCount,
-      });
+      try {
+        // Only spend an extra call for a recipient that was missing from the batch
+        const single = await runWriterDraft({
+          lead,
+          campaignGoal: params.campaignGoal,
+          profile: params.profile,
+          model: modelUsed,
+          includeSignature: params.includeSignature,
+          lang: params.lang,
+          userKeys: params.userKeys,
+        });
+        modelUsed = single.modelUsed;
+        fallbackUsed = fallbackUsed || Boolean(single.fallbackUsed);
+        fallbackNotice = fallbackNotice || single.fallbackNotice;
+        results.push({
+          leadId: lead.leadId,
+          subject: single.subject,
+          body: single.body,
+          slopPassed: single.slopPassed,
+          slopHits: single.slopHits,
+          wordCount: single.wordCount,
+        });
+      } catch {
+        // Keep the rest of the batch drafts even if one missing index fails
+      }
     }
   }
 

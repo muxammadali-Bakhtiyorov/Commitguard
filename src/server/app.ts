@@ -279,6 +279,7 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
     const draftedLeads: OutreachLead[] = [];
     let actualWriterModel = writerModel;
     let fallbackUsed = Boolean(scoutResult.fallbackUsed);
+    let writerError: string | undefined;
     const fallbackNotices: string[] = [];
     if (scoutResult.fallbackNotice) fallbackNotices.push(scoutResult.fallbackNotice);
 
@@ -328,6 +329,14 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
           modelUsed: batch.modelUsed,
         });
       }
+      if (batch.results.length === 0) {
+        writerError =
+          lang === 'ru'
+            ? 'Writer AI не смог создать ни одного письма. Проверьте ключи в разделе «Настройка ИИ».'
+            : lang === 'uz'
+              ? 'Writer AI birorta ham xat yoza olmadi. «AI sozlamalari» bo‘limida kalitlarni tekshiring.'
+              : 'Writer AI could not generate any email drafts. Check your keys in AI Setup.';
+      }
     } catch (batchErr) {
       // Automatic fallback: if a batch call hits truncation/model limits, draft 1-by-1 so the user still gets emails
       const safeBatchMsg = localizedError(
@@ -338,56 +347,86 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
         'Birgalikda yozish ishlamadi; birma-bir yozilmoqda.',
         userKeySecrets(userKeys)
       );
-      console.warn('[CommitGuard] Batch writer failed; falling back to sequential drafting.', safeBatchMsg.slice(0, 160));
-      for (let i = 0; i < scoutResult.leads.length; i += 1) {
-        if (closed) break;
-        const lead = scoutResult.leads[i];
-        try {
-          const single = await runWriterDraft({
-            lead,
-            campaignGoal: prompt,
-            profile: body.profile,
-            model: actualWriterModel,
-            includeSignature,
-            lang,
-            userKeys,
-          });
-          actualWriterModel = single.modelUsed;
-          if (single.fallbackUsed) fallbackUsed = true;
-          if (single.fallbackNotice && !fallbackNotices.includes(single.fallbackNotice)) {
-            fallbackNotices.push(single.fallbackNotice);
-          }
-          const updatedLead: OutreachLead = {
-            ...lead,
-            draftSubject: single.subject,
-            draftBody: single.body,
-            status: 'draft_ready',
-            slopPassed: single.slopPassed,
-            slopHits: single.slopHits,
-            wordCount: single.wordCount,
-            updatedAt: new Date().toISOString(),
-          };
-          draftedLeads.push(updatedLead);
-          sendSse('lead_drafted', {
-            index: i,
-            total: scoutResult.leads.length,
-            lead: updatedLead,
-            modelUsed: single.modelUsed,
-          });
-        } catch (draftErr) {
-          draftedLeads.push(lead);
-          sendSse('lead_error', {
-            index: i,
-            leadId: lead.leadId,
-            error: localizedError(
+      console.warn('[CommitGuard] Batch writer failed; falling back to sequential drafting.', safeBatchMsg.slice(0, 180));
+
+      const allKeysAlreadyExhausted =
+        /all available api keys failed|no active api key found|все доступные ключи не ответили|не найден ни один рабочий api-ключ|barcha mavjud kalitlar ishlamadi|ishlaydigan api kalit topilmadi/i.test(
+          safeBatchMsg
+        );
+
+      if (allKeysAlreadyExhausted) {
+        writerError = safeBatchMsg;
+        for (let i = 0; i < scoutResult.leads.length; i += 1) {
+          draftedLeads.push(scoutResult.leads[i]);
+        }
+        sendSse('lead_error', {
+          index: 0,
+          leadId: scoutResult.leads[0]?.leadId || '',
+          error: safeBatchMsg,
+        });
+      } else {
+        for (let i = 0; i < scoutResult.leads.length; i += 1) {
+          if (closed) break;
+          const lead = scoutResult.leads[i];
+          try {
+            const single = await runWriterDraft({
+              lead,
+              campaignGoal: prompt,
+              profile: body.profile,
+              model: actualWriterModel,
+              includeSignature,
+              lang,
+              userKeys,
+            });
+            actualWriterModel = single.modelUsed;
+            if (single.fallbackUsed) fallbackUsed = true;
+            if (single.fallbackNotice && !fallbackNotices.includes(single.fallbackNotice)) {
+              fallbackNotices.push(single.fallbackNotice);
+            }
+            const updatedLead: OutreachLead = {
+              ...lead,
+              draftSubject: single.subject,
+              draftBody: single.body,
+              status: 'draft_ready',
+              slopPassed: single.slopPassed,
+              slopHits: single.slopHits,
+              wordCount: single.wordCount,
+              updatedAt: new Date().toISOString(),
+            };
+            draftedLeads.push(updatedLead);
+            sendSse('lead_drafted', {
+              index: i,
+              total: scoutResult.leads.length,
+              lead: updatedLead,
+              modelUsed: single.modelUsed,
+            });
+          } catch (draftErr) {
+            const safeSingleErr = localizedError(
               draftErr,
               lang,
               'Could not draft email for this contact.',
               'Не удалось написать письмо для этого контакта.',
               'Bu kontakt uchun xat yozib bo‘lmadi.',
               userKeySecrets(userKeys)
-            ),
-          });
+            );
+            writerError = safeSingleErr;
+            draftedLeads.push(lead);
+            sendSse('lead_error', {
+              index: i,
+              leadId: lead.leadId,
+              error: safeSingleErr,
+            });
+            if (
+              /all available api keys failed|no active api key found|все доступные ключи не ответили|не найден ни один рабочий api-ключ|barcha mavjud kalitlar ishlamadi|ishlaydigan api kalit topilmadi/i.test(
+                safeSingleErr
+              )
+            ) {
+              for (let j = i + 1; j < scoutResult.leads.length; j += 1) {
+                draftedLeads.push(scoutResult.leads[j]);
+              }
+              break;
+            }
+          }
         }
       }
     }
@@ -401,6 +440,7 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
       writerModelUsed: actualWriterModel,
       fallbackUsed,
       fallbackNotice: fallbackNotices.join(' · ') || undefined,
+      writerError,
     });
   } catch (err) {
     const safeErrMsg = localizedError(

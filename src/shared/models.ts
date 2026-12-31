@@ -10,6 +10,8 @@ export type AccessibleModelId =
   | 'z-ai/glm-5.3:free'
   | 'openai/gpt-oss-120b'
   | 'openai/gpt-oss-20b'
+  | 'llama-3.3-70b-versatile'
+  | 'llama-3.1-8b-instant'
   | 'qwen/qwen3.8-27b'
   | 'custom-openai';
 
@@ -84,6 +86,24 @@ export const ACCESSIBLE_MODELS: AccessibleModelSpec[] = [
     label: 'GLM 5.3 (Free)',
     tier: 'free',
     strength: 'Open-weight multilingual model via OpenRouter',
+    supportsSearch: false,
+    supportsPdf: false,
+  },
+  {
+    id: 'llama-3.3-70b-versatile',
+    provider: 'groq',
+    label: 'Llama 3.3 70B (Groq)',
+    tier: 'free',
+    strength: 'Fast, reliable non-reasoning writer on Groq free tier',
+    supportsSearch: false,
+    supportsPdf: false,
+  },
+  {
+    id: 'llama-3.1-8b-instant',
+    provider: 'groq',
+    label: 'Llama 3.1 8B Instant (Groq)',
+    tier: 'free',
+    strength: 'Ultra-fast lightweight fallback model on Groq free tier',
     supportsSearch: false,
     supportsPdf: false,
   },
