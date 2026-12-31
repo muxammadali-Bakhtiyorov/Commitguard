@@ -136,15 +136,57 @@
         },
         "primaryModel": {
           "type": "string",
-          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+          "enum": [
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "openrouter/free",
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "z-ai/glm-5.3:free",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "qwen/qwen3.8-27b",
+            "custom-openai"
+          ]
         },
         "scoutModel": {
           "type": "string",
-          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+          "enum": [
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "openrouter/free",
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "z-ai/glm-5.3:free",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "qwen/qwen3.8-27b",
+            "custom-openai"
+          ]
         },
         "writerModel": {
           "type": "string",
-          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+          "enum": [
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "openrouter/free",
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "z-ai/glm-5.3:free",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "qwen/qwen3.8-27b",
+            "custom-openai"
+          ]
         },
         "defaultLeadCount": {
           "type": "number"
@@ -211,11 +253,39 @@
         },
         "scoutModel": {
           "type": "string",
-          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+          "enum": [
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "openrouter/free",
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "z-ai/glm-5.3:free",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "qwen/qwen3.8-27b",
+            "custom-openai"
+          ]
         },
         "writerModel": {
           "type": "string",
-          "enum": ["gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+          "enum": [
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "openrouter/free",
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "z-ai/glm-5.3:free",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "qwen/qwen3.8-27b",
+            "custom-openai"
+          ]
         },
         "leadCount": {
           "type": "number"

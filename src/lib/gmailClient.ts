@@ -266,7 +266,20 @@ function formatShortDate(dateHeader: string, lang: AppLang = 'en'): string {
 }
 
 function sanitizeHeaderValue(value: string): string {
-  return value.replace(/[\r\n]+/g, ' ').trim();
+  // Strip CR, LF, NUL and ASCII control characters to prevent header injection
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+}
+
+function encodeMimeSubject(subject: string): string {
+  const clean = sanitizeHeaderValue(subject).slice(0, 240);
+  if (!/[^\x20-\x7e]/.test(clean)) return clean;
+  const bytes = new TextEncoder().encode(clean);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `=?UTF-8?B?${btoa(binary)}?=`;
 }
 
 function buildReplyRawMessage(params: {
@@ -276,13 +289,16 @@ function buildReplyRawMessage(params: {
   inReplyTo?: string;
 }): string {
   const cleanTo = sanitizeHeaderValue(params.to);
+  if (!OUTREACH_EMAIL_REGEX.test(cleanTo)) {
+    throw new Error('Valid recipient email address is required.');
+  }
   const rawSubject = sanitizeHeaderValue(params.subject || 'Client reply');
   const replySubject = /^re:/i.test(rawSubject) ? rawSubject : `Re: ${rawSubject}`;
-  const cleanReplyTo = sanitizeHeaderValue(params.inReplyTo || '');
+  const cleanReplyTo = sanitizeHeaderValue(params.inReplyTo || '').slice(0, 240);
 
   const headers = [
     `To: ${cleanTo}`,
-    `Subject: ${replySubject}`,
+    `Subject: ${encodeMimeSubject(replySubject)}`,
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset="UTF-8"',
   ];
@@ -292,7 +308,7 @@ function buildReplyRawMessage(params: {
     headers.push(`References: ${cleanReplyTo}`);
   }
 
-  const mimeMessage = `${headers.join('\r\n')}\r\n\r\n${params.body}`;
+  const mimeMessage = `${headers.join('\r\n')}\r\n\r\n${params.body.slice(0, 50_000)}`;
   return encodeBase64Url(mimeMessage);
 }
 
@@ -342,12 +358,13 @@ export async function listInboxMessages(
   maxResults = 18,
   lang: AppLang = 'en'
 ): Promise<GmailMessageItem[]> {
+  const safeMax = Math.max(1, Math.min(50, Math.round(maxResults || 18)));
   const params = new URLSearchParams({
     labelIds: 'INBOX',
-    maxResults: String(maxResults),
+    maxResults: String(safeMax),
   });
   if (searchQuery.trim()) {
-    params.set('q', searchQuery.trim());
+    params.set('q', searchQuery.trim().slice(0, 200));
   }
 
   const listData = await gmailFetch<{ messages?: Array<{ id: string; threadId: string }> }>(
@@ -489,11 +506,11 @@ function buildOutreachRawMessage(params: {
   const cleanSubject = sanitizeHeaderValue(params.subject || 'Quick question').replace(/^re:\s*/i, '').trim() || 'Quick question';
   const headers = [
     `To: ${cleanTo}`,
-    `Subject: ${cleanSubject}`,
+    `Subject: ${encodeMimeSubject(cleanSubject)}`,
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset="UTF-8"',
   ];
-  const mimeMessage = `${headers.join('\r\n')}\r\n\r\n${params.body.trim()}`;
+  const mimeMessage = `${headers.join('\r\n')}\r\n\r\n${params.body.trim().slice(0, 50_000)}`;
   return encodeBase64Url(mimeMessage);
 }
 

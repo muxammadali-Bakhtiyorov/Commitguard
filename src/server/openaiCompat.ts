@@ -1,4 +1,36 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { AccessibleModelId, AiProviderId, AppLang } from '../shared/types.ts';
+
+function isBlockedIpAddress(address: string): boolean {
+  const lower = address.toLowerCase().trim();
+  if (!lower) return true;
+  if (lower.startsWith('::ffff:')) {
+    return isBlockedIpAddress(lower.slice(7));
+  }
+  const ipType = net.isIP(lower);
+  if (ipType === 4) {
+    const [a, b] = lower.split('.').map(Number);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (ipType === 6) {
+    return (
+      lower === '::' ||
+      lower === '::1' ||
+      lower.startsWith('fe80:') ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('ff')
+    );
+  }
+  return true;
+}
 
 function isBlockedHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -35,7 +67,49 @@ function isBlockedHostname(hostname: string): boolean {
     if (a === 100 && b >= 64 && b <= 127) return true;
   }
 
+  if (net.isIP(lower) !== 0) {
+    return isBlockedIpAddress(lower);
+  }
+
   return false;
+}
+
+async function assertPublicDnsResolution(endpoint: string, lang: AppLang): Promise<void> {
+  const parsed = new URL(endpoint);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(host) !== 0) {
+    if (isBlockedIpAddress(host)) {
+      throw makeConfigError(
+        lang === 'ru'
+          ? 'Внутренние и локальные IP-адреса запрещены.'
+          : lang === 'uz'
+            ? 'Ichki va lokal IP manzillar taqiqlangan.'
+            : 'Private or loopback IP addresses are not allowed.'
+      );
+    }
+    return;
+  }
+  let records: Array<{ address: string }>;
+  try {
+    records = await dns.lookup(host, { all: true, verbatim: true });
+  } catch {
+    throw makeConfigError(
+      lang === 'ru'
+        ? 'Не удалось разрешить адрес AI-сервера.'
+        : lang === 'uz'
+          ? 'AI server manzilini aniqlab bo‘lmadi.'
+          : 'Could not resolve custom AI host.'
+    );
+  }
+  if (!records.length || records.some((rec) => isBlockedIpAddress(rec.address))) {
+    throw makeConfigError(
+      lang === 'ru'
+        ? 'Указанный хост ведет на приватный или локальный адрес.'
+        : lang === 'uz'
+          ? 'Ko‘rsatilgan manzil ichki yoki lokal IP ga ishora qiladi.'
+          : 'Custom AI host resolves to a restricted private or loopback address.'
+    );
+  }
 }
 
 export function resolveSafeCustomBaseUrl(
@@ -54,7 +128,7 @@ export function resolveSafeCustomBaseUrl(
   if (!allowedProtocols.includes(parsed.protocol)) {
     return null;
   }
-  if (parsed.username || parsed.password) {
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     return null;
   }
   if (isBlockedHostname(parsed.hostname)) {
@@ -258,6 +332,32 @@ function extractMessageText(payload: unknown): string {
   return '';
 }
 
+async function readLimitedResponseText(res: Response, maxBytes = 512_000): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return (await res.text()).slice(0, maxBytes);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  const merged = new Uint8Array(Math.min(total, maxBytes));
+  let offset = 0;
+  for (const c of chunks) {
+    const take = Math.min(c.byteLength, merged.byteLength - offset);
+    if (take <= 0) break;
+    merged.set(c.subarray(0, take), offset);
+    offset += take;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+}
+
 async function postChatCompletion(params: {
   endpoint: string;
   apiKey: string;
@@ -307,7 +407,7 @@ async function postChatCompletion(params: {
       signal: controller.signal,
     });
 
-    const rawText = await res.text();
+    const rawText = await readLimitedResponseText(res, 512_000);
     if (!res.ok) {
       let errMsg = `Provider returned HTTP ${res.status}`;
       try {
@@ -380,6 +480,9 @@ export async function callOpenAiCompatJson(params: {
     params.userCredentials,
     params.forceServerEnv
   );
+  if (params.provider === 'custom') {
+    await assertPublicDnsResolution(target.endpoint, params.lang);
+  }
   const timeoutMs = params.timeoutMs ?? 25000;
   const providerLabel =
     params.provider === 'openrouter'

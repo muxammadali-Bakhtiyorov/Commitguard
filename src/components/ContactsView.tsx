@@ -99,6 +99,12 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     sourceUrl: '',
   });
   const [confirmSendBatch, setConfirmSendBatch] = useState<OutreachLead[] | null>(null);
+  const [draftModal, setDraftModal] = useState<{
+    targets: OutreachLead[];
+    openSendAfter: boolean;
+    onlyMissingDrafts: boolean;
+    goal: string;
+  } | null>(null);
 
   const filteredLeads = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -129,6 +135,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const unsentLeads = useMemo(
     () => leads.filter((l) => l.status !== 'sent' && l.status !== 'replied' && l.status !== 'skipped'),
     [leads]
+  );
+
+  const readyToSendLeads = useMemo(
+    () => unsentLeads.filter((l) => l.draftBody.trim().length > 0),
+    [unsentLeads]
+  );
+
+  const selectedReadyLeads = useMemo(
+    () => selectedLeads.filter((l) => l.draftBody.trim().length > 0),
+    [selectedLeads]
   );
 
   const allVisibleSelected = useMemo(
@@ -421,7 +437,12 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
   const runBatchDraftPipeline = async (
     rawTargets: OutreachLead[],
-    options: { onlyMissingDrafts?: boolean; findMissingEmails?: boolean; openSendModalAfter?: boolean }
+    options: {
+      goalText: string;
+      onlyMissingDrafts?: boolean;
+      findMissingEmails?: boolean;
+      openSendModalAfter?: boolean;
+    }
   ) => {
     if (rawTargets.length === 0) return;
     setBusy(true);
@@ -439,9 +460,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       if (toDraft.length > 0) {
         const writerModel =
           agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
-        const campaignGoal =
-          profile.goals?.trim() ||
-          'Introduce myself based on my profile and explore a meaningful collaboration or opportunity.';
+        const campaignGoal = options.goalText.trim();
+        if (!campaignGoal) {
+          throw new Error(
+            tr(lang, {
+              en: 'Describe what the emails should say before drafting.',
+              ru: 'Опишите, о чем должны быть письма, перед генерацией.',
+              uz: 'Xat yozishdan oldin ular nima haqida bo‘lishini kiriting.',
+            })
+          );
+        }
         const savedById = new Map<string, OutreachLead>();
         let partialErr: string | undefined;
 
@@ -524,19 +552,50 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     }
   };
 
-  const handleBulkDraft = async () => {
-    await runBatchDraftPipeline(selectedLeads, {
-      onlyMissingDrafts: false,
-      findMissingEmails: true,
-      openSendModalAfter: false,
+  const openDraftContextModal = (
+    targets: OutreachLead[],
+    openSendAfter: boolean,
+    onlyMissingDrafts: boolean
+  ) => {
+    if (targets.length === 0) return;
+    setError(null);
+    setDraftModal({
+      targets,
+      openSendAfter,
+      onlyMissingDrafts,
+      goal: profile.goals?.trim() || '',
     });
   };
 
-  const handleDraftAndSendBatch = async (targets: OutreachLead[]) => {
-    await runBatchDraftPipeline(targets, {
-      onlyMissingDrafts: true,
+  const handleSendReadyOnly = async (targets: OutreachLead[]) => {
+    const withDrafts = targets.filter((l) => l.draftBody.trim().length > 0);
+    if (withDrafts.length === 0) {
+      openDraftContextModal(targets, true, true);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const resolved = await findMissingEmailsForLeads(withDrafts);
+      setConfirmSendBatch(resolved);
+    } finally {
+      setBulkStatus(null);
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitDraftModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draftModal) return;
+    const goalText = draftModal.goal.trim();
+    if (!goalText) return;
+    const current = draftModal;
+    setDraftModal(null);
+    await runBatchDraftPipeline(current.targets, {
+      goalText,
+      onlyMissingDrafts: current.onlyMissingDrafts,
       findMissingEmails: true,
-      openSendModalAfter: true,
+      openSendModalAfter: current.openSendAfter,
     });
   };
 
@@ -672,11 +731,26 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {readyToSendLeads.length > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleSendReadyOnly(readyToSendLeads)}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5 text-blue-700" aria-hidden="true" />
+              {tr(lang, {
+                en: `Send Ready (${readyToSendLeads.length})`,
+                ru: `Отправить готовые (${readyToSendLeads.length})`,
+                uz: `Tayyorlarini yuborish (${readyToSendLeads.length})`,
+              })}
+            </button>
+          )}
           {unsentLeads.length > 0 && (
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handleDraftAndSendBatch(unsentLeads)}
+              onClick={() => openDraftContextModal(unsentLeads, true, true)}
               className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-4 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
             >
               {busy ? (
@@ -685,7 +759,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               {tr(lang, {
-                en: `Draft & Send All (${unsentLeads.length})`,
+                en: `Draft & Send (${unsentLeads.length})`,
                 ru: `Написать и отправить (${unsentLeads.length})`,
                 uz: `Yozish va yuborish (${unsentLeads.length})`,
               })}
@@ -762,7 +836,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handleBulkDraft()}
+              onClick={() => openDraftContextModal(selectedLeads, false, false)}
               className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-3 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
             >
               {tr(lang, { en: 'Draft Selected', ru: 'Написать выбранным', uz: 'Xat yozish' })}
@@ -775,10 +849,24 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             >
               {tr(lang, { en: 'Save Gmail Drafts', ru: 'В черновики Gmail', uz: 'Gmail qoralamaga' })}
             </button>
+            {selectedReadyLeads.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSendReadyOnly(selectedReadyLeads)}
+                className="min-h-[34px] rounded-lg border border-blue-300 bg-white px-3 font-semibold text-blue-800 hover:bg-blue-50 disabled:opacity-50"
+              >
+                {tr(lang, {
+                  en: `Send Ready (${selectedReadyLeads.length})`,
+                  ru: `Отправить (${selectedReadyLeads.length})`,
+                  uz: `Yuborish (${selectedReadyLeads.length})`,
+                })}
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handleDraftAndSendBatch(selectedLeads)}
+              onClick={() => openDraftContextModal(selectedLeads, true, true)}
               className="min-h-[34px] rounded-lg bg-blue-700 px-3 font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
             >
               {tr(lang, { en: 'Draft & Send', ru: 'Написать и отправить', uz: 'Yozish va yuborish' })}
@@ -1278,6 +1366,139 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 className="min-h-[42px] rounded-xl bg-blue-700 px-5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
               >
                 {tr(lang, { en: 'Save Contact', ru: 'Сохранить', uz: 'Saqlash' })}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Draft Context Modal — asks user what emails should say before running AI */}
+      {draftModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/40 p-0 sm:items-center sm:p-4"
+        >
+          <form
+            onSubmit={(e) => void handleSubmitDraftModal(e)}
+            className="w-full max-w-lg rounded-t-2xl bg-white p-5 shadow-xl sm:rounded-2xl sm:p-6"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-lg font-bold text-slate-950">
+                  {tr(lang, {
+                    en: 'What should these emails say?',
+                    ru: 'О чем должны быть письма?',
+                    uz: 'Bu xatlar nima haqida bo‘lsin?',
+                  })}
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  {(() => {
+                    const missingCount = draftModal.targets.filter((l) => !l.draftBody.trim()).length;
+                    const total = draftModal.targets.length;
+                    const willDraft = draftModal.onlyMissingDrafts ? missingCount : total;
+                    if (willDraft === 0) {
+                      return tr(lang, {
+                        en: `All ${total} contacts already have drafts. Uncheck below to rewrite them, or continue to send.`,
+                        ru: `У всех ${total} контактов уже есть черновики. Снимите галочку ниже, чтобы переписать их, или перейдите к отправке.`,
+                        uz: `Barcha ${total} ta kontaktda qoralama bor. Qayta yozish uchun quyidagi belgini olib tashlang yoki yuborishga o‘ting.`,
+                      });
+                    }
+                    return tr(lang, {
+                      en: `Give Writer AI your goal so it drafts tailored emails for ${willDraft} contact${willDraft === 1 ? '' : 's'}. Missing emails will be searched first.`,
+                      ru: `Укажите цель, чтобы Writer AI написал персональные письма (${willDraft}). Недостающие email найдутся автоматически.`,
+                      uz: `Writer AI ${willDraft} ta kontakt uchun mos xat yozishi uchun maqsadingizni kiriting. Yetishmayotgan emaillar avval qidiriladi.`,
+                    });
+                  })()}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDraftModal(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="mt-4">
+              <label className="block text-xs font-semibold text-slate-700">
+                {tr(lang, {
+                  en: 'Message goal / context *',
+                  ru: 'Цель и контекст писем *',
+                  uz: 'Xat maqsadi / konteksti *',
+                })}
+              </label>
+              <textarea
+                rows={4}
+                required={!draftModal.onlyMissingDrafts || draftModal.targets.some((l) => !l.draftBody.trim())}
+                maxLength={1500}
+                value={draftModal.goal}
+                onChange={(e) =>
+                  setDraftModal((prev) => (prev ? { ...prev, goal: e.target.value } : prev))
+                }
+                placeholder={tr(lang, {
+                  en: 'e.g., Ask if I can help their lab with Python data analysis or simulations this semester and suggest a 15-min call.',
+                  ru: 'Например: предложить помощь лаборатории с анализом данных на Python или симуляциями и попросить о 15-минутном созвоне.',
+                  uz: 'Masalan: laboratoriyaga Python ma’lumotlar tahlili yoki simulyatsiyada yordam berishni taklif qilib, 15 daqiqalik qo‘ng‘iroq so‘rang.',
+                })}
+                className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+              />
+            </div>
+
+            <label className="mt-3 flex items-center gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={draftModal.onlyMissingDrafts}
+                onChange={(e) =>
+                  setDraftModal((prev) =>
+                    prev ? { ...prev, onlyMissingDrafts: e.target.checked } : prev
+                  )
+                }
+                className="h-4 w-4 rounded border-slate-300 text-blue-700"
+              />
+              <span>
+                {tr(lang, {
+                  en: 'Keep existing drafts (only draft contacts missing one)',
+                  ru: 'Сохранить готовые черновики (писать только там, где их нет)',
+                  uz: 'Mavjud qoralamalarni saqlash (faqat bo‘sh kontaktlarga yozish)',
+                })}
+              </span>
+            </label>
+
+            <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={() => setDraftModal(null)}
+                className="min-h-[42px] rounded-xl border border-slate-300 px-4 text-xs font-semibold text-slate-700"
+              >
+                {tr(lang, { en: 'Cancel', ru: 'Отмена', uz: 'Bekor qilish' })}
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  (draftModal.onlyMissingDrafts
+                    ? draftModal.targets.some((l) => !l.draftBody.trim())
+                    : true) && !draftModal.goal.trim()
+                }
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-blue-700 px-5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-45"
+              >
+                {draftModal.openSendAfter ? (
+                  <>
+                    <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                    {tr(lang, {
+                      en: 'Continue to Review & Send',
+                      ru: 'Написать и проверить отправку',
+                      uz: 'Yozish va yuborishni ko‘rish',
+                    })}
+                  </>
+                ) : (
+                  tr(lang, {
+                    en: 'Generate Drafts',
+                    ru: 'Создать черновики',
+                    uz: 'Qoralamalar yaratish',
+                  })
+                )}
               </button>
             </div>
           </form>

@@ -412,8 +412,9 @@ function AppContent() {
             </div>
           )}
 
-          {activeTab === 'studio' && (
+          <div className={activeTab === 'studio' ? '' : 'hidden'}>
             <StudioView
+              existingLeads={leads}
               profile={profile}
               agentConfig={agentConfig}
               gmailConnected={Boolean(gmailAccessToken)}
@@ -431,7 +432,7 @@ function AppContent() {
               onOpenProfile={() => setActiveTab('profile')}
               onOpenAgents={() => setActiveTab('agents')}
             />
-          )}
+          </div>
 
           {activeTab === 'contacts' && (
             <ContactsView

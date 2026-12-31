@@ -44,10 +44,18 @@ async function fetchGooglePublicCerts(forceRefresh = false): Promise<Record<stri
     return certCache.certs;
   }
 
-  const res = await fetch(GOOGLE_CERTS_URL, {
-    method: 'GET',
-    headers: { 'User-Agent': 'aistudio-build' },
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  let res: globalThis.Response;
+  try {
+    res = await fetch(GOOGLE_CERTS_URL, {
+      method: 'GET',
+      headers: { 'User-Agent': 'aistudio-build' },
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
     if (Object.keys(certCache.certs).length > 0) {
       return certCache.certs;
@@ -81,6 +89,7 @@ export interface VerifiedFirebaseCaller {
 export async function verifyFirebaseIdToken(token: string): Promise<VerifiedFirebaseCaller | null> {
   const projectId = getFirebaseProjectId();
   if (!projectId) return null;
+  if (!token || token.length > 8192) return null;
 
   const parts = token.split('.');
   if (parts.length !== 3) return null;

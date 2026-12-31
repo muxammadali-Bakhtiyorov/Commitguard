@@ -1,3 +1,5 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { OutreachLead } from '../shared/types.ts';
 
 export interface FreeSearchFinding {
@@ -40,13 +42,13 @@ const MAILTO_REGEX = /mailto:([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi;
 // Matches common light obfuscations on faculty/personal pages including multi-dot subdomains:
 // e.g. "jdoe [at] cs [dot] stanford [dot] edu", "jdoe (at) mit.edu", "jdoe{at}ox{dot}ac{dot}uk"
 const OBFUSCATED_EMAIL_REGEX =
-  /\b([A-Z0-9._%+-]{2,40})\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|\{\s*at\s*\}|<\s*at\s*>|\s+AT\s+|\s+at\s+)\s*([A-Z0-9.-]{2,40}(?:\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\{\s*dot\s*\}|\s+dot\s+|\.)\s*[A-Z0-9-]{2,30}){1,4})\b/gi;
+  /\b([A-Z0-9._%+-]{2,40})\s{0,3}(?:\[\s{0,2}at\s{0,2}\]|\(\s{0,2}at\s{0,2}\)|\{\s{0,2}at\s{0,2}\}|<\s{0,2}at\s{0,2}>|\s+AT\s+|\s+at\s+)\s{0,3}([A-Z0-9.-]{2,40}(?:\s{0,3}(?:\[\s{0,2}dot\s{0,2}\]|\(\s{0,2}dot\s{0,2}\)|\{\s{0,2}dot\s{0,2}\}|\s+dot\s+|\.)\s{0,3}[A-Z0-9-]{2,30}){1,4})\b/gi;
 
 const IGNORED_EMAIL_PREFIX_REGEX =
   /^(no-?reply|donotreply|support|privacy|legal|press|media|security|abuse|webmaster|postmaster|billing|sales|jobs|careers|help|info|hello|office|admissions|registrar|news|editor|editorial|permissions|feedback|copyright|communications|admin|general|inquiries|enquiry|contact|service|accessibility|it-?help|helpdesk|team|hr|marketing|compliance|dpo|gdpr|orders|returns|reception)@/i;
 
 const IGNORED_EMAIL_DOMAIN_REGEX =
-  /(example\.|sentry\.io|w3\.org|schema\.org|duckduckgo\.com|bing\.com|microsoft\.com\/|googleusercontent\.com|gstatic\.com|wikimedia\.org|orcid\.org|openalex\.org|doi\.org|springer\.com|elsevier\.com|wiley\.com|nature\.com|pubmed\.ncbi|semanticscholar\.org|researchgate\.net|linkedin\.com|facebook\.com|twitter\.com|x\.com|youtube\.com|instagram\.com|cookiebot|cloudflare|jsdelivr|googleapis|noreply\.github\.com|users\.noreply\.github\.com)/i;
+  /(example\.|sentry\.io|w3\.org|schema\.org|duckduckgo\.com|bing\.com|microsoft\.com|googleusercontent\.com|gstatic\.com|wikimedia\.org|orcid\.org|openalex\.org|doi\.org|springer\.com|elsevier\.com|wiley\.com|nature\.com|pubmed\.ncbi|semanticscholar\.org|researchgate\.net|linkedin\.com|facebook\.com|twitter\.com|x\.com|youtube\.com|instagram\.com|cookiebot|cloudflare|jsdelivr|googleapis|noreply\.github\.com|users\.noreply\.github\.com)/i;
 
 // Skip login-walled / JS-only / aggregator pages for direct HTML fetch (still searched via snippets!)
 const SKIP_FETCH_DOMAIN_REGEX =
@@ -101,6 +103,44 @@ function safePublicUrl(raw: unknown): string {
  * Strictly validates a URL before our server fetches it for public email extraction.
  * Blocks non-HTTPS, credentials, IP literals, localhost, and internal domains.
  */
+function isPrivateIpAddress(address: string): boolean {
+  const lower = address.toLowerCase().trim();
+  if (!lower) return true;
+  if (lower.startsWith('::ffff:')) {
+    return isPrivateIpAddress(lower.slice(7));
+  }
+  const ipType = net.isIP(lower);
+  if (ipType === 4) {
+    const parts = lower.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (ipType === 6) {
+    if (lower === '::' || lower === '::1') return true;
+    if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('ff')) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+async function resolvesOnlyToPublicIps(hostname: string): Promise<boolean> {
+  try {
+    const records = await dns.lookup(hostname, { all: true, verbatim: true });
+    if (!records || records.length === 0) return false;
+    return records.every((rec) => !isPrivateIpAddress(rec.address));
+  } catch {
+    return false;
+  }
+}
+
 function safeFetchableHttpsUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -120,7 +160,7 @@ function safeFetchableHttpsUrl(raw: unknown): string | null {
     host.endsWith('.internal') ||
     host.endsWith('.local') ||
     host.endsWith('.arpa') ||
-    /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+    net.isIP(host) !== 0 ||
     host.includes(':')
   ) {
     return null;
@@ -229,6 +269,23 @@ function normalizeAsciiToken(s: string): string {
     .replace(/[^\p{L}\s]/gu, ' ');
 }
 
+function normalizeExcludeName(raw: string): string {
+  return normalizeAsciiToken(raw).replace(/\s+/g, ' ').trim();
+}
+
+function normalizeExcludeUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    const path = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+    return `${host}${path}`;
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
 function pickBestEmailFromText(text: string, personName: string, institution?: string): string {
   const candidates = collectCandidateEmails(text);
   if (candidates.length === 0) return '';
@@ -320,6 +377,15 @@ async function safeFetchPageResponse(rawUrl: string, timeoutMs = 5500): Promise<
   if (!currentUrl) return null;
 
   for (let hop = 0; hop <= 2; hop += 1) {
+    let parsedHop: URL;
+    try {
+      parsedHop = new URL(currentUrl);
+    } catch {
+      return null;
+    }
+    const isPublicDns = await resolvesOnlyToPublicIps(parsedHop.hostname);
+    if (!isPublicDns) return null;
+
     const res = await fetchWithTimeout(
       currentUrl,
       {
@@ -386,15 +452,22 @@ async function fetchPageForEmail(
  */
 export async function searchOpenAlexAuthors(
   topicQuery: string,
-  maxResults = 6
+  maxResults = 6,
+  excludeNames: string[] = [],
+  excludeUrls: string[] = []
 ): Promise<FreeSearchFinding[]> {
   const cleanTopic = topicQuery.trim();
   const searchTerm = cleanTopic || 'computational science simulation';
+  const excludedNameSet = new Set(excludeNames.map(normalizeExcludeName).filter(Boolean));
+  const excludedUrlSet = new Set(excludeUrls.map(normalizeExcludeUrl).filter(Boolean));
   const url = new URL('https://api.openalex.org/works');
   url.searchParams.set('search', searchTerm);
   url.searchParams.set('filter', 'from_publication_date:2023-01-01');
   url.searchParams.set('sort', 'cited_by_count:desc');
-  url.searchParams.set('per-page', String(Math.min(25, Math.max(12, maxResults * 4))));
+  url.searchParams.set(
+    'per-page',
+    String(Math.min(50, Math.max(15, maxResults * 4 + excludedNameSet.size)))
+  );
 
   try {
     const res = await fetchWithTimeout(
@@ -448,9 +521,8 @@ export async function searchOpenAlexAuthors(
         if (eduInst.type === 'company' && /google|microsoft|meta|openai|nvidia|amazon/i.test(eduInst.display_name)) {
           continue;
         }
-        const dedupeKey = authorName.toLowerCase();
-        if (seenAuthors.has(dedupeKey)) continue;
-        seenAuthors.add(dedupeKey);
+        const dedupeKey = normalizeExcludeName(authorName) || authorName.toLowerCase();
+        if (seenAuthors.has(dedupeKey) || excludedNameSet.has(dedupeKey)) continue;
 
         const paperUrl =
           safePublicUrl(work.primary_location?.landing_page_url) ||
@@ -459,6 +531,8 @@ export async function searchOpenAlexAuthors(
           safePublicUrl(a.author?.id) ||
           safePublicUrl(eduInst.homepage_url);
         if (!paperUrl) continue;
+        if (excludedUrlSet.has(normalizeExcludeUrl(paperUrl))) continue;
+        seenAuthors.add(dedupeKey);
 
         const topic = (work.primary_topic?.display_name || cleanTopic).trim();
         const paperTitle = (work.title || '').replace(/\s+/g, ' ').trim().slice(0, 140);
@@ -512,7 +586,7 @@ export async function searchDuckDuckGoHtml(
       7500
     );
     if (!res.ok) return [];
-    const html = await res.text();
+    const html = await readLimitedText(res, 600_000);
     const findings: FreeSearchFinding[] = [];
     const seenUrls = new Set<string>();
 
@@ -570,7 +644,7 @@ async function searchDuckDuckGoLite(
       6500
     );
     if (!res.ok) return [];
-    const html = await res.text();
+    const html = await readLimitedText(res, 450_000);
     const findings: FreeSearchFinding[] = [];
     const seenUrls = new Set<string>();
 
@@ -620,7 +694,7 @@ async function searchBingSnippets(
       6500
     );
     if (!res.ok) return [];
-    const html = await res.text();
+    const html = await readLimitedText(res, 600_000);
     const findings: FreeSearchFinding[] = [];
     const seenUrls = new Set<string>();
 
@@ -826,6 +900,39 @@ async function lookupEmailInGitHub(
  * 4. Top 4 ranked public HTTPS faculty/lab/contact/profile pages
  * Never guesses or extrapolates an email pattern.
  */
+// Short-TTL cache avoids hammering external search engines on repeated clicks for the same contact
+type EmailLookupResult = { email: string; sourceUrl: string; sourceTitle: string } | null;
+const emailLookupCache = new Map<string, { value: EmailLookupResult; expiresAt: number }>();
+const EMAIL_CACHE_HIT_TTL_MS = 15 * 60_000;
+const EMAIL_CACHE_MISS_TTL_MS = 5 * 60_000;
+
+function readEmailCache(key: string): { hit: true; value: EmailLookupResult } | { hit: false } {
+  const entry = emailLookupCache.get(key);
+  if (!entry) return { hit: false };
+  if (Date.now() >= entry.expiresAt) {
+    emailLookupCache.delete(key);
+    return { hit: false };
+  }
+  return { hit: true, value: entry.value };
+}
+
+function writeEmailCache(key: string, value: EmailLookupResult): void {
+  const now = Date.now();
+  if (emailLookupCache.size > 300) {
+    for (const [k, v] of emailLookupCache.entries()) {
+      if (now >= v.expiresAt) emailLookupCache.delete(k);
+    }
+    if (emailLookupCache.size > 300) {
+      const oldestKey = emailLookupCache.keys().next().value;
+      if (oldestKey) emailLookupCache.delete(oldestKey);
+    }
+  }
+  emailLookupCache.set(key, {
+    value,
+    expiresAt: now + (value ? EMAIL_CACHE_HIT_TTL_MS : EMAIL_CACHE_MISS_TTL_MS),
+  });
+}
+
 export async function lookupPublicEmailForPerson(params: {
   name: string;
   organization?: string;
@@ -835,6 +942,23 @@ export async function lookupPublicEmailForPerson(params: {
   const orgClean = (params.organization || '').replace(/\([^)]*\)/g, '').trim();
   const orgShort = orgClean.split(/\s+/).slice(0, 3).join(' ');
   if (!name) return null;
+
+  const cacheKey = `${name.toLowerCase()}|${orgClean.toLowerCase()}|${(params.sourceUrl || '').trim().toLowerCase()}`;
+  const cached = readEmailCache(cacheKey);
+  if (cached.hit) return cached.value;
+
+  const found = await lookupPublicEmailUncached({ name, orgClean, orgShort, sourceUrl: params.sourceUrl });
+  writeEmailCache(cacheKey, found);
+  return found;
+}
+
+async function lookupPublicEmailUncached(params: {
+  name: string;
+  orgClean: string;
+  orgShort: string;
+  sourceUrl?: string;
+}): Promise<EmailLookupResult> {
+  const { name, orgClean, orgShort } = params;
 
   // 1. Check saved source page directly AND Europe PMC + GitHub in parallel
   const [directPageEmail, epmcResult, ghResult] = await Promise.all([
@@ -970,9 +1094,14 @@ export async function runFreeLiveResearch(params: {
   academicQuery?: string;
   webQuery?: string;
   targetCount: number;
+  excludeNames?: string[];
+  excludeUrls?: string[];
 }): Promise<FreeSearchFinding[]> {
   const keywords = params.academicQuery?.trim() || extractSearchKeywords(params.prompt, 5);
   const academic = isAcademicPrompt(params.prompt);
+  const excludeNames = params.excludeNames ?? [];
+  const excludeUrls = params.excludeUrls ?? [];
+  const excludedUrlSet = new Set(excludeUrls.map(normalizeExcludeUrl).filter(Boolean));
   const ddgQuery =
     params.webQuery?.trim() ||
     (academic
@@ -981,9 +1110,14 @@ export async function runFreeLiveResearch(params: {
 
   const [openAlex, web] = await Promise.all([
     academic
-      ? searchOpenAlexAuthors(keywords || 'data analysis simulation', Math.max(4, params.targetCount))
+      ? searchOpenAlexAuthors(
+          keywords || 'data analysis simulation',
+          Math.max(4, params.targetCount),
+          excludeNames,
+          excludeUrls
+        )
       : Promise.resolve([]),
-    searchWebSnippets(ddgQuery, Math.max(6, params.targetCount + 2)),
+    searchWebSnippets(ddgQuery, Math.max(8, params.targetCount * 2 + 2)),
   ]);
 
   if (openAlex.length > 0) {
@@ -1008,13 +1142,15 @@ export async function runFreeLiveResearch(params: {
   const combined: FreeSearchFinding[] = [];
   const seen = new Set<string>();
   const push = (item: FreeSearchFinding) => {
-    if (!item.url || seen.has(item.url)) return;
-    seen.add(item.url);
+    if (!item.url) return;
+    const normUrl = normalizeExcludeUrl(item.url);
+    if (seen.has(normUrl) || (item.source === 'duckduckgo' && excludedUrlSet.has(normUrl))) return;
+    seen.add(normUrl);
     combined.push(item);
   };
 
   for (const item of openAlex) push(item);
   for (const item of web) push(item);
 
-  return combined.slice(0, Math.min(14, Math.max(8, params.targetCount * 3)));
+  return combined.slice(0, Math.min(16, Math.max(8, params.targetCount * 3)));
 }

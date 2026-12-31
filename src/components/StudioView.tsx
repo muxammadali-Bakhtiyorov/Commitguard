@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   BookmarkPlus,
@@ -36,6 +36,7 @@ import type {
 } from '../shared/types.ts';
 
 interface StudioViewProps {
+  existingLeads: OutreachLead[];
   profile: OutreachProfile;
   agentConfig: AgentConfig;
   gmailConnected: boolean;
@@ -54,6 +55,7 @@ interface StudioViewProps {
 type RunPhase = 'idle' | 'scouting' | 'writing' | 'done' | 'error';
 
 export const StudioView: React.FC<StudioViewProps> = ({
+  existingLeads,
   profile,
   agentConfig,
   gmailConnected,
@@ -96,6 +98,28 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const [memoryProposal, setMemoryProposal] = useState<ProfileUpdateProposal | null>(null);
   const [memorySavedNotice, setMemorySavedNotice] = useState(false);
+
+  const isRunning = runPhase === 'scouting' || runPhase === 'writing';
+
+  // Keep Studio result cards in sync with edits, Gmail drafts, or sends done in Contacts
+  useEffect(() => {
+    if (isRunning) return;
+    setResults((prev) => {
+      if (prev.length === 0) return prev;
+      const byId = new Map(existingLeads.map((item) => [item.leadId, item]));
+      let changed = false;
+      const next = prev.map((local) => {
+        const live = byId.get(local.leadId);
+        if (!live) return local;
+        if (live.updatedAt !== local.updatedAt || live.status !== local.status) {
+          changed = true;
+          return live;
+        }
+        return local;
+      });
+      return changed ? next : prev;
+    });
+  }, [existingLeads, isRunning]);
 
   const filledFields = useMemo(
     () =>
@@ -198,6 +222,17 @@ export const StudioView: React.FC<StudioViewProps> = ({
     const scoutModel = agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.scoutModel;
     const writerModel = agentConfig.mode === 'single' ? agentConfig.primaryModel : agentConfig.writerModel;
 
+    const existingMap = new Map(existingLeads.map((item) => [item.leadId, item]));
+    const excludeNames = Array.from(
+      new Set(existingLeads.map((l) => l.name.trim()).filter(Boolean))
+    ).slice(0, 150);
+    const excludeEmails = Array.from(
+      new Set(existingLeads.map((l) => l.email.trim().toLowerCase()).filter(Boolean))
+    ).slice(0, 150);
+    const excludeUrls = Array.from(
+      new Set(existingLeads.map((l) => l.sourceUrl.trim()).filter(Boolean))
+    ).slice(0, 150);
+
     try {
       const response = await authedAiFetch('/api/v1/outreach/run', {
         method: 'POST',
@@ -211,6 +246,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
           includeSignature: agentConfig.autoIncludeSignature,
           profile,
           campaignId,
+          excludeNames,
+          excludeEmails,
+          excludeUrls,
         }),
       });
 
@@ -314,7 +352,15 @@ export const StudioView: React.FC<StudioViewProps> = ({
           }
           if (!receivedTerminalError) {
             setRunPhase('done');
-            if (finalLeads.length > 0 && draftedCount < finalLeads.length) {
+            if (finalLeads.length === 0) {
+              setStatusMessage(
+                tr(lang, {
+                  en: 'No new contacts found — matching people are already in your Contacts.',
+                  ru: 'Новых контактов не найдено — подходящие люди уже есть в разделе «Контакты».',
+                  uz: 'Yangi kontaktlar topilmadi — mos odamlar allaqachon «Kontaktlar» bo‘limida bor.',
+                })
+              );
+            } else if (draftedCount < finalLeads.length) {
               setStatusMessage(
                 tr(lang, {
                   en: `Found ${finalLeads.length} contact${finalLeads.length === 1 ? '' : 's'}, drafted ${draftedCount}/${finalLeads.length} email${draftedCount === 1 ? '' : 's'}.`,
@@ -325,9 +371,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
             } else {
               setStatusMessage(
                 tr(lang, {
-                  en: `Finished: ${finalLeads.length} contact${finalLeads.length === 1 ? '' : 's'} saved to your queue.`,
-                  ru: `Готово: ${finalLeads.length} конт. добавлено в очередь.`,
-                  uz: `Tayyor: ${finalLeads.length} ta kontakt navbatga qo‘shildi.`,
+                  en: `Finished: ${finalLeads.length} new contact${finalLeads.length === 1 ? '' : 's'} saved to your queue.`,
+                  ru: `Готово: ${finalLeads.length} новых конт. добавлено в очередь.`,
+                  uz: `Tayyor: ${finalLeads.length} ta yangi kontakt navbatga qo‘shildi.`,
                 })
               );
             }
@@ -348,6 +394,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
       if (buffer.trim()) processBlock(buffer);
 
       if (!receivedTerminalError && collectedLeads.length > 0) {
+        const leadsToSave = collectedLeads.filter((lead) => {
+          const prev = existingMap.get(lead.leadId);
+          return !prev || (prev.status !== 'sent' && prev.status !== 'replied' && prev.status !== 'gmail_draft');
+        });
         await onSaveCampaign({
           campaignId,
           prompt: cleanPrompt,
@@ -355,9 +405,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
           mode: agentConfig.mode,
           scoutModel,
           writerModel,
-          leadCount: collectedLeads.length,
+          leadCount: leadsToSave.length,
         });
-        await Promise.all(collectedLeads.map((lead) => onSaveLead(lead)));
+        await Promise.all(leadsToSave.map((lead) => onSaveLead(lead)));
       }
     } catch (err) {
       setRunPhase('error');
@@ -558,7 +608,16 @@ export const StudioView: React.FC<StudioViewProps> = ({
     }
   };
 
-  const isRunning = runPhase === 'scouting' || runPhase === 'writing';
+  const handleClearResults = () => {
+    setResults([]);
+    setCitations([]);
+    setCampaignSummary('');
+    setFallbackNotice('');
+    setErrorMessage(null);
+    setStatusMessage('');
+    setRunPhase('idle');
+    setProgressCounts({ drafted: 0, total: 0 });
+  };
 
   return (
     <main className="mx-auto max-w-5xl px-4 pt-6 pb-24 sm:px-6 sm:pt-8 md:pb-14">
@@ -894,13 +953,22 @@ export const StudioView: React.FC<StudioViewProps> = ({
       {/* Generated Email Cards */}
       {results.length > 0 && (
         <section className="mt-7 space-y-5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="text-lg font-bold text-slate-950">
               {tr(lang, { en: 'Generated Outreach', ru: 'Подготовленные письма', uz: 'Tayyorlangan xatlar' })}{' '}
               <span className="font-mono text-sm font-medium text-slate-400 tabular-nums">
                 {results.length}
               </span>
             </h2>
+            {!isRunning && (
+              <button
+                type="button"
+                onClick={handleClearResults}
+                className="text-xs font-medium text-slate-500 transition-colors hover:text-slate-900"
+              >
+                {tr(lang, { en: 'Clear results', ru: 'Очистить', uz: 'Tozalash' })}
+              </button>
+            )}
           </div>
 
           {results.map((lead) => {
@@ -916,7 +984,24 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 {/* Lead header */}
                 <div className="flex flex-col gap-2 border-b border-slate-100 px-4 py-4 sm:flex-row sm:items-start sm:justify-between sm:px-5">
                   <div className="min-w-0">
-                    <h3 className="text-base font-bold text-slate-950">{lead.name}</h3>
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <h3 className="text-base font-bold text-slate-950">{lead.name}</h3>
+                      {lead.status === 'sent' && (
+                        <span className="text-[11px] font-semibold text-emerald-700">
+                          {tr(lang, { en: 'Sent', ru: 'Отправлено', uz: 'Yuborilgan' })}
+                        </span>
+                      )}
+                      {lead.status === 'replied' && (
+                        <span className="text-[11px] font-semibold text-blue-700">
+                          {tr(lang, { en: 'Replied', ru: 'Есть ответ', uz: 'Javob keldi' })}
+                        </span>
+                      )}
+                      {lead.status === 'gmail_draft' && (
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          {tr(lang, { en: 'In Gmail', ru: 'В Gmail', uz: 'Gmailda' })}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-slate-600">
                       {[lead.role, lead.organization].filter(Boolean).join(' · ') ||
                         tr(lang, { en: 'Contact', ru: 'Контакт', uz: 'Kontakt' })}

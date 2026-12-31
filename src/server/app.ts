@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import {
+  type AuthenticatedRequest,
   extractUserApiKeys,
   redactApiKeysFromText,
   requireFirebaseAuth,
@@ -48,6 +50,20 @@ import type {
 } from '../shared/types.ts';
 
 export const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Baseline browser security headers (intentionally omits X-Frame-Options for embedded preview)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
+});
+
 const standardJsonParser = express.json({ limit: '1mb' });
 const pdfJsonParser = express.json({ limit: '12mb' });
 app.use((req, res, next) => {
@@ -56,6 +72,44 @@ app.use((req, res, next) => {
   }
   return standardJsonParser(req, res, next);
 });
+
+// Bounded in-memory sliding-window rate limiter keyed by verified user ID (fallback: IP)
+const rateBuckets = new Map<string, number[]>();
+function createRateLimiter(bucketName: string, maxRequests: number, windowMs: number) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    const actor = req.caller?.uid || req.ip || 'unknown';
+    const key = `${bucketName}:${actor}`;
+    const cutoff = now - windowMs;
+    const recent = (rateBuckets.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= maxRequests) {
+      const oldest = recent[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfterSec}s and try again.`,
+      });
+    }
+    recent.push(now);
+    rateBuckets.set(key, recent);
+    if (rateBuckets.size > 500) {
+      for (const [k, list] of rateBuckets.entries()) {
+        if (list.length === 0 || list[list.length - 1] <= cutoff) {
+          rateBuckets.delete(k);
+        }
+      }
+    }
+    return next();
+  };
+}
+type Response = express.Response;
+type NextFunction = express.NextFunction;
+
+const limitAiHeavy = createRateLimiter('ai_heavy', 12, 60_000);
+const limitAiStandard = createRateLimiter('ai_std', 24, 60_000);
+const limitLookup = createRateLimiter('lookup', 40, 60_000);
+const limitKeyTest = createRateLimiter('key_test', 15, 60_000);
+const limitLight = createRateLimiter('light', 60, 60_000);
 
 function resolveLang(raw: unknown): AppLang {
   if (raw === 'ru') return 'ru';
@@ -89,6 +143,23 @@ function userKeySecrets(userKeys: ReturnType<typeof extractUserApiKeys>): Array<
   ];
 }
 
+function sanitizeExcludeList(raw: unknown, maxItems = 150, maxLen = 200): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, maxLen);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'commitguard' });
@@ -108,7 +179,7 @@ const VALID_KEY_SLOTS = new Set<ApiKeySlotId>([
   'groq',
   'custom',
 ]);
-app.post('/api/v1/keys/test', requireFirebaseAuth, async (req, res) => {
+app.post('/api/v1/keys/test', requireFirebaseAuth, limitKeyTest, async (req, res) => {
   const body = (req.body ?? {}) as { slot?: ApiKeySlotId; lang?: AppLang };
   const lang = resolveLang(body.lang);
   const slot = body.slot;
@@ -133,7 +204,7 @@ app.post('/api/v1/keys/test', requireFirebaseAuth, async (req, res) => {
 });
 
 // Free, zero-AI-token public email lookup from live web snippets
-app.post('/api/v1/contacts/find-email', requireFirebaseAuth, async (req, res) => {
+app.post('/api/v1/contacts/find-email', requireFirebaseAuth, limitLookup, async (req, res) => {
   const body = (req.body ?? {}) as { name?: string; organization?: string; sourceUrl?: string };
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 140) : '';
   const organization = typeof body.organization === 'string' ? body.organization.trim().slice(0, 160) : '';
@@ -154,7 +225,7 @@ app.post('/api/v1/contacts/find-email', requireFirebaseAuth, async (req, res) =>
 });
 
 // Full proactive outreach pipeline (SSE streaming: Scout AI -> Writer AI)
-app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
+app.post('/api/v1/outreach/run', requireFirebaseAuth, limitAiHeavy, async (req, res) => {
   const userKeys = extractUserApiKeys(req);
   const body = (req.body ?? {}) as {
     prompt?: string;
@@ -166,10 +237,13 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
     includeSignature?: boolean;
     profile?: Partial<OutreachProfile>;
     campaignId?: string;
+    excludeNames?: string[];
+    excludeEmails?: string[];
+    excludeUrls?: string[];
   };
 
   const lang = resolveLang(body.lang);
-  const prompt = (body.prompt ?? '').trim();
+  const prompt = (typeof body.prompt === 'string' ? body.prompt : '').trim().slice(0, 1500);
   if (!prompt) {
     return res.status(400).json({
       error:
@@ -235,6 +309,9 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
       lang,
       campaignId,
       userKeys,
+      excludeNames: sanitizeExcludeList(body.excludeNames, 150, 140),
+      excludeEmails: sanitizeExcludeList(body.excludeEmails, 150, 200),
+      excludeUrls: sanitizeExcludeList(body.excludeUrls, 150, 400),
     });
 
     sendSse('scout_results', {
@@ -466,7 +543,7 @@ app.post('/api/v1/outreach/run', requireFirebaseAuth, async (req, res) => {
 });
 
 // Scout-only search endpoint
-app.post('/api/v1/outreach/scout', requireFirebaseAuth, async (req, res) => {
+app.post('/api/v1/outreach/scout', requireFirebaseAuth, limitAiHeavy, async (req, res) => {
   const userKeys = extractUserApiKeys(req);
   const body = (req.body ?? {}) as {
     prompt?: string;
@@ -475,9 +552,12 @@ app.post('/api/v1/outreach/scout', requireFirebaseAuth, async (req, res) => {
     lang?: AppLang;
     profile?: Partial<OutreachProfile>;
     campaignId?: string;
+    excludeNames?: string[];
+    excludeEmails?: string[];
+    excludeUrls?: string[];
   };
   const lang = resolveLang(body.lang);
-  const prompt = (body.prompt ?? '').trim();
+  const prompt = (typeof body.prompt === 'string' ? body.prompt : '').trim().slice(0, 1500);
   if (!prompt) {
     return res.status(400).json({
       error:
@@ -498,6 +578,9 @@ app.post('/api/v1/outreach/scout', requireFirebaseAuth, async (req, res) => {
       lang,
       campaignId: body.campaignId,
       userKeys,
+      excludeNames: sanitizeExcludeList(body.excludeNames, 150, 140),
+      excludeEmails: sanitizeExcludeList(body.excludeEmails, 150, 200),
+      excludeUrls: sanitizeExcludeList(body.excludeUrls, 150, 400),
     });
     return res.json(result);
   } catch (err) {
@@ -520,7 +603,7 @@ app.post('/api/v1/outreach/scout', requireFirebaseAuth, async (req, res) => {
 });
 
 // Writer single draft / regenerate endpoint
-app.post('/api/v1/outreach/write', requireFirebaseAuth, async (req, res) => {
+app.post('/api/v1/outreach/write', requireFirebaseAuth, limitAiStandard, async (req, res) => {
   const userKeys = extractUserApiKeys(req);
   const body = (req.body ?? {}) as {
     lead?: Partial<OutreachLead>;
@@ -533,7 +616,8 @@ app.post('/api/v1/outreach/write', requireFirebaseAuth, async (req, res) => {
   };
   const lang = resolveLang(body.lang);
 
-  if (!body.lead?.name?.trim()) {
+  const leadName = typeof body.lead?.name === 'string' ? body.lead.name.trim().slice(0, 140) : '';
+  if (!leadName) {
     return res.status(400).json({
       error:
         lang === 'ru'
@@ -547,20 +631,35 @@ app.post('/api/v1/outreach/write', requireFirebaseAuth, async (req, res) => {
   try {
     const draft = await runWriterDraft({
       lead: {
-        name: body.lead.name.trim(),
-        role: body.lead.role?.trim() || '',
-        organization: body.lead.organization?.trim() || '',
-        email: body.lead.email?.trim() || '',
-        focusArea: body.lead.focusArea?.trim() || '',
-        matchReason: body.lead.matchReason?.trim() || '',
-        sourceUrl: body.lead.sourceUrl?.trim() || '',
+        name: leadName,
+        role: typeof body.lead?.role === 'string' ? body.lead.role.trim().slice(0, 160) : '',
+        organization:
+          typeof body.lead?.organization === 'string'
+            ? body.lead.organization.trim().slice(0, 160)
+            : '',
+        email: typeof body.lead?.email === 'string' ? body.lead.email.trim().slice(0, 200) : '',
+        focusArea:
+          typeof body.lead?.focusArea === 'string'
+            ? body.lead.focusArea.trim().slice(0, 400)
+            : '',
+        matchReason:
+          typeof body.lead?.matchReason === 'string'
+            ? body.lead.matchReason.trim().slice(0, 600)
+            : '',
+        sourceUrl:
+          typeof body.lead?.sourceUrl === 'string'
+            ? body.lead.sourceUrl.trim().slice(0, 500)
+            : '',
       },
       campaignGoal:
-        body.campaignGoal?.trim() ||
+        (typeof body.campaignGoal === 'string' ? body.campaignGoal.trim().slice(0, 1500) : '') ||
         'Introduce myself based on my profile and explore a meaningful collaboration or opportunity.',
       profile: body.profile,
       model: normalizeModel(body.model, 'gemini-4-hydrogen'),
-      customInstruction: body.customInstruction,
+      customInstruction:
+        typeof body.customInstruction === 'string'
+          ? body.customInstruction.trim().slice(0, 500)
+          : undefined,
       includeSignature: body.includeSignature !== false,
       lang,
       userKeys,
@@ -586,7 +685,7 @@ app.post('/api/v1/outreach/write', requireFirebaseAuth, async (req, res) => {
 });
 
 // Writer batch drafting endpoint for saved contacts (one AI call with automatic sequential fallback)
-app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, async (req, res) => {
+app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, limitAiHeavy, async (req, res) => {
   const userKeys = extractUserApiKeys(req);
   const body = (req.body ?? {}) as {
     leads?: OutreachLead[];
@@ -600,7 +699,18 @@ app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, async (req, res) =
   const rawLeads = Array.isArray(body.leads) ? body.leads : [];
   const validLeads = rawLeads
     .filter((l): l is OutreachLead => Boolean(l && typeof l.leadId === 'string' && l.leadId.trim() && typeof l.name === 'string' && l.name.trim()))
-    .slice(0, 12);
+    .slice(0, 12)
+    .map((l) => ({
+      ...l,
+      leadId: l.leadId.trim().slice(0, 64),
+      name: l.name.trim().slice(0, 140),
+      role: typeof l.role === 'string' ? l.role.trim().slice(0, 160) : '',
+      organization: typeof l.organization === 'string' ? l.organization.trim().slice(0, 160) : '',
+      email: typeof l.email === 'string' ? l.email.trim().slice(0, 200) : '',
+      focusArea: typeof l.focusArea === 'string' ? l.focusArea.trim().slice(0, 400) : '',
+      matchReason: typeof l.matchReason === 'string' ? l.matchReason.trim().slice(0, 600) : '',
+      sourceUrl: typeof l.sourceUrl === 'string' ? l.sourceUrl.trim().slice(0, 500) : '',
+    }));
 
   if (validLeads.length === 0) {
     return res.status(400).json({
@@ -614,7 +724,7 @@ app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, async (req, res) =
   }
 
   const campaignGoal =
-    body.campaignGoal?.trim() ||
+    (typeof body.campaignGoal === 'string' ? body.campaignGoal.trim().slice(0, 1500) : '') ||
     'Introduce myself based on my profile and explore a meaningful collaboration or opportunity.';
   const writerModel = normalizeModel(body.model, 'gemini-4-hydrogen');
   const includeSignature = body.includeSignature !== false;
@@ -717,7 +827,7 @@ app.post('/api/v1/outreach/write-batch', requireFirebaseAuth, async (req, res) =
 });
 
 // Chat-to-Profile endpoint (returns structured diff proposal)
-app.post('/api/v1/profile/chat', requireFirebaseAuth, async (req, res) => {
+app.post('/api/v1/profile/chat', requireFirebaseAuth, limitAiStandard, async (req, res) => {
   const userKeys = extractUserApiKeys(req);
   const startedAt = Date.now();
   const body = (req.body ?? {}) as {
@@ -727,7 +837,7 @@ app.post('/api/v1/profile/chat', requireFirebaseAuth, async (req, res) => {
     lang?: AppLang;
   };
   const lang = resolveLang(body.lang);
-  const message = (body.message ?? '').trim();
+  const message = (typeof body.message === 'string' ? body.message : '').trim().slice(0, 2000);
   const requestedModel = normalizeModel(body.model, 'gemini-helium');
 
   if (!message) {
@@ -778,7 +888,7 @@ app.post('/api/v1/profile/chat', requireFirebaseAuth, async (req, res) => {
 });
 
 // PDF-to-Profile endpoint (stateless base64 PDF extraction via Gemini Interactions API)
-app.post('/api/v1/profile/import-pdf', requireFirebaseAuth, async (req, res) => {
+app.post('/api/v1/profile/import-pdf', requireFirebaseAuth, limitAiHeavy, async (req, res) => {
   const userKeys = extractUserApiKeys(req);
   const startedAt = Date.now();
   const body = (req.body ?? {}) as {
@@ -843,17 +953,17 @@ app.post('/api/v1/profile/import-pdf', requireFirebaseAuth, async (req, res) => 
 });
 
 // Deterministic Slop Gate Preview
-app.post('/api/v1/slop-check', (req, res) => {
-  const { text } = req.body as { text?: string };
+app.post('/api/v1/slop-check', limitLight, (req, res) => {
+  const { text } = (req.body ?? {}) as { text?: string };
   if (typeof text !== 'string') {
     return res.status(400).json({ error: 'text string is required.' });
   }
-  const result = runDeterministicSlopGate(text);
+  const result = runDeterministicSlopGate(text.slice(0, 10_000));
   return res.json(result);
 });
 
-// Legacy routes kept for compatibility
-app.get('/api/bootstrap', (req, res) => {
+// Legacy routes kept for compatibility — protected with verified Firebase auth & rate limits
+app.get('/api/bootstrap', requireFirebaseAuth, limitLight, (req, res) => {
   const lang = resolveLang(req.query.lang);
   res.json({
     policies: getPoliciesStore(lang),
@@ -881,8 +991,8 @@ function parseDraftBody(reqBody: unknown) {
     products?: ProductItem[];
   };
   const lang = resolveLang(body.lang);
-  const threadContext = (body.threadContext ?? '').trim();
-  const rawIntent = (body.userIntent ?? '').trim();
+  const threadContext = (typeof body.threadContext === 'string' ? body.threadContext : '').trim().slice(0, 4000);
+  const rawIntent = (typeof body.userIntent === 'string' ? body.userIntent : '').trim().slice(0, 1200);
   if (!rawIntent && !threadContext) {
     return { ok: false as const, lang, error: 'Prompt or context is required.' };
   }
@@ -897,26 +1007,33 @@ function parseDraftBody(reqBody: unknown) {
       batch: Boolean(body.batch),
       threadContext,
       userIntent: rawIntent || 'Answer directly using workspace context.',
-      userId: body.userId,
+      userId: typeof body.userId === 'string' ? body.userId.slice(0, 128) : undefined,
       businessProfile: body.businessProfile,
-      policies: Array.isArray(body.policies) ? body.policies : undefined,
-      tasks: Array.isArray(body.tasks) ? body.tasks : undefined,
-      products: Array.isArray(body.products) ? body.products : undefined,
+      policies: Array.isArray(body.policies) ? body.policies.slice(0, 30) : undefined,
+      tasks: Array.isArray(body.tasks) ? body.tasks.slice(0, 40) : undefined,
+      products: Array.isArray(body.products) ? body.products.slice(0, 40) : undefined,
     },
   };
 }
 
-app.post('/api/v1/draft', async (req, res) => {
+app.post('/api/v1/draft', requireFirebaseAuth, limitAiHeavy, async (req: AuthenticatedRequest, res) => {
   const parsed = parseDraftBody(req.body);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   try {
-    return res.json(await runCommitGuardPipeline(parsed.params));
+    return res.json(
+      await runCommitGuardPipeline({
+        ...parsed.params,
+        userId: req.caller?.uid || parsed.params.userId,
+      })
+    );
   } catch (err) {
-    return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed.' });
+    return res.status(500).json({
+      error: localizedError(err, parsed.lang, 'Failed to generate draft.', 'Не удалось создать черновик.', 'Qoralama yaratib bo‘lmadi.'),
+    });
   }
 });
 
-app.post('/api/v1/draft/stream', async (req, res) => {
+app.post('/api/v1/draft/stream', requireFirebaseAuth, limitAiHeavy, async (req: AuthenticatedRequest, res) => {
   const parsed = parseDraftBody(req.body);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -934,86 +1051,138 @@ app.post('/api/v1/draft/stream', async (req, res) => {
     (res as unknown as { flush?: () => void }).flush?.();
   };
   try {
-    const payload = await runCommitGuardPipelineStream(parsed.params, {
-      onStage: (stageEvent) => sendSse('stage', stageEvent),
-      onPreview: (preview) => sendSse('preview', preview),
-    });
+    const payload = await runCommitGuardPipelineStream(
+      {
+        ...parsed.params,
+        userId: req.caller?.uid || parsed.params.userId,
+      },
+      {
+        onStage: (stageEvent) => sendSse('stage', stageEvent),
+        onPreview: (preview) => sendSse('preview', preview),
+      }
+    );
     sendSse('done', payload);
   } catch (err) {
-    sendSse('error', { error: err instanceof Error ? err.message : 'Failed.' });
+    sendSse('error', {
+      error: localizedError(err, parsed.lang, 'Failed to generate draft.', 'Не удалось создать черновик.', 'Qoralama yaratib bo‘lmadi.'),
+    });
   } finally {
     if (!res.writableEnded) res.end();
   }
 });
 
-app.post('/api/v1/approve', (req, res) => {
-  const { draft_id, approved_by, manager_signer, edited_reply, override_contradiction } = req.body as {
+app.post('/api/v1/approve', requireFirebaseAuth, limitLight, (req: AuthenticatedRequest, res) => {
+  const { draft_id, approved_by, manager_signer, edited_reply, override_contradiction } = (req.body ?? {}) as {
     draft_id?: string;
     approved_by?: string;
     manager_signer?: string;
     edited_reply?: string;
     override_contradiction?: boolean;
   };
-  if (!draft_id) return res.status(400).json({ error: 'draft_id is required.' });
-  const entry = auditLedgerStore.find((item) => item.draft_id === draft_id);
+  if (typeof draft_id !== 'string' || !draft_id.trim()) {
+    return res.status(400).json({ error: 'draft_id is required.' });
+  }
+  const entry = auditLedgerStore.find((item) => item.draft_id === draft_id.trim());
   if (!entry) return res.status(404).json({ error: 'Draft not found.' });
+  if (entry.user_id && req.caller?.uid && entry.user_id !== req.caller.uid && entry.user_id !== 'operator@studio.internal') {
+    return res.status(403).json({ error: 'You cannot modify another user draft.' });
+  }
   if (entry.judge_verdict === 'CONTRADICTION' && !override_contradiction) {
     return res.status(409).json({ error: 'Resolve policy conflict before approving reply.' });
   }
-  const pending = pendingDraftStore.get(draft_id);
-  if (pending?.requires_manager_signoff && !manager_signer?.trim()) {
+  const pending = pendingDraftStore.get(entry.draft_id);
+  const cleanSigner = typeof manager_signer === 'string' ? manager_signer.trim().slice(0, 120) : '';
+  if (pending?.requires_manager_signoff && !cleanSigner) {
     return res.status(409).json({ error: 'Approver name is required for this commitment.' });
   }
   if (typeof edited_reply === 'string' && edited_reply.trim()) {
-    const recheck = runDeterministicSlopGate(edited_reply);
+    const recheck = runDeterministicSlopGate(edited_reply.slice(0, 5000));
     entry.final_reply = recheck.cleanedText;
     entry.word_count = recheck.metrics.wordCount;
   }
-  entry.approval_status = manager_signer?.trim() ? 'MANAGER_SIGNED' : 'APPROVED';
-  entry.approved_by = approved_by?.trim() || 'operator@studio.internal';
-  entry.manager_signer = manager_signer?.trim() || null;
+  entry.approval_status = cleanSigner ? 'MANAGER_SIGNED' : 'APPROVED';
+  entry.approved_by =
+    req.caller?.email ||
+    (typeof approved_by === 'string' && approved_by.trim() ? approved_by.trim().slice(0, 200) : '') ||
+    'authenticated-user';
+  entry.manager_signer = cleanSigner || null;
   entry.approved_at = new Date().toISOString();
   if (pending) pending.assembled_reply = entry.final_reply;
   return res.json({ ok: true, auditEntry: entry });
 });
 
-app.post('/api/v1/policies', (req, res) => {
-  const body = req.body as Partial<PolicyDocument>;
-  if (!body.policy_id || !body.title || !body.content) {
+app.post('/api/v1/policies', requireFirebaseAuth, limitLight, (req, res) => {
+  const body = (req.body ?? {}) as Partial<PolicyDocument>;
+  const policyId = typeof body.policy_id === 'string' ? body.policy_id.trim().toUpperCase().slice(0, 64) : '';
+  const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+  const content = typeof body.content === 'string' ? body.content.trim().slice(0, 2000) : '';
+  if (!policyId || !title || !content) {
     return res.status(400).json({ error: 'policy_id, title, and content are required.' });
   }
-  const existingIdx = policiesStore.findIndex((p) => p.policy_id === body.policy_id);
+  const allowedCats = new Set(['rate_card', 'refund', 'sla', 'scope']);
+  const category = allowedCats.has(String(body.category)) ? (body.category as PolicyDocument['category']) : 'scope';
+  const existingIdx = policiesStore.findIndex((p) => p.policy_id === policyId);
   const nextDoc: PolicyDocument = {
-    policy_id: body.policy_id.trim().toUpperCase(),
-    title: body.title.trim(),
-    section_title: body.section_title?.trim() || 'Policy Terms',
-    version: body.version?.trim() || 'v1',
-    owner: body.owner?.trim() || 'Owner',
-    effective_date: body.effective_date || new Date().toISOString().slice(0, 10),
-    category: body.category ?? 'scope',
-    content: body.content.trim(),
+    policy_id: policyId,
+    title,
+    section_title:
+      typeof body.section_title === 'string' && body.section_title.trim()
+        ? body.section_title.trim().slice(0, 120)
+        : 'Policy Terms',
+    version:
+      typeof body.version === 'string' && body.version.trim()
+        ? body.version.trim().slice(0, 32)
+        : 'v1',
+    owner:
+      typeof body.owner === 'string' && body.owner.trim()
+        ? body.owner.trim().slice(0, 120)
+        : 'Owner',
+    effective_date:
+      typeof body.effective_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.effective_date)
+        ? body.effective_date
+        : new Date().toISOString().slice(0, 10),
+    category,
+    content,
   };
   if (existingIdx >= 0) policiesStore[existingIdx] = nextDoc;
   else policiesStore.unshift(nextDoc);
   return res.json({ policy: nextDoc, policies: policiesStore });
 });
 
-app.delete('/api/v1/policies/:id', (req, res) => {
-  const id = req.params.id.trim().toUpperCase();
+app.delete('/api/v1/policies/:id', requireFirebaseAuth, limitLight, (req, res) => {
+  const id = String(req.params.id || '').trim().toUpperCase().slice(0, 64);
   const idx = policiesStore.findIndex((p) => p.policy_id === id);
   if (idx >= 0) policiesStore.splice(idx, 1);
   return res.json({ policies: policiesStore });
 });
 
-app.post('/api/v1/webhooks/pm', (req, res) => {
-  const { task_id, approved_due_date, status } = req.body as {
+function verifyWebhookSecret(req: express.Request): boolean {
+  const expected = process.env.PM_WEBHOOK_SECRET?.trim();
+  if (!expected) return false;
+  const provided = String(req.headers['x-webhook-secret'] || '').trim();
+  if (!provided || provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+}
+
+app.post('/api/v1/webhooks/pm', limitLight, (req, res, next) => {
+  if (verifyWebhookSecret(req)) {
+    return next();
+  }
+  return requireFirebaseAuth(req as AuthenticatedRequest, res, next);
+}, (req, res) => {
+  const { task_id, approved_due_date, status } = (req.body ?? {}) as {
     task_id?: string;
     approved_due_date?: string;
     status?: ProjectStatus | 'In Progress' | 'Scheduled' | 'Blocked' | 'Review';
   };
-  const task = pmTasksStore.find((t) => t.task_id === task_id);
+  if (typeof task_id !== 'string' || !task_id.trim()) {
+    return res.status(400).json({ error: 'task_id is required.' });
+  }
+  const task = pmTasksStore.find((t) => t.task_id === task_id.trim());
   if (!task) return res.status(404).json({ error: 'Project task not found.' });
-  if (approved_due_date) task.approved_due_date = approved_due_date;
+  if (typeof approved_due_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(approved_due_date)) {
+    task.approved_due_date = approved_due_date;
+  }
   if (status) {
     task.status = status === 'Pending' || status === 'Working' || status === 'Done' ? status : status === 'Scheduled' ? 'Pending' : 'Working';
   }
