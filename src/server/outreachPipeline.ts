@@ -59,8 +59,8 @@ const serverClientCache = new Map<string, GoogleGenAI>();
 const endpointCooldowns = new Map<string, number>();
 const apiKeyCooldowns = new Map<string, number>();
 const MAX_FALLBACK_ATTEMPTS = 12;
-const COOLDOWN_TRANSIENT_MS = 60_000; // 60s for transient 429 / 5xx / timeouts
-const COOLDOWN_HARD_MS = 300_000; // 5m for 401 / 403 / 404 / billing-quota exhaustion
+const COOLDOWN_TRANSIENT_MS = 30_000; // 30s for transient 429 / 5xx / timeouts
+const COOLDOWN_HARD_MS = 120_000; // 2m for 401 / 402 / 404 / billing-quota exhaustion
 
 export type FallbackKeySource =
   | 'user_scout'
@@ -156,22 +156,19 @@ function isInCooldown(candidate: FallbackCandidate): boolean {
 
 function isKeyWideFailure(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
-  if (status === 401 || status === 402 || status === 403) return true;
+  if (status === 401 || status === 402) return true;
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
-    msg.includes('401') ||
-    msg.includes('402') ||
-    msg.includes('403') ||
     msg.includes('api_key_invalid') ||
     msg.includes('invalid api key') ||
+    msg.includes('api key not valid') ||
+    msg.includes('incorrect api key') ||
     msg.includes('unauthorized') ||
-    msg.includes('permission_denied') ||
     msg.includes('exceeded your current quota') ||
     msg.includes('check your plan and billing') ||
     msg.includes('insufficient_quota') ||
     msg.includes('insufficient credits') ||
-    msg.includes('payment required') ||
-    msg.includes('billing')
+    msg.includes('payment required')
   );
 }
 
@@ -182,7 +179,6 @@ function recordCooldown(candidate: FallbackCandidate, err: unknown): void {
   const isHard =
     keyWide ||
     status === 404 ||
-    msg.includes('404') ||
     msg.includes('model_not_found') ||
     msg.includes('decommissioned');
 
@@ -202,6 +198,24 @@ function recordCooldown(candidate: FallbackCandidate, err: unknown): void {
   if (keyWide) {
     apiKeyCooldowns.set(keyOnlyHash(candidate.provider, candidate.apiKey), now + COOLDOWN_HARD_MS);
   }
+}
+
+/**
+ * When all candidates are currently in cooldown, pick up to one representative
+ * candidate per distinct (provider, keySource) so fallback never locks out
+ * healthy alternate providers (e.g. Groq / OpenRouter / Custom) behind Gemini.
+ */
+function buildProbeQueue(candidates: FallbackCandidate[]): FallbackCandidate[] {
+  const seenBuckets = new Set<string>();
+  const probes: FallbackCandidate[] = [];
+  for (const c of candidates) {
+    const bucket = `${c.provider}:${c.keySource}`;
+    if (seenBuckets.has(bucket)) continue;
+    seenBuckets.add(bucket);
+    probes.push(c);
+    if (probes.length >= MAX_FALLBACK_ATTEMPTS) break;
+  }
+  return probes;
 }
 
 function labelKeySource(source: FallbackKeySource): string {
@@ -229,36 +243,57 @@ function labelKeySource(source: FallbackKeySource): string {
   }
 }
 
-function shortFailReason(err: unknown): string {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  if (msg.includes('exceeded your current quota') || msg.includes('insufficient_quota') || msg.includes('billing')) {
+function shortFailReason(err: unknown, secrets: Array<string | undefined> = []): string {
+  const status = (err as { status?: number })?.status;
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const msg = rawMsg.toLowerCase();
+  if (msg.includes('exceeded your current quota') || msg.includes('insufficient_quota') || msg.includes('billing') || msg.includes('quota')) {
     return 'quota exceeded';
   }
-  if (msg.includes('402') || msg.includes('insufficient credits') || msg.includes('payment required')) {
+  if (status === 402 || msg.includes('insufficient credits') || msg.includes('payment required')) {
     return 'no credits';
   }
-  if (msg.includes('429') || msg.includes('rate limit') || msg.includes('resource_exhausted')) {
+  if (status === 429 || msg.includes('rate limit') || msg.includes('resource_exhausted')) {
     return 'rate limited';
   }
-  if (msg.includes('401') || msg.includes('403') || msg.includes('api_key_invalid') || msg.includes('invalid api key') || msg.includes('unauthorized') || msg.includes('permission_denied')) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('invalid api key') ||
+    msg.includes('api key not valid') ||
+    msg.includes('incorrect api key') ||
+    msg.includes('unauthorized') ||
+    msg.includes('permission_denied')
+  ) {
     return 'invalid or denied key';
   }
-  if (msg.includes('404') || msg.includes('not found') || msg.includes('decommissioned')) {
+  if (status === 404 || msg.includes('not found') || msg.includes('decommissioned') || msg.includes('model_not_found')) {
     return 'model unavailable';
   }
   if (msg.includes('invalid structured json') || msg.includes('empty response') || msg.includes('empty output') || msg.includes('no valid drafts')) {
     return 'empty or invalid output';
   }
-  if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('aborted')) {
+  if (status === 408 || status === 504 || msg.includes('timeout') || msg.includes('timed out') || msg.includes('aborted') || msg.includes('deadline')) {
     return 'timed out';
   }
-  if (msg.includes('400') || msg.includes('422') || msg.includes('unsupported') || msg.includes('invalid_request')) {
+  if (status === 400 || status === 422 || msg.includes('unsupported') || msg.includes('invalid_request') || msg.includes('bad request')) {
     return 'rejected request';
   }
-  if (msg.includes('503') || msg.includes('502') || msg.includes('500') || msg.includes('overloaded') || msg.includes('unavailable')) {
+  if (status === 500 || status === 502 || status === 503 || msg.includes('overloaded') || msg.includes('unavailable')) {
     return 'temporarily down';
   }
-  return 'failed';
+  if (msg.includes('fetch failed') || msg.includes('econnreset') || msg.includes('enotfound') || msg.includes('network')) {
+    return 'network error';
+  }
+  if (typeof status === 'number' && status >= 400) {
+    return `HTTP ${status}`;
+  }
+  const safeSnippet = redactApiKeysFromText(rawMsg, secrets)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 48);
+  return safeSnippet || 'failed';
 }
 
 function formatAllFailedMessage(attempts: string[], lang: AppLang): string {
@@ -871,18 +906,19 @@ async function callGeminiWithKeyFallback(params: {
   }
 
   const healthy = candidates.filter((c) => !isInCooldown(c));
-  // If every candidate is already in cooldown, only probe up to 2 to avoid hammering dead keys
+  // If every candidate is in cooldown, probe one candidate per distinct (provider, keySource)
   const queue =
     healthy.length > 0
       ? healthy.slice(0, MAX_FALLBACK_ATTEMPTS)
-      : candidates.slice(0, 2);
+      : buildProbeQueue(candidates);
   const secrets = allSecretValues(params.userKeys);
+  const failedKeyHashesThisCall = new Set<string>();
 
   let lastErr: unknown = null;
   const attemptSummaries: string[] = [];
   for (let i = 0; i < queue.length; i += 1) {
     const candidate = queue[i];
-    if (i > 0 && isInCooldown(candidate)) {
+    if (failedKeyHashesThisCall.has(keyOnlyHash(candidate.provider, candidate.apiKey))) {
       continue;
     }
     const ai = getGeminiClient(candidate.apiKey, candidate.isUserKey);
@@ -894,6 +930,8 @@ async function callGeminiWithKeyFallback(params: {
         timeoutMs,
         params.lang
       );
+      endpointCooldowns.delete(cooldownKey(candidate.provider, candidate.model, candidate.apiKey));
+      apiKeyCooldowns.delete(keyOnlyHash(candidate.provider, candidate.apiKey));
       const fallbackUsed =
         candidate.model !== params.model ||
         candidate.keySource !== candidates[0].keySource;
@@ -913,9 +951,12 @@ async function callGeminiWithKeyFallback(params: {
     } catch (err) {
       lastErr = err;
       const safeErr = redactApiKeysFromText(err instanceof Error ? err.message : String(err), secrets);
-      attemptSummaries.push(`${labelKeySource(candidate.keySource)} (${candidate.model}): ${shortFailReason(err)}`);
+      attemptSummaries.push(`${labelKeySource(candidate.keySource)} (${candidate.model}): ${shortFailReason(err, secrets)}`);
       if (shouldTryNextCandidate(err)) {
         recordCooldown(candidate, err);
+        if (isKeyWideFailure(err)) {
+          failedKeyHashesThisCall.add(keyOnlyHash(candidate.provider, candidate.apiKey));
+        }
         console.warn(
           `[CommitGuard] ${params.role} candidate ${candidate.keySource}/${candidate.model} unavailable; switching to next key/model.`,
           safeErr.slice(0, 180)
@@ -974,19 +1015,20 @@ async function callTextJsonWithAutoFallback(params: {
   }
 
   const healthy = candidates.filter((c) => !isInCooldown(c));
-  // If every candidate is already in cooldown, only probe up to 2 to avoid hammering dead keys
+  // If every candidate is in cooldown, probe one candidate per distinct (provider, keySource)
   const queue =
     healthy.length > 0
       ? healthy.slice(0, MAX_FALLBACK_ATTEMPTS)
-      : candidates.slice(0, 2);
+      : buildProbeQueue(candidates);
   const secrets = allSecretValues(params.userKeys);
   const compatCreds = toCompatUserCreds(params.userKeys);
+  const failedKeyHashesThisCall = new Set<string>();
 
   let lastErr: unknown = null;
   const attemptSummaries: string[] = [];
   for (let i = 0; i < queue.length; i += 1) {
     const candidate = queue[i];
-    if (i > 0 && isInCooldown(candidate)) {
+    if (failedKeyHashesThisCall.has(keyOnlyHash(candidate.provider, candidate.apiKey))) {
       continue;
     }
     const timeoutMs = i === 0 ? (params.timeoutMs ?? 24000) : (params.fallbackTimeoutMs ?? 19000);
@@ -1040,6 +1082,9 @@ async function callTextJsonWithAutoFallback(params: {
         params.validateResponse(text);
       }
 
+      endpointCooldowns.delete(cooldownKey(candidate.provider, candidate.model, candidate.apiKey));
+      apiKeyCooldowns.delete(keyOnlyHash(candidate.provider, candidate.apiKey));
+
       const fallbackUsed =
         candidate.model !== params.model ||
         candidate.keySource !== candidates[0].keySource;
@@ -1059,9 +1104,12 @@ async function callTextJsonWithAutoFallback(params: {
     } catch (err) {
       lastErr = err;
       const safeErr = redactApiKeysFromText(err instanceof Error ? err.message : String(err), secrets);
-      attemptSummaries.push(`${labelKeySource(candidate.keySource)} (${candidate.model}): ${shortFailReason(err)}`);
+      attemptSummaries.push(`${labelKeySource(candidate.keySource)} (${candidate.model}): ${shortFailReason(err, secrets)}`);
       if (shouldTryNextCandidate(err)) {
         recordCooldown(candidate, err);
+        if (isKeyWideFailure(err)) {
+          failedKeyHashesThisCall.add(keyOnlyHash(candidate.provider, candidate.apiKey));
+        }
         console.warn(
           `[CommitGuard] ${params.role} candidate ${candidate.keySource}/${candidate.model} unavailable; switching to next key/model.`,
           safeErr.slice(0, 180)
